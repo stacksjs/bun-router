@@ -17,10 +17,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       - name: Install latest stable Bun
-        uses: oven-sh/setup-bun@v2.1.3
+        uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: latest
 
@@ -36,7 +36,7 @@ jobs:
         run: bun run bench:runtime-import -- --pairs="$BENCH_PAIRS" --output=bench/runtime-import/results/ci.json
 
       - name: Upload raw diagnostic
-        uses: actions/upload-artifact@v6.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: runtime-import-diagnostic
           path: bench/runtime-import/results/ci.json
