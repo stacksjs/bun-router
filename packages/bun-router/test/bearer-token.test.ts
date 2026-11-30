@@ -21,7 +21,19 @@ describe('parseBearerToken', () => {
     expect(parseBearerToken(header)).toBe(token)
   })
 
-  it.each([null, '', 'Bearer', 'Bearer ', 'Basic abc', 'Bearerabc'])('finds no token in %p', (header) => {
+  it.each([
+    null,
+    undefined,
+    '',
+    'Bearer',
+    'Bearer ',
+    'Basic abc',
+    'Bearerabc',
+    'Bearer two tokens',
+    'Bearer tok\r\nX-Injected: 1',
+    'Bearer tok\0null',
+    'Bearer tok\x7fdel',
+  ])('finds no token in %p', (header) => {
     expect(parseBearerToken(header)).toBeNull()
   })
 
