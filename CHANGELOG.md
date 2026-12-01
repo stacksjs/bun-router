@@ -1,3 +1,15 @@
+[Compare changes](https://github.com/stacksjs/bun-router/compare/v0.1.24...v0.1.25)
+
+## 🐛 Bug Fixes
+
+- **security**: reject whitespace and ASCII control chars in parseBearerToken ([5c32ceb](https://github.com/stacksjs/bun-router/commit/5c32ceb)) _(by Chris Breuer)_
+- **router**: routes sharing a parameter position keep their own names and constraints ([32fa621](https://github.com/stacksjs/bun-router/commit/32fa621)) _(by glennmichael123)_ ([stacksjs/stacks#3350](https://github.com/stacksjs/stacks/issues/3350))
+
+## Contributors
+
+- _Chris Breuer_
+- _glennmichael123_
+
 [Compare changes](https://github.com/stacksjs/bun-router/compare/v0.1.23...v0.1.24)
 
 ## 🐛 Bug Fixes
