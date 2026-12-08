@@ -1,5 +1,5 @@
 /**
- * Named-route URL generation
+ * Named-route URL generation and HMAC-SHA256 signed URLs
  *
  * A module-level registry of `name → path` populated by both `Router` and
  * `FluentRouter` whenever a route is given a name. `url(name, params)`
@@ -46,15 +46,9 @@ export function clearNamedRoutes(): void {
 
 /**
  * The params a named route needs, plus anything else you want in the query.
- *
- * The required half comes from the path the name resolves to, so
- * `url('users.show')` with no `id` is a compile error once the application has
- * declared its routes. Extra keys stay allowed on purpose: the implementation
- * appends whatever it did not consume as a query string, which is a real
- * feature and not a mistake to be typed away.
  */
 export type UrlParams<TName extends string>
-  = ParamValues<ExtractRouteParams<PathForRouteName<TName>>> & Record<string, string | number | boolean>
+  = ParamValues<ExtractRouteParams<PathForRouteName<TName>>> & Record<string, string | number | boolean | undefined>
 
 /**
  * Path params are strings on the wire, but `url()` stringifies whatever it is
@@ -68,10 +62,6 @@ type RequiredKeys<T> = { [K in keyof T]-?: object extends Pick<T, K> ? never : K
 
 /**
  * `url()` takes no second argument when the route needs no parameters.
- *
- * Keyed on REQUIRED params, not all of them: a path whose only parameter is
- * optional (`/posts/{slug?}`) is reachable with nothing at all, and demanding
- * an empty object for it would be the type getting in the way of the truth.
  */
 type RequiresParams<TName extends string>
   = [RequiredKeys<ExtractRouteParams<PathForRouteName<TName>>>] extends [never] ? false : true
@@ -88,22 +78,42 @@ export interface UrlOptions {
   base?: string
 }
 
+export interface SignedUrlOptions extends UrlOptions {
+  /** HMAC secret used to sign the URL. */
+  secret: string
+  /** Optional expiration time (`Date` or Unix timestamp in seconds). */
+  expiresAt?: Date | number
+  /** Query parameter name for the signature (default: `'signature'`). */
+  signatureParam?: string
+  /** Query parameter name for the expiry timestamp (default: `'expires'`). */
+  expiresParam?: string
+}
+
+export interface VerifySignatureOptions {
+  /** Query parameter name for the signature (default: `'signature'`). */
+  signatureParam?: string
+  /** Query parameter name for the expiry timestamp (default: `'expires'`). */
+  expiresParam?: string
+  /**
+   * Verify only the path + query string (ignoring protocol/host).
+   * Defaults to `true` when given a path-only string starting with `/`,
+   * and `false` when given a full URL or `Request`.
+   */
+  relative?: boolean
+  /** Additional query parameters to ignore during signature verification. */
+  ignoreQuery?: readonly string[]
+  /** Override current time in milliseconds (primarily for tests). */
+  now?: number
+}
+
+function encodeWildcard(value: string): string {
+  return value.split('/').map(seg => encodeURIComponent(seg)).join('/')
+}
+
 /**
  * Generate a URL for a named route.
  *
- * @example
- * ```ts
- * router.get('/users/{id}', handler).name('users.show')
- *
- * url('users.show', { id: 42 })
- * // → '/users/42'
- *
- * url('users.show', { id: 42, tab: 'profile' })
- * // → '/users/42?tab=profile'
- *
- * url('users.show', { id: 42 }, { absolute: true })
- * // → 'https://app.example/users/42'  (when APP_URL=https://app.example)
- * ```
+ * Supports `{param}`, `{param?}`, `{param:pattern}`, `{param}*`, `:param`, `:param?`, and `*`.
  */
 // eslint-disable-next-line pickier/no-unused-vars -- overload parameters describe the public call signature
 export function url<TName extends KnownRouteName>(
@@ -114,7 +124,7 @@ export function url<TName extends KnownRouteName>(
 ): string
 export function url(
   name: string,
-  params: Record<string, string | number | boolean> = {},
+  params: Record<string, string | number | boolean | undefined> = {},
   options: UrlOptions = {},
 ): string {
   const path = namedRouteRegistry.get(name)
@@ -127,14 +137,32 @@ export function url(
   let resolved = path
 
   for (const [key, value] of Object.entries(params)) {
+    if (value === undefined)
+      continue
+
+    const strValue = String(value)
+
+    // Unnamed wildcard `*` (matches both `{ '*': ... }` and `{ wildcard: ... }`)
+    if (key === '*' || key === 'wildcard') {
+      if (/(?<!\})\*/.test(resolved)) {
+        const encodedWildcard = encodeWildcard(strValue)
+        resolved = resolved.replace(/(?<!\})\*/g, () => encodedWildcard)
+        consumed.add(key)
+        if (key === '*')
+          continue
+      }
+    }
+
     const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const encoded = encodeURIComponent(String(value))
-    // Support {key}, {key?}, {key:pattern}, {key:pattern?}, and {key}* (wildcard)
+    const encoded = encodeURIComponent(strValue)
+
+    // Support {key}*, {key}, {key?}, {key:pattern}, {key:pattern?}, :key, :key?
     const wildcardRe = new RegExp(`\\{${escapedKey}\\}\\*`, 'g')
     const placeholderRe = new RegExp(`\\{${escapedKey}(?::[^}]*)?\\??\\}`, 'g')
+    const colonRe = new RegExp(`:${escapedKey}\\??(?![A-Za-z0-9_])`, 'g')
 
     if (wildcardRe.test(resolved)) {
-      const encodedWildcard = String(value).split('/').map(seg => encodeURIComponent(seg)).join('/')
+      const encodedWildcard = encodeWildcard(strValue)
       resolved = resolved.replace(wildcardRe, () => encodedWildcard)
       consumed.add(key)
     }
@@ -142,23 +170,34 @@ export function url(
       resolved = resolved.replace(placeholderRe, () => encoded)
       consumed.add(key)
     }
+    if (colonRe.test(resolved)) {
+      resolved = resolved.replace(colonRe, () => encoded)
+      consumed.add(key)
+    }
   }
 
-  // Strip any unfilled optional placeholders and tidy the slashes they
-  // leave behind (`/posts/{slug?}` → `/posts`, `/a/{v?}/b` → `/a/b`)
-  if (resolved.includes('?}')) {
-    resolved = resolved.replace(/\{[^}]+\?\}/g, '').replace(/\/{2,}/g, '/')
+  // Strip any unfilled optional placeholders (`{slug?}` or `:slug?`) and tidy slashes
+  if (resolved.includes('?')) {
+    resolved = resolved
+      .replace(/\/?\{[^}]+\?\}/g, '')
+      .replace(/\/?:[A-Za-z_][A-Za-z0-9_]*\?(?![A-Za-z0-9_])/g, '')
+      .replace(/\/{2,}/g, '/')
+    if (resolved === '')
+      resolved = '/'
     if (resolved.length > 1 && resolved.endsWith('/'))
       resolved = resolved.slice(0, -1)
   }
 
   // Throw on unfilled required placeholders so the caller sees the bug.
-  const missing = resolved.match(/\{([^}?]+)\}(?:\*)?/g)
-  if (missing && missing.length > 0)
+  const missingBrace = resolved.match(/\{([^}?]+)\}(?:\*)?/g) ?? []
+  const missingColon = resolved.match(/(?:^|\/):[A-Za-z_][A-Za-z0-9_]*/g)?.map(s => s.replace(/^\//, '')) ?? []
+  const missingWildcard = resolved.includes('*') ? ['*'] : []
+  const missing = [...missingBrace, ...missingColon, ...missingWildcard]
+  if (missing.length > 0)
     throw new Error(`Missing required params for route '${name}': ${missing.join(', ')}`)
 
-  // Append leftover params as query string.
-  const leftover = Object.entries(params).filter(([k]) => !consumed.has(k))
+  // Append leftover defined params as query string.
+  const leftover = Object.entries(params).filter(([k, v]) => !consumed.has(k) && v !== undefined)
   if (leftover.length > 0) {
     const qs = new URLSearchParams()
     for (const [k, v] of leftover) qs.set(k, String(v))
@@ -172,4 +211,178 @@ export function url(
   }
 
   return resolved
+}
+
+function computeHmacSha256Hex(payload: string, secret: string): string {
+  return new Bun.CryptoHasher('sha256', secret).update(payload).digest('hex')
+}
+
+function constantTimeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0)
+    return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+function canonicalizeForSigning(
+  parsed: URL,
+  relative: boolean,
+  signatureParam: string,
+  ignoreQuery?: readonly string[],
+): string {
+  const ignored = new Set<string>([signatureParam, ...(ignoreQuery ?? [])])
+  const entries: Array<[string, string]> = []
+  parsed.searchParams.forEach((value, key) => {
+    if (!ignored.has(key)) {
+      entries.push([key, value])
+    }
+  })
+  entries.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : (a[0] < b[0] ? -1 : 1)))
+
+  const qs = new URLSearchParams()
+  for (const [k, v] of entries) {
+    qs.append(k, v)
+  }
+  const queryString = qs.toString()
+  const basePath = relative ? parsed.pathname : `${parsed.origin}${parsed.pathname}`
+  return queryString ? `${basePath}?${queryString}` : basePath
+}
+
+/**
+ * Generate an HMAC-SHA256 signed URL for a named route.
+ *
+ * @example
+ * ```ts
+ * const link = signedUrl('invoices.download', { id: 42 }, {
+ *   secret: process.env.APP_KEY!,
+ *   absolute: true,
+ *   base: 'https://app.example.com',
+ * })
+ * ```
+ */
+export function signedUrl(
+  name: string,
+  params: Record<string, string | number | boolean | undefined> = {},
+  options: SignedUrlOptions,
+): string {
+  if (!options?.secret) {
+    throw new Error('signedUrl requires a non-empty `secret` option')
+  }
+
+  const signatureParam = options.signatureParam ?? 'signature'
+  const expiresParam = options.expiresParam ?? 'expires'
+
+  if (signatureParam in params && params[signatureParam] !== undefined) {
+    throw new Error(`Route params cannot include reserved signature parameter '${signatureParam}'`)
+  }
+  if (options.expiresAt !== undefined && expiresParam in params && params[expiresParam] !== undefined) {
+    throw new Error(`Route params cannot include reserved expiration parameter '${expiresParam}'`)
+  }
+
+  const generated = url(name as KnownRouteName, params as any, {
+    absolute: options.absolute,
+    base: options.base,
+  })
+  const isRelative = !options.absolute
+  const parsed = new URL(generated, 'http://signed.local')
+
+  if (options.expiresAt !== undefined) {
+    const expiresSec = options.expiresAt instanceof Date
+      ? Math.floor(options.expiresAt.getTime() / 1000)
+      : Math.floor(options.expiresAt)
+    parsed.searchParams.set(expiresParam, String(expiresSec))
+  }
+
+  const canonical = canonicalizeForSigning(parsed, isRelative, signatureParam)
+  const signature = computeHmacSha256Hex(canonical, options.secret)
+  parsed.searchParams.set(signatureParam, signature)
+
+  return isRelative
+    ? `${parsed.pathname}${parsed.search}`
+    : parsed.toString()
+}
+
+/**
+ * Generate a time-limited HMAC-SHA256 signed URL for a named route.
+ *
+ * @param name Named route identifier
+ * @param expiration Lifetime in seconds (e.g. `3600`) or an explicit `Date`
+ * @param params Route and query parameters
+ * @param options Signing and URL formatting options
+ */
+export function temporarySignedUrl(
+  name: string,
+  expiration: number | Date,
+  params: Record<string, string | number | boolean | undefined> = {},
+  options: Omit<SignedUrlOptions, 'expiresAt'>,
+): string {
+  const expiresAt = expiration instanceof Date
+    ? expiration
+    : Math.floor(Date.now() / 1000) + Math.floor(expiration)
+  return signedUrl(name, params, { ...options, expiresAt })
+}
+
+/**
+ * Verify an HMAC-SHA256 signed URL (from a `Request`, `URL`, or string).
+ * Checks constant-time signature equality and (when present) expiration.
+ */
+export function hasValidSignature(
+  requestOrUrl: Request | URL | string,
+  secret: string,
+  options: VerifySignatureOptions = {},
+): boolean {
+  if (!secret)
+    return false
+
+  const signatureParam = options.signatureParam ?? 'signature'
+  const expiresParam = options.expiresParam ?? 'expires'
+
+  let rawUrl: string
+  let inferredRelative = false
+
+  if (typeof requestOrUrl === 'string') {
+    rawUrl = requestOrUrl
+    inferredRelative = rawUrl.startsWith('/')
+  }
+  else if (requestOrUrl instanceof URL) {
+    rawUrl = requestOrUrl.toString()
+  }
+  else if (requestOrUrl && typeof requestOrUrl.url === 'string') {
+    rawUrl = requestOrUrl.url
+  }
+  else {
+    return false
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl, 'http://signed.local')
+  }
+  catch {
+    return false
+  }
+
+  const providedSignature = parsed.searchParams.get(signatureParam)
+  if (!providedSignature || !/^[0-9a-f]{64}$/i.test(providedSignature)) {
+    return false
+  }
+
+  const expiresRaw = parsed.searchParams.get(expiresParam)
+  if (expiresRaw !== null) {
+    if (!/^\d+$/.test(expiresRaw))
+      return false
+    const expiresSec = Number(expiresRaw)
+    const nowSec = Math.floor((options.now ?? Date.now()) / 1000)
+    if (!Number.isFinite(expiresSec) || nowSec > expiresSec) {
+      return false
+    }
+  }
+
+  const relative = options.relative ?? inferredRelative
+  const canonical = canonicalizeForSigning(parsed, relative, signatureParam, options.ignoreQuery)
+  const expectedSignature = computeHmacSha256Hex(canonical, secret)
+  return constantTimeEqualHex(providedSignature.toLowerCase(), expectedSignature.toLowerCase())
 }

@@ -29,15 +29,28 @@ export type ExtractRouteParams<T extends string> =
             : Record<string, never>
 
 // Advanced parameter extraction with type constraints
-export type ExtractTypedParams<T extends string> = T extends `${infer _Start}:${infer Param}<${infer Type}>${infer Rest}`
-  ? { [K in Param]: ParseParamType<Type> } & ExtractTypedParams<Rest>
-  : T extends `${infer _Start}:${infer Param}/${infer Rest}`
-    ? { [K in Param]: string } & ExtractTypedParams<`/${Rest}`>
-    : T extends `${infer _Start}:${infer Param}?${infer Rest}`
-      ? { [K in Param]?: string } & ExtractTypedParams<Rest>
-      : T extends `${infer _Start}:${infer Param}`
-        ? { [K in Param]: string }
-        : Record<string, never>
+// Supports canonical brace syntax (`{id}`, `{id?}`, `{id:regex}`, `{id<number>}`, `{id<number>?}`),
+// Express-style colon syntax (`:id<number>`, `:id`, `:id?`), and wildcards (`*`).
+export type ExtractTypedParams<T extends string> =
+  T extends `${string}{${infer Param}}${infer Rest}`
+    ? (Param extends `${infer Name}<${infer Type}>?`
+        ? { [K in Name]?: ParseParamType<Type> }
+        : Param extends `${infer Name}<${infer Type}>`
+          ? { [K in Name]: ParseParamType<Type> }
+          : Param extends `${infer Inner}?`
+            ? { [K in StripInlineConstraint<Inner>]?: string }
+            : { [K in StripInlineConstraint<Param>]: string }) & ExtractTypedParams<Rest>
+    : T extends `${infer _Start}:${infer Param}<${infer Type}>${infer Rest}`
+      ? { [K in Param]: ParseParamType<Type> } & ExtractTypedParams<Rest>
+      : T extends `${infer _Start}:${infer Param}/${infer Rest}`
+        ? { [K in Param]: string } & ExtractTypedParams<`/${Rest}`>
+        : T extends `${infer _Start}:${infer Param}?${infer Rest}`
+          ? { [K in Param]?: string } & ExtractTypedParams<Rest>
+          : T extends `${infer _Start}:${infer Param}`
+            ? { [K in Param]: string }
+            : T extends `${infer _Start}*${infer Rest}`
+              ? { '*': string } & ExtractTypedParams<Rest>
+              : Record<string, never>
 
 // Type parsing for parameter constraints
 export type ParseParamType<T extends string> =
@@ -144,7 +157,7 @@ export interface TypedRoute<
   method: RouteMethod
   path: ValidateRoutePattern<TPath>
   handler: RouteHandler<TPath, TQuery, TBody, TContext>
-  middleware?: TypedMiddleware<any, any, any, TContext>[]
+  middleware?: TypedMiddleware<any, any, TContext, any>[]
   schema?: {
     params?: RouteParamSchema<ExtractTypedParams<TPath>>
     query?: TQuery
@@ -221,47 +234,47 @@ export type InferRouteContext<T> = T extends TypedRoute<any, any, any, infer Con
   : never
 
 // Route group types
-export interface RouteGroup<TPrefix extends string = '', TContext = object> {
+export interface RouteGroup<TPrefix extends string = '', TContext = Record<string, never>> {
   prefix: TPrefix
-  middleware?: TypedMiddleware<any, any, any, TContext>[]
+  middleware?: TypedMiddleware<any, any, TContext, any>[]
   routes: TypedRoute<any, any, any, TContext>[]
 }
 
 // Middleware type (forward declaration — the canonical definition lives in
-// middleware-types.ts; this one mirrors its narrow defaults so the two
-// can't drift apart silently)
+// middleware-types.ts; this one mirrors its exact generic parameter order
+// and narrow defaults so the two cannot drift apart silently)
 export interface TypedMiddleware<
   TRequest = Request,
   TResponse = Response,
-  TNext = () => Promise<TResponse>,
   _TContext = Record<string, never>,
+  TNext = () => Promise<TResponse>,
 > {
   (request: TRequest, next: TNext): Promise<TResponse> | TResponse
 }
 
 // Route builder helper types
-export interface RouteBuilder<TContext = object> {
-  get: <TPath extends string, TQuery extends Record<string, any> = object>(
+export interface RouteBuilder<TContext = Record<string, never>> {
+  get: <TPath extends string, TQuery extends Record<string, any> = Record<string, never>>(
     path: ValidateRoutePattern<TPath>,
     handler: RouteHandler<TPath, TQuery, never, TContext>
   ) => TypedRoute<TPath, TQuery, never, TContext>
 
-  post: <TPath extends string, TQuery extends Record<string, any> = object, TBody = unknown>(
+  post: <TPath extends string, TQuery extends Record<string, any> = Record<string, never>, TBody = unknown>(
     path: ValidateRoutePattern<TPath>,
     handler: RouteHandler<TPath, TQuery, TBody, TContext>
   ) => TypedRoute<TPath, TQuery, TBody, TContext>
 
-  put: <TPath extends string, TQuery extends Record<string, any> = object, TBody = unknown>(
+  put: <TPath extends string, TQuery extends Record<string, any> = Record<string, never>, TBody = unknown>(
     path: ValidateRoutePattern<TPath>,
     handler: RouteHandler<TPath, TQuery, TBody, TContext>
   ) => TypedRoute<TPath, TQuery, TBody, TContext>
 
-  patch: <TPath extends string, TQuery extends Record<string, any> = object, TBody = unknown>(
+  patch: <TPath extends string, TQuery extends Record<string, any> = Record<string, never>, TBody = unknown>(
     path: ValidateRoutePattern<TPath>,
     handler: RouteHandler<TPath, TQuery, TBody, TContext>
   ) => TypedRoute<TPath, TQuery, TBody, TContext>
 
-  delete: <TPath extends string, TQuery extends Record<string, any> = object>(
+  delete: <TPath extends string, TQuery extends Record<string, any> = Record<string, never>>(
     path: ValidateRoutePattern<TPath>,
     handler: RouteHandler<TPath, TQuery, never, TContext>
   ) => TypedRoute<TPath, TQuery, never, TContext>
@@ -296,8 +309,8 @@ export type ExtractParamsFromPath<TPattern extends string, TPath extends string>
       : Record<string, never>
 
 // Type-safe route registration
-export interface TypeSafeRouter<TContext = object> {
-  register: <TPath extends string, TQuery extends Record<string, any> = object, TBody = unknown>(
+export interface TypeSafeRouter<TContext = Record<string, never>> {
+  register: <TPath extends string, TQuery extends Record<string, any> = Record<string, never>, TBody = unknown>(
     route: TypedRoute<TPath, TQuery, TBody, TContext>
   ) => void
 
@@ -307,7 +320,7 @@ export interface TypeSafeRouter<TContext = object> {
   ) => RouteGroup<TPrefix, TContext>
 
   use: <TNewContext>(
-    middleware: TypedMiddleware<any, any, any, TNewContext>
+    middleware: TypedMiddleware<any, any, TNewContext, any>
   ) => TypeSafeRouter<TContext & TNewContext>
 }
 

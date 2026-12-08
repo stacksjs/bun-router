@@ -13,7 +13,7 @@ import type { RouteHandler, TypedRequest } from './route-inference'
 export interface TypedMiddleware<
   TInput = Request,
   TOutput = Response,
-  _TContext = object,
+  _TContext = Record<string, never>,
   TNext = () => Promise<TOutput>,
 > {
   (

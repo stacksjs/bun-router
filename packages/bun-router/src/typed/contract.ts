@@ -14,7 +14,7 @@
 export interface TypedRoute {
   input: unknown
   output: unknown
-  params: Record<string, string>
+  params: Record<string, string | undefined>
 }
 
 /** A whole API, keyed `"METHOD /path"` (e.g. `"GET /v1/projects"`). */
@@ -37,4 +37,47 @@ export type PathsForMethod<R extends TypedRouteMap, M extends string>
   = Extract<keyof R, `${M} ${string}`> extends `${M} ${infer P}` ? P : never
 
 /** The HTTP methods a typed router registers. */
-export type TypedMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+export type TypedMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS'
+
+/**
+ * A `Response` branded with its JSON payload type and status code so handlers
+ * that need custom headers or status codes still flow their output type into
+ * `createTypedClient()` instead of collapsing to `unknown`.
+ */
+export type TypedResponse<TData, TStatus extends number = number> = Response & {
+  readonly __typedResponseBody: TData
+  readonly __typedResponseStatus: TStatus
+}
+
+/**
+ * Create a JSON `Response` carrying compile-time payload & status types for
+ * `createTypedRouter()` / `createTypedClient()`.
+ *
+ * @example
+ * router.post('/v1/projects', async (req) => {
+ *   return typedJson({ id: 1 }, 201, { 'x-request-id': 'abc' })
+ * })
+ */
+export function typedJson<TData, TStatus extends number = 200>(
+  data: TData,
+  statusOrInit?: TStatus | (ResponseInit & { status?: TStatus }),
+  extraHeaders?: RequestInit['headers'],
+): TypedResponse<TData, TStatus> {
+  const baseInit: ResponseInit = typeof statusOrInit === 'number'
+    ? { status: statusOrInit }
+    : { ...statusOrInit }
+  const headers = new Headers(baseInit.headers as any)
+  if (extraHeaders) {
+    new Headers(extraHeaders as any).forEach((value, key) => {
+      headers.set(key, value)
+    })
+  }
+  if (!headers.has('content-type')) {
+    headers.set('content-type', 'application/json; charset=utf-8')
+  }
+  return new Response(JSON.stringify(data), {
+    ...baseInit,
+    status: baseInit.status ?? 200,
+    headers,
+  }) as TypedResponse<TData, TStatus>
+}

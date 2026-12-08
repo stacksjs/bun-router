@@ -2,23 +2,65 @@
  * Reading a handler's input and output types.
  *
  * A typed route map is only as good as what can be inferred about the handler
- * behind it, and handlers come in more than one shape. Three are understood
+ * behind it, and handlers come in more than one shape. Four are understood
  * here, in order:
  *
- *   1. A plain function. Its return type is the output; the input is unknown,
- *      because a function that reads `req.body` says nothing about what it
- *      expects to find there.
- *   2. An object with `handle()`. Same output inference, and if it also
- *      carries a `validations` map, the input comes from that - the same
- *      object the validator runs, so the two cannot drift.
- *   3. Anything declaring an explicit `__input` phantom, which wins over
- *      `validations`. The escape hatch for a handler that validates somewhere
- *      this cannot see.
- *
- * Shape 2 is why a framework built on this router does not need its own
- * builder: an "action" with `handle` and `validations` is structurally exactly
- * what this reads.
+ *   1. Anything declaring an explicit `__input` phantom (such as `defineEndpoint`),
+ *      which wins over schema/validations.
+ *   2. A handler carrying a Standard Schema v1 (`~standard`) schema on `input`
+ *      or `schema` (Zod v3.24+/v4, Valibot v1+, ArkType v2+, Typia, etc.).
+ *   3. An object with `handle()` and a `validations` map — the input comes from
+ *      the same validator rules the runtime runs, so the two cannot drift.
+ *   4. A plain function — its return type is the output (`TypedResponse<T>` is
+ *      unwrapped to `T`, while raw `Response` / `ReadableStream` remain `unknown`).
  */
+
+import type { TypedResponse } from './contract'
+
+/**
+ * Standard Schema v1 structural contract (`@standard-schema/spec`).
+ * Compatible with Zod v3.24+/v4, Valibot v1+, ArkType v2+, Typia, and custom schemas
+ * with zero runtime dependency.
+ */
+export interface StandardSchemaV1Issue {
+  readonly message: string
+  readonly path?: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }>
+}
+
+export type StandardSchemaV1Result<TOutput> =
+  | { readonly value: TOutput, readonly issues?: undefined }
+  | { readonly issues: ReadonlyArray<StandardSchemaV1Issue> }
+
+export interface StandardSchemaV1<TInput = unknown, TOutput = TInput> {
+  readonly '~standard': {
+    readonly version: 1
+    readonly vendor: string
+    readonly validate: (value: unknown) => StandardSchemaV1Result<TOutput> | Promise<StandardSchemaV1Result<TOutput>>
+    readonly types?: {
+      readonly input: TInput
+      readonly output: TOutput
+    }
+  }
+}
+
+/** Extract the wire input type of a Standard Schema v1 schema. */
+export type StandardSchemaInput<S> = S extends StandardSchemaV1<infer I, any> ? I : unknown
+
+/** Extract the validated/transformed output type of a Standard Schema v1 schema. */
+export type StandardSchemaOutput<S> = S extends StandardSchemaV1<any, infer O> ? O : unknown
+
+/** Type guard for runtime Standard Schema v1 detection. */
+export function isStandardSchema(value: unknown): value is StandardSchemaV1 {
+  return (
+    typeof value === 'object'
+    && value !== null
+    && '~standard' in value
+    && typeof (value as StandardSchemaV1)['~standard'] === 'object'
+    && (value as StandardSchemaV1)['~standard'] !== null
+    && (value as StandardSchemaV1)['~standard'].version === 1
+    && typeof (value as StandardSchemaV1)['~standard'].validate === 'function'
+  )
+}
 
 /** A validation rule, as `validations` maps are written. */
 export interface TypedRule<T = unknown> {
@@ -46,12 +88,29 @@ export type InputOfValidations<V> = V extends TypedValidations
 /**
  * What a client has to send to reach this handler.
  *
- * An explicit `__input` wins; otherwise `validations`; otherwise unknown-ish,
- * which is the honest answer rather than a guess.
+ * Priority: explicit `__input` -> Standard Schema v1 (`input` or `schema`) -> `validations` -> `Record<string, unknown>`.
  */
 export type InputOf<H>
   = H extends { __input?: infer I }
-    ? ([I] extends [undefined] ? InputOfHandlerValidations<H> : NonNullable<I>)
+    ? ([I] extends [undefined] ? InputOfStandardOrValidations<H> : NonNullable<I>)
+    : InputOfStandardOrValidations<H>
+
+type InputOfStandardOrValidations<H>
+  = H extends { input?: infer S }
+    ? ([S] extends [undefined]
+        ? InputOfSchemaProp<H>
+        : NonNullable<S> extends StandardSchemaV1<infer I, any>
+          ? I
+          : InputOfSchemaProp<H>)
+    : InputOfSchemaProp<H>
+
+type InputOfSchemaProp<H>
+  = H extends { schema?: infer S }
+    ? ([S] extends [undefined]
+        ? InputOfHandlerValidations<H>
+        : NonNullable<S> extends StandardSchemaV1<infer I, any>
+          ? I
+          : InputOfHandlerValidations<H>)
     : InputOfHandlerValidations<H>
 
 /*
@@ -71,38 +130,147 @@ type InputOfHandlerValidations<H> = H extends { validations?: infer V }
 /**
  * What a client gets back.
  *
- * A handler that returns a `Response` or a stream has taken over the wire
- * format itself, so its shape is genuinely unknown here - saying so is more
- * useful than pretending the client knows.
+ * `TypedResponse<TData>` is unwrapped to `TData` so handlers returning custom
+ * statuses/headers via `typedJson()` keep full type inference. Plain `Response`
+ * or `ReadableStream` handlers have taken over the wire format themselves, so
+ * their shape remains honestly `unknown`.
  */
 export type OutputOf<H>
   = H extends { handle: (..._args: any[]) => infer R }
     ? NormalizeOutput<Awaited<R>>
     : (H extends (..._args: any[]) => infer R ? NormalizeOutput<Awaited<R>> : unknown)
 
-type NormalizeOutput<R> = Extract<R, Response | ReadableStream> extends never ? R : unknown
+type NormalizeOutput<R> = R extends TypedResponse<infer TData, any>
+  ? TData
+  : Extract<R, Response | ReadableStream> extends never
+    ? R
+    : unknown
 
 /** Anything this module can read types out of. */
 export type TypedHandlerLike =
   | ((..._args: any[]) => any)
   | { handle: (..._args: any[]) => any }
 
+/** Configuration for a Standard Schema v1 validated endpoint. */
+export interface StandardEndpointConfig<
+  TInputSchema extends StandardSchemaV1,
+  TOutput,
+> {
+  input?: TInputSchema
+  schema?: TInputSchema
+  handle: (req: any, input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
+}
+
+async function parseEndpointInput(req: any): Promise<unknown> {
+  if (!req || typeof req !== 'object') {
+    return {}
+  }
+  const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET'
+  if (method === 'GET' || method === 'HEAD') {
+    if (req.query && typeof req.query === 'object') {
+      return req.query
+    }
+    if (typeof req.url === 'string') {
+      try {
+        const params: Record<string, string> = {}
+        new URL(req.url).searchParams.forEach((v, k) => {
+          params[k] = v
+        })
+        return params
+      }
+      catch {
+        return {}
+      }
+    }
+    return {}
+  }
+
+  if (req.jsonBody !== undefined) {
+    return req.jsonBody
+  }
+  if (typeof req.json === 'function') {
+    try {
+      return await req.json()
+    }
+    catch {
+      return undefined
+    }
+  }
+  return req.body
+}
+
 /**
- * Declare a handler's input and output explicitly.
- *
- * For the case shape 1 cannot cover: a plain function that validates its own
- * body, where the router has no `validations` map to read. The returned value
- * is the same function with an `__input` phantom attached, so it registers
- * exactly as it would have.
+ * Declare a handler's input and output explicitly, or wrap a handler with a
+ * Standard Schema v1 validator (`input` / `schema`) that validates incoming
+ * payloads at runtime (returning 422 JSON with `issues` on failure) and infers
+ * the exact wire input & parsed output types at compile time.
  *
  * @example
+ * // Explicit phantom types
  * const createUser = defineEndpoint<{ name: string }, { id: number }>(async (req) => {
  *   const body = await req.json()
  *   return { id: 1 }
  * })
+ *
+ * @example
+ * // Standard Schema v1 (Zod, Valibot, ArkType, etc.)
+ * const createProject = defineEndpoint({
+ *   input: projectSchema,
+ *   handle: (req, data) => typedJson({ id: 1, name: data.name }, 201),
+ * })
  */
 export function defineEndpoint<TInput, TOutput>(
-  handle: (..._args: any[]) => TOutput | Promise<TOutput>,
-): ((..._args: any[]) => TOutput | Promise<TOutput>) & { __input?: TInput } {
-  return handle
+  _handle: (..._args: any[]) => TOutput | Promise<TOutput>,
+): ((..._args: any[]) => TOutput | Promise<TOutput>) & { __input?: TInput }
+export function defineEndpoint<TInputSchema extends StandardSchemaV1, TOutput>(
+  _config: {
+    input: TInputSchema
+    handle: (_req: any, _input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
+  },
+): ((_req: any) => Promise<TOutput>) & { __input?: StandardSchemaInput<TInputSchema>, readonly input: TInputSchema }
+export function defineEndpoint<TInputSchema extends StandardSchemaV1, TOutput>(
+  _config: {
+    schema: TInputSchema
+    handle: (_req: any, _input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
+  },
+): ((_req: any) => Promise<TOutput>) & { __input?: StandardSchemaInput<TInputSchema>, readonly schema: TInputSchema }
+export function defineEndpoint(
+  handleOrConfig:
+    | ((..._args: any[]) => any)
+    | StandardEndpointConfig<StandardSchemaV1, any>,
+): any {
+  if (typeof handleOrConfig === 'function') {
+    return handleOrConfig
+  }
+
+  const validator = handleOrConfig.input ?? handleOrConfig.schema
+  if (!isStandardSchema(validator)) {
+    return handleOrConfig.handle
+  }
+
+  const wrapped = async (req: any): Promise<any> => {
+    const raw = await parseEndpointInput(req)
+    const result = await validator['~standard'].validate(raw)
+    if (result.issues) {
+      return new Response(
+        JSON.stringify({
+          error: 'Validation failed',
+          issues: result.issues,
+        }),
+        {
+          status: 422,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        },
+      )
+    }
+    return handleOrConfig.handle(req, result.value)
+  }
+
+  if (handleOrConfig.input) {
+    ;(wrapped as any).input = handleOrConfig.input
+  }
+  if (handleOrConfig.schema) {
+    ;(wrapped as any).schema = handleOrConfig.schema
+  }
+  return wrapped
 }

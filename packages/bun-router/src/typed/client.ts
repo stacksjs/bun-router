@@ -3,32 +3,8 @@
  * generation step between changing a route and seeing the type change.
  *
  * Reads the route map straight out of `createTypedRouter()`'s type, so editing
- * a handler's return shape or its `validations` is a compile error at every
- * call site that disagrees - immediately, with no CLI run and no generated
- * file that could still be holding yesterday's answer.
- *
- * ```ts
- * import type { AppRoutes } from './routes'
- * import { createTypedClient } from '@stacksjs/bun-router'
- *
- * const client = createTypedClient<AppRoutes>({ baseUrl: 'https://api.example.com' })
- *
- * const projects = await client.get('/v1/projects')
- * const one = await client.get('/v1/projects/{id}', { params: { id: '42' } })
- * const created = await client.post('/v1/projects', { name: 'apollo', budget: 1200 })
- * ```
- *
- * A path the API does not serve is a compile error. A body that does not match
- * the handler's declared input is a compile error. The awaited result is the
- * handler's own return type.
- *
- * ## What it does not promise
- *
- * The output type is the handler's return type as TypeScript sees it, not a
- * model of what JSON does to it - a `Date` in a response body arrives as a
- * string, and the type will still say `Date`. A handler that returns a
- * `Response` or a stream has taken over the wire format itself and is typed
- * `unknown`, which is the honest answer.
+ * a handler's return shape or its `validations`/Standard Schema is a compile
+ * error at every call site that disagrees — immediately, with no CLI run.
  *
  * It speaks HTTP and nothing else: no router import, no server code, nothing
  * that stops it being bundled for a browser.
@@ -45,7 +21,9 @@ export class TypedClientError extends Error {
   constructor(response: Response, body: unknown) {
     const detail = typeof (body as { message?: unknown })?.message === 'string'
       ? (body as { message: string }).message
-      : response.statusText || 'Request failed'
+      : typeof (body as { error?: unknown })?.error === 'string'
+        ? (body as { error: string }).error
+        : response.statusText || 'Request failed'
 
     super(`${response.status} ${detail}`)
     this.name = 'TypedClientError'
@@ -54,6 +32,8 @@ export class TypedClientError extends Error {
     this.body = body
   }
 }
+
+export type TypedQueryValue = string | number | boolean | ReadonlyArray<string | number | boolean> | undefined
 
 export interface TypedClientOptions {
   /** Where the API lives. A trailing slash is fine. */
@@ -66,6 +46,12 @@ export interface TypedClientOptions {
   /** Swap the fetch implementation - a test double, or one that retries. */
   fetch?: typeof globalThis.fetch
   credentials?: RequestInit['credentials']
+  /** Default request timeout in milliseconds (can be overridden per request). */
+  timeout?: number
+  /** Interceptor invoked before fetch. Return a modified `RequestInit` to replace it. */
+  onRequest?: (url: string, init: RequestInit) => void | RequestInit | Promise<void | RequestInit>
+  /** Interceptor invoked after fetch resolves (before status/body handling). */
+  onResponse?: (response: Response) => void | Promise<void>
   /**
    * Called instead of throwing when the server answers 4xx/5xx. Return a value
    * to have it become the call's result; throw to keep the default behaviour.
@@ -74,25 +60,42 @@ export interface TypedClientOptions {
 }
 
 /** Per-call options. `params` is required when the path has required params. */
-export interface TypedRequestOptions<TParams extends Record<string, string>> {
+export interface TypedRequestOptions<TParams extends Record<string, string | undefined>> {
   params?: TParams
-  query?: Record<string, string | number | boolean | undefined>
+  query?: Record<string, TypedQueryValue>
   headers?: RequestInit['headers']
   signal?: AbortSignal
+  /** Per-request timeout in milliseconds (overrides client default timeout). */
+  timeout?: number
+  /** Override how the response body is decoded (default: `'auto'`). */
+  responseType?: 'auto' | 'json' | 'text' | 'arrayBuffer' | 'blob'
 }
 
-export interface TypedRequestOptionsWithParams<TParams extends Record<string, string>> extends TypedRequestOptions<TParams> {
+export interface TypedRequestOptionsWithParams<TParams extends Record<string, string | undefined>> extends TypedRequestOptions<TParams> {
   params: TParams
+}
+
+export interface TypedDeleteRequestOptions<TParams extends Record<string, string | undefined>, TBody = unknown> extends TypedRequestOptions<TParams> {
+  body?: TBody
+}
+
+export interface TypedDeleteRequestOptionsWithParams<TParams extends Record<string, string | undefined>, TBody = unknown> extends TypedRequestOptionsWithParams<TParams> {
+  body?: TBody
 }
 
 type RequiredParamKeys<T> = {
   [K in keyof T]-?: [T[K]] extends [never] ? never : (object extends Pick<T, K> ? never : K)
 }[keyof T]
 
-type OptionsTuple<TParams extends Record<string, string>>
+type OptionsTuple<TParams extends Record<string, string | undefined>>
   = [RequiredParamKeys<TParams>] extends [never]
     ? [options?: TypedRequestOptions<TParams>]
     : [options: TypedRequestOptionsWithParams<TParams>]
+
+type DeleteOptionsTuple<TParams extends Record<string, string | undefined>, TBody>
+  = [RequiredParamKeys<TParams>] extends [never]
+    ? [options?: TypedDeleteRequestOptions<TParams, TBody>]
+    : [options: TypedDeleteRequestOptionsWithParams<TParams, TBody>]
 
 type Route<T, M extends string, P extends string>
   = RouteMapOf<T> extends infer R
@@ -117,33 +120,63 @@ export interface TypedClient<T> {
   => Promise<Output<T, 'PUT', P>>
   patch: <P extends Paths<T, 'PATCH'>>(path: P, body: Input<T, 'PATCH', P>, ...args: OptionsTuple<Params<T, 'PATCH', P>>)
   => Promise<Output<T, 'PATCH', P>>
-  delete: <P extends Paths<T, 'DELETE'>>(path: P, ...args: OptionsTuple<Params<T, 'DELETE', P>>)
+  delete: <P extends Paths<T, 'DELETE'>>(path: P, ...args: DeleteOptionsTuple<Params<T, 'DELETE', P>, Input<T, 'DELETE', P>>)
   => Promise<Output<T, 'DELETE', P>>
+  head: <P extends Paths<T, 'HEAD'>>(path: P, ...args: OptionsTuple<Params<T, 'HEAD', P>>)
+  => Promise<Headers>
+  options: <P extends Paths<T, 'OPTIONS'>>(path: P, ...args: OptionsTuple<Params<T, 'OPTIONS', P>>)
+  => Promise<Output<T, 'OPTIONS', P>>
   /**
    * The untyped escape hatch, for when you need the `Response` itself -
    * a redirect to follow by hand, a header to read, a body to stream.
    */
-  raw: (method: string, path: string, init?: RequestInit & { params?: Record<string, string>, query?: Record<string, unknown> })
-  => Promise<Response>
+  raw: (
+    method: string,
+    path: string,
+    init?: RequestInit & {
+      params?: Record<string, string | undefined>
+      query?: Record<string, unknown>
+      timeout?: number
+    },
+  ) => Promise<Response>
 }
 
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function encodeWildcardSegments(value: string): string {
+  return value.split('/').map(seg => encodeURIComponent(seg)).join('/')
+}
+
 /**
- * Fill `{name}`, `{name?}`, `{name:pattern}`, `:name`, and `:name?` placeholders.
+ * Fill `{name}`, `{name?}`, `{name:pattern}`, `{name}*`, `:name`, `:name?`, and `*` placeholders.
  * Throws if any required placeholder remains unfilled.
  */
-function fillParams(path: string, params?: Record<string, string>): string {
+function fillParams(path: string, params?: Record<string, string | undefined>): string {
   let filled = path
 
   if (params) {
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined)
         continue
+      const strValue = String(value)
+
+      if (key === '*' || key === 'wildcard') {
+        if (/(?<!\})\*/.test(filled)) {
+          const encodedWildcard = encodeWildcardSegments(strValue)
+          filled = filled.replace(/(?<!\})\*/g, () => encodedWildcard)
+          if (key === '*')
+            continue
+        }
+      }
+
       const escapedKey = escapeRegExp(key)
-      const encoded = encodeURIComponent(String(value))
+      const encoded = encodeURIComponent(strValue)
+      const encodedWildcard = encodeWildcardSegments(strValue)
+
+      // Replace {key}* (named wildcard) before {key}
+      filled = filled.replace(new RegExp(`\\{${escapedKey}\\}\\*`, 'g'), () => encodedWildcard)
       // Replace {key}, {key?}, {key:constraint}, {key:constraint?}
       filled = filled.replace(new RegExp(`\\{${escapedKey}(?::[^}]*)?\\??\\}`, 'g'), () => encoded)
       // Replace :key and :key? (case-sensitive)
@@ -164,7 +197,8 @@ function fillParams(path: string, params?: Record<string, string>): string {
   // Fail fast if any required placeholders remain unfilled
   const missingBrace = filled.match(/\{[^}?]+\}/g) ?? []
   const missingColon = filled.match(/(?:^|\/):[A-Za-z_][A-Za-z0-9_]*/g)?.map(s => s.replace(/^\//, '')) ?? []
-  const missing = [...missingBrace, ...missingColon]
+  const missingWildcard = filled.includes('*') ? ['*'] : []
+  const missing = [...missingBrace, ...missingColon, ...missingWildcard]
   if (missing.length > 0) {
     throw new Error(`Missing required route params for '${path}': ${missing.join(', ')}`)
   }
@@ -178,8 +212,17 @@ function withQuery(url: string, query?: Record<string, unknown>): string {
 
   const search = new URLSearchParams()
   for (const [key, value] of Object.entries(query)) {
-    if (value !== undefined && value !== null)
+    if (value === undefined || value === null)
+      continue
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null)
+          search.append(key, String(item))
+      }
+    }
+    else {
       search.append(key, String(value))
+    }
   }
 
   const rendered = search.toString()
@@ -189,13 +232,29 @@ function withQuery(url: string, query?: Record<string, unknown>): string {
   return url.includes('?') ? `${url}&${rendered}` : `${url}?${rendered}`
 }
 
+function isBinaryContentType(contentType: string): boolean {
+  return (
+    contentType.includes('application/octet-stream')
+    || contentType.startsWith('image/')
+    || contentType.startsWith('audio/')
+    || contentType.startsWith('video/')
+    || contentType.includes('application/pdf')
+    || contentType.includes('application/zip')
+    || contentType.includes('application/gzip')
+    || contentType.startsWith('font/')
+  )
+}
+
 /**
- * Read the body the way its content type says to.
+ * Read the body the way its content type (or explicit `responseType`) says to.
  *
- * A 204 has nothing to read, and calling `.json()` on it throws - which turned
- * every successful delete into a client-side error.
+ * A 204/205/304 has nothing to read; binary content types decode as `ArrayBuffer`
+ * instead of corrupting bytes via UTF-8 text decoding.
  */
-async function readBody(response: Response): Promise<unknown> {
+async function readBody(
+  response: Response,
+  responseType: 'auto' | 'json' | 'text' | 'arrayBuffer' | 'blob' = 'auto',
+): Promise<unknown> {
   if (
     response.status === 204
     || response.status === 205
@@ -205,9 +264,20 @@ async function readBody(response: Response): Promise<unknown> {
     return undefined
   }
 
+  if (responseType === 'arrayBuffer')
+    return await response.arrayBuffer()
+  if (responseType === 'blob')
+    return await response.blob()
+  if (responseType === 'text')
+    return await response.text()
+
   const type = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (responseType === 'auto' && isBinaryContentType(type)) {
+    return await response.arrayBuffer()
+  }
+
   const text = await response.text()
-  if (type.includes('json')) {
+  if (responseType === 'json' || type.includes('json')) {
     if (!text)
       return undefined
     try {
@@ -243,6 +313,20 @@ function isRawBodyInit(value: unknown): value is FormData | URLSearchParams | Bl
   )
 }
 
+function resolveSignal(userSignal?: AbortSignal, timeoutMs?: number): AbortSignal | undefined {
+  if (timeoutMs === undefined || timeoutMs <= 0) {
+    return userSignal
+  }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  if (!userSignal) {
+    return timeoutSignal
+  }
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([userSignal, timeoutSignal])
+  }
+  return userSignal
+}
+
 export function createTypedClient<T>(options: TypedClientOptions): TypedClient<T> {
   const base = options.baseUrl.replace(/\/+$/, '')
   const doFetch = options.fetch ?? globalThis.fetch
@@ -253,12 +337,26 @@ export function createTypedClient<T>(options: TypedClientOptions): TypedClient<T
     return options.headers ?? {}
   }
 
+  async function executeFetch(url: string, init: RequestInit): Promise<Response> {
+    let finalInit = init
+    if (options.onRequest) {
+      const modified = await options.onRequest(url, finalInit)
+      if (modified)
+        finalInit = modified
+    }
+    const response = await doFetch(url, finalInit)
+    if (options.onResponse) {
+      await options.onResponse(response)
+    }
+    return response
+  }
+
   async function send(
     method: string,
     path: string,
     body: unknown,
     hasBody: boolean,
-    opts?: TypedRequestOptions<Record<string, string>>,
+    opts?: TypedRequestOptions<Record<string, string | undefined>>,
   ): Promise<unknown> {
     const url = withQuery(`${base}${fillParams(path, opts?.params)}`, opts?.query)
 
@@ -275,15 +373,26 @@ export function createTypedClient<T>(options: TypedClientOptions): TypedClient<T
       }
     }
 
-    const response = await doFetch(url, {
+    const signal = resolveSignal(opts?.signal, opts?.timeout ?? options.timeout)
+    const response = await executeFetch(url, {
       method,
       headers,
       ...(serializedBody !== undefined ? { body: serializedBody } : {}),
       ...(options.credentials ? { credentials: options.credentials } : {}),
-      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(signal ? { signal } : {}),
     })
 
-    const parsed = await readBody(response)
+    if (method === 'HEAD') {
+      if (!response.ok) {
+        const error = new TypedClientError(response, undefined)
+        if (options.onError)
+          return options.onError(error)
+        throw error
+      }
+      return response.headers
+    }
+
+    const parsed = await readBody(response, opts?.responseType)
 
     if (!response.ok) {
       const error = new TypedClientError(response, parsed)
@@ -300,18 +409,25 @@ export function createTypedClient<T>(options: TypedClientOptions): TypedClient<T
     post: ((path: string, body: unknown, opts?: any) => send('POST', path, body, true, opts)) as TypedClient<T>['post'],
     put: ((path: string, body: unknown, opts?: any) => send('PUT', path, body, true, opts)) as TypedClient<T>['put'],
     patch: ((path: string, body: unknown, opts?: any) => send('PATCH', path, body, true, opts)) as TypedClient<T>['patch'],
-    delete: ((path: string, opts?: any) => send('DELETE', path, undefined, false, opts)) as TypedClient<T>['delete'],
+    delete: ((path: string, opts?: any) => {
+      const hasBody = Boolean(opts && 'body' in opts && opts.body !== undefined)
+      return send('DELETE', path, hasBody ? opts.body : undefined, hasBody, opts)
+    }) as TypedClient<T>['delete'],
+    head: ((path: string, opts?: any) => send('HEAD', path, undefined, false, opts)) as TypedClient<T>['head'],
+    options: ((path: string, opts?: any) => send('OPTIONS', path, undefined, false, opts)) as TypedClient<T>['options'],
 
     async raw(method, path, init) {
-      const { params, query, headers: extraHeaders, ...rest } = init ?? {}
+      const { params, query, headers: extraHeaders, timeout, signal: userSignal, ...rest } = init ?? {}
       const url = withQuery(`${base}${fillParams(path, params)}`, query)
       const headers = mergeHeaders(await baseHeaders(), extraHeaders)
+      const signal = resolveSignal(userSignal ?? undefined, timeout ?? options.timeout)
 
-      return await doFetch(url, {
+      return await executeFetch(url, {
         ...(options.credentials ? { credentials: options.credentials } : {}),
         ...rest,
         method,
         headers,
+        ...(signal ? { signal } : {}),
       })
     },
   }

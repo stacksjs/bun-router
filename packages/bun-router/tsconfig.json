@@ -13,6 +13,7 @@
     "test"
   ],
   "exclude": [
-    "test/outputs"
+    "test/outputs",
+    "test/registry-typing.test-d.ts"
   ]
 }

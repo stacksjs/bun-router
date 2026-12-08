@@ -145,8 +145,21 @@ export type {
 // Validation (Laravel-style rules, custom rules, middleware)
 export * from './validation/validator'
 
-// Named-route URL generation
-export { clearNamedRoutes, getNamedRoutePath, getNamedRoutes, registerNamedRoute, url, type UrlOptions } from './url'
+// Named-route URL generation & signed URLs
+export {
+  clearNamedRoutes,
+  getNamedRoutePath,
+  getNamedRoutes,
+  hasValidSignature,
+  registerNamedRoute,
+  signedUrl,
+  temporarySignedUrl,
+  url,
+  type SignedUrlOptions,
+  type UrlOptions,
+  type UrlParams,
+  type VerifySignatureOptions,
+} from './url'
 
 // Path/template utilities
 export * from './utils'
