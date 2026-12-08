@@ -5,7 +5,8 @@
  */
 
 import { watch } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 export interface HotReloadConfig {
   enabled?: boolean
@@ -47,6 +48,7 @@ export class HotReloadManager {
     watchers: new Map(),
   }
 
+  private watchers = new Map<string, any>()
   private debounceTimer?: ReturnType<typeof setTimeout>
   private isReloading = false
 
@@ -132,12 +134,12 @@ export class HotReloadManager {
       return
 
     // Ensure state is initialized
-    if (!this.state || !this.state.watchers) {
+    if (!this.state) {
       this.initializeState()
     }
 
-    // Clear existing watchers
-    this.state.watchers.forEach((watcher) => {
+    // Clear this instance's own watchers (never clobber other instances)
+    this.watchers.forEach((watcher) => {
       try {
         watcher.close()
       }
@@ -145,7 +147,7 @@ export class HotReloadManager {
         // Ignore errors when closing watchers
       }
     })
-    this.state.watchers.clear()
+    this.watchers.clear()
 
     // Setup new watchers
     for (const watchPath of this.config.watchPaths) {
@@ -157,7 +159,7 @@ export class HotReloadManager {
           }
         })
 
-        this.state.watchers.set(watchPath, watcher)
+        this.watchers.set(watchPath, watcher)
 
         if (this.config.verbose) {
           console.log(`👀 Watching: ${resolvedPath}`)
@@ -204,12 +206,18 @@ export class HotReloadManager {
   }
 
   /**
-   * Check if file should be ignored
+   * Check if file should be ignored (matches exact path segments, not substrings like 'route-builder.ts')
    */
   private shouldIgnoreFile(filePath: string): boolean {
-    return this.config.ignorePaths.some(ignorePath =>
-      filePath.includes(ignorePath),
-    )
+    const normalized = filePath.replace(/\\/g, '/')
+    const segments = normalized.split('/').filter(Boolean)
+    return this.config.ignorePaths.some((ignorePath) => {
+      const cleanIgnore = ignorePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+      if (cleanIgnore.includes('/')) {
+        return normalized.includes(`/${cleanIgnore}/`) || normalized.endsWith(`/${cleanIgnore}`)
+      }
+      return segments.includes(cleanIgnore)
+    })
   }
 
   /**
@@ -303,7 +311,7 @@ export class HotReloadManager {
       reloadCount: this.state.reloadCount,
       lastReload: this.state.lastReload,
       uptime: Date.now() - this.state.lastReload,
-      watchedPaths: Array.from(this.state.watchers.keys()),
+      watchedPaths: Array.from(this.watchers.keys()),
       preservedKeys: Object.keys(this.state.preservedState),
     }
   }
@@ -317,8 +325,8 @@ export class HotReloadManager {
       clearTimeout(this.debounceTimer)
     }
 
-    // Close all watchers
-    this.state.watchers.forEach((watcher) => {
+    // Close this instance's watchers
+    this.watchers.forEach((watcher) => {
       try {
         watcher.close()
       }
@@ -326,7 +334,7 @@ export class HotReloadManager {
         // Ignore errors when closing watchers
       }
     })
-    this.state.watchers.clear()
+    this.watchers.clear()
 
     if (this.config.verbose) {
       console.log('🛑 Hot reload stopped')
@@ -410,10 +418,20 @@ export const HotReloadUtils = {
     const reloadConfig = async (): Promise<T> => {
       if (configPath) {
         try {
-          // Clear require cache for config file
-          // Note: Dynamic config reloading would require proper import handling
-          const newConfig = {}
-          currentConfig = { ...currentConfig, ...newConfig }
+          const resolved = resolve(configPath)
+          if (resolved.endsWith('.json')) {
+            const parsed = await Bun.file(resolved).json()
+            if (parsed && typeof parsed === 'object') {
+              currentConfig = { ...currentConfig, ...parsed }
+            }
+          }
+          else {
+            const mod = await import(`${pathToFileURL(resolved).href}?t=${Date.now()}`)
+            const loaded = mod.default ?? mod
+            if (loaded && typeof loaded === 'object') {
+              currentConfig = { ...currentConfig, ...loaded }
+            }
+          }
         }
         catch (err) {
           console.error('Failed to reload config:', err)
@@ -440,16 +458,14 @@ export const HotReloadUtils = {
  */
 export const HotReloadHelpers = {
   /**
-   * Create hot-reloadable route handlers
+   * Create hot-reloadable route handlers (cache-busted ESM import)
    */
   createHotHandler: (handlerPath: string) => {
     return async (request: Request): Promise<Response> => {
       try {
-        // Clear module cache in hot reload mode
-        delete require.cache[require.resolve(handlerPath)]
-
-        // Load the handler dynamically
-        const handlerModule = await import(handlerPath)
+        const resolved = resolve(handlerPath)
+        const specifier = `${pathToFileURL(resolved).href}?t=${Date.now()}`
+        const handlerModule = await import(specifier)
         const handler = handlerModule.default || handlerModule
 
         if (typeof handler === 'function') {
@@ -467,33 +483,24 @@ export const HotReloadHelpers = {
   },
 
   /**
-   * Create hot-reloadable middleware
+   * Create hot-reloadable middleware (fail-closed: never bypasses middleware on load error)
    */
   createHotMiddleware: (middlewarePath: string) => {
     return async (request: Request, next: () => Promise<Response>): Promise<Response> => {
       try {
-        // Clear module cache in hot reload mode
-        delete require.cache[require.resolve(middlewarePath)]
-
-        // Load the middleware dynamically
-        const middlewareModule = await import(middlewarePath)
+        const resolved = resolve(middlewarePath)
+        const specifier = `${pathToFileURL(resolved).href}?t=${Date.now()}`
+        const middlewareModule = await import(specifier)
         const middleware = middlewareModule.default || middlewareModule
 
         if (typeof middleware === 'function') {
           return await middleware(request, next)
         }
-        else {
-          // Fallback: add hot reload header and continue
-          const response = await next()
-          response.headers.set('X-Hot-Middleware', 'true')
-          return response
-        }
+        return new Response('Invalid hot middleware export', { status: 500 })
       }
       catch (error) {
         console.error('Hot middleware error:', error)
-        const response = await next()
-        response.headers.set('X-Hot-Middleware', 'true')
-        return response
+        return new Response('Middleware Error', { status: 500 })
       }
     }
   },
@@ -523,7 +530,7 @@ export const HotReloadHelpers = {
     if (!server) {
       const port = config.port ?? 3000
       server = Bun.serve({
-        port: port === 0 ? undefined : port, // Use random port if 0
+        port, // 0 binds an ephemeral random port in Bun
         hostname: config.hostname || 'localhost',
 
         fetch: async (request) => {
@@ -539,7 +546,7 @@ export const HotReloadHelpers = {
       })
 
       hotReload.preserveState(serverKey, server)
-      console.log(`🚀 Development server started on http://${config.hostname || 'localhost'}:${config.port || 3000}`)
+      console.log(`🚀 Development server started on http://${config.hostname || 'localhost'}:${server.port}`)
     }
     else {
       console.log(`🔄 Development server reloaded`)
@@ -561,7 +568,7 @@ export const HotReloadHelpers = {
  */
 export const HotReloadDecorators = {
   /**
-   * Class decorator for hot-reloadable classes
+   * Class decorator for hot-reloadable classes (deterministic key per class)
    */
   hotReloadable: <T extends new (...args: any[]) => any>(constructor: T): T => {
     const className = constructor.name
@@ -570,21 +577,20 @@ export const HotReloadDecorators = {
       constructor(...args: any[]) {
         super(...args)
 
-        // Preserve instance state if hot reloading
+        // Preserve instance state if hot reloading using deterministic key
         if (HotReloadUtils.isHotReloadEnabled()) {
-          const stateKey = `class_${className}_${Date.now()}`
+          const stateKey = `class_${className}`
           const preserved = globalThis.__HOT_RELOAD_PRESERVE__?.[stateKey]
 
           if (preserved) {
             Object.assign(this, preserved)
           }
 
-          // Save state on next tick
-          setTimeout(() => {
+          queueMicrotask(() => {
             if (globalThis.__HOT_RELOAD_PRESERVE__) {
               globalThis.__HOT_RELOAD_PRESERVE__[stateKey] = { ...this }
             }
-          }, 0)
+          })
         }
       }
     } as T

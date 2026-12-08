@@ -276,7 +276,7 @@ export class TypeScriptUtilities {
  * Generated automatically from route definitions
  */
 
-import type { EnhancedRequest } from '../types'
+import type { EnhancedRequest } from '@stacksjs/bun-router'
 
 export class TypeSafeRouteBuilder {
 `
@@ -434,7 +434,7 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
    * Generate imports section
    */
   private generateImports(): string {
-    return `import type { EnhancedRequest } from '../types'
+    return `import type { EnhancedRequest } from '@stacksjs/bun-router'
 
 // Generated route types`
   }
@@ -484,7 +484,7 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
     let output = '// Route registry type\nexport interface RouteRegistry {\n'
 
     routes.forEach((route) => {
-      const key = `'${route.method} ${route.pattern}'`
+      const key = JSON.stringify(`${route.method} ${route.pattern}`)
       const handlerType = `${route.method}${this.pathToTypeName(route.pattern)}Handler`
       output += `  ${key}: ${handlerType}\n`
     })
@@ -545,70 +545,145 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
   }
 
   /**
-   * Convert TypeScript type to validation schema
+   * Convert TypeScript type expression to ValidationSchema (supports object literals, arrays, primitives)
    */
-  private typeToSchema(type: string): ValidationSchema {
-    // Simplified type to schema conversion
-    if (type.includes('string')) {
+  private typeToSchema(rawType: string): ValidationSchema {
+    const type = rawType.trim()
+
+    // Object literal type: { id: number; name?: string }
+    if (type.startsWith('{') && type.endsWith('}')) {
+      const inner = type.slice(1, -1).trim()
+      const properties: Record<string, ValidationSchema> = {}
+      const required: string[] = []
+
+      if (inner.length > 0) {
+        const entries = inner.split(/[;\n,]+/).map(s => s.trim()).filter(Boolean)
+        for (const entry of entries) {
+          const match = /^([A-Za-z_$][\w$]*)(\?)?\s*:\s*(.+)$/.exec(entry)
+          if (match) {
+            const [, propName, optionalMark, propType] = match
+            properties[propName] = this.typeToSchema(propType)
+            if (!optionalMark) {
+              required.push(propName)
+            }
+          }
+        }
+      }
+
+      return {
+        type: 'object',
+        properties,
+        ...(required.length > 0 ? { required } : {}),
+      }
+    }
+
+    // Array shorthand: T[] or Array<T>
+    if (type.endsWith('[]')) {
+      return { type: 'array', items: this.typeToSchema(type.slice(0, -2)) }
+    }
+    const arrayMatch = /^Array<(.+)>$/.exec(type)
+    if (arrayMatch) {
+      return { type: 'array', items: this.typeToSchema(arrayMatch[1]) }
+    }
+
+    // Exact primitives
+    if (type === 'string') {
       return { type: 'string' }
     }
-    else if (type.includes('number')) {
+    if (type === 'number' || type === 'bigint') {
       return { type: 'number' }
     }
-    else if (type.includes('boolean')) {
+    if (type === 'boolean') {
       return { type: 'boolean' }
     }
-    else if (type.includes('[]')) {
-      return { type: 'array', items: { type: 'string' } }
-    }
-    else {
-      return { type: 'object' }
-    }
+
+    return { type: 'object' }
   }
 
   /**
    * Convert TypeScript type to OpenAPI schema
    */
   private typeToOpenAPISchema(type: string): any {
-    if (type.includes('string')) {
-      return { type: 'string' }
+    return this.typeToSchema(type)
+  }
+
+  private validateAgainstSchema(
+    data: Record<string, any> | undefined,
+    expectedType: string,
+    location: string,
+    coerceStrings = false,
+  ): string[] {
+    const schema = this.typeToSchema(expectedType)
+    const errors: string[] = []
+    if (schema.type !== 'object' || !schema.properties) {
+      return errors
     }
-    else if (type.includes('number')) {
-      return { type: 'number' }
+
+    const obj = data && typeof data === 'object' ? data : {}
+    for (const reqKey of schema.required ?? []) {
+      if (obj[reqKey] === undefined || obj[reqKey] === null || obj[reqKey] === '') {
+        errors.push(`Missing required ${location} field: ${reqKey}`)
+      }
     }
-    else if (type.includes('boolean')) {
-      return { type: 'boolean' }
+
+    for (const [key, propSchema] of Object.entries(schema.properties)) {
+      const value = obj[key]
+      if (value === undefined)
+        continue
+      if (propSchema.type === 'number') {
+        const isNum = typeof value === 'number'
+          || (coerceStrings && typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)))
+        if (!isNum) {
+          errors.push(`Invalid ${location} field "${key}": expected number`)
+        }
+      }
+      else if (propSchema.type === 'boolean') {
+        const isBool = typeof value === 'boolean'
+          || (coerceStrings && (value === 'true' || value === 'false'))
+        if (!isBool) {
+          errors.push(`Invalid ${location} field "${key}": expected boolean`)
+        }
+      }
+      else if (propSchema.type === 'string' && typeof value !== 'string') {
+        errors.push(`Invalid ${location} field "${key}": expected string`)
+      }
+      else if (propSchema.type === 'array' && !Array.isArray(value)) {
+        errors.push(`Invalid ${location} field "${key}": expected array`)
+      }
     }
-    else if (type.includes('[]')) {
-      return { type: 'array', items: { type: 'string' } }
-    }
-    else {
-      return { type: 'object' }
-    }
+
+    return errors
   }
 
   /**
    * Validate request parameters
    */
-  private validateParams(_req: EnhancedRequest, _expectedType: string): string[] {
-    // Simplified validation - in a real implementation, this would use a proper type checker
-    return []
+  private validateParams(req: EnhancedRequest, expectedType: string): string[] {
+    return this.validateAgainstSchema((req as any).params, expectedType, 'param', true)
   }
 
   /**
    * Validate query parameters
    */
-  private validateQuery(_req: EnhancedRequest, _expectedType: string): string[] {
-    // Simplified validation
-    return []
+  private validateQuery(req: EnhancedRequest, expectedType: string): string[] {
+    let queryObj: Record<string, string> = {}
+    try {
+      queryObj = Object.fromEntries(new URL(req.url).searchParams.entries())
+    }
+    catch {
+      queryObj = (req as any).query || {}
+    }
+    return this.validateAgainstSchema(queryObj, expectedType, 'query', true)
   }
 
   /**
    * Validate request body
    */
-  private validateBody(_req: EnhancedRequest, _expectedType: string): string[] {
-    // Simplified validation
-    return []
+  private validateBody(req: EnhancedRequest, expectedType: string): string[] {
+    const parsedBody = (req as any).jsonBody ?? (typeof req.body === 'object' && !(req.body instanceof ReadableStream) ? req.body : undefined)
+    if (!parsedBody)
+      return []
+    return this.validateAgainstSchema(parsedBody as Record<string, any>, expectedType, 'body', false)
   }
 }
 

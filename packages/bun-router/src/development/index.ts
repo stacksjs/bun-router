@@ -48,11 +48,11 @@ export class DevelopmentTools {
 
   constructor(config: DevelopmentConfig = {}) {
     this.config = {
+      ...config,
       debug: { enabled: true, ...config.debug },
       profiling: { enabled: true, sampleRate: 0.1, ...config.profiling },
       inspection: { enabled: true, trackStats: true, ...config.inspection },
       typescript: { generateTypes: true, ...config.typescript },
-      ...config,
     }
 
     // Initialize components
@@ -313,10 +313,13 @@ export class DevelopmentRouter {
           return originalRegister(method, pattern, handler, { ...options, profile: true })
         }
 
-        callback()
-
-        // Restore original register function
-        this.registerRoute = originalRegister
+        try {
+          callback()
+        }
+        finally {
+          // Always restore original register function even if callback throws
+          this.registerRoute = originalRegister
+        }
       },
     }
   }
@@ -462,6 +465,18 @@ export const DevelopmentPresets = {
 }
 
 // Export all components
+export {
+  createHotReloadMiddleware,
+  getHotReload,
+  HotReloadDecorators,
+  HotReloadFactory,
+  HotReloadHelpers,
+  HotReloadManager,
+  HotReloadUtils,
+  initializeHotReload,
+} from './hot-reload'
+export type { HotReloadConfig, HotReloadState } from './hot-reload'
+
 export {
   PerformanceProfiler,
   PerformanceProfilingHelpers,

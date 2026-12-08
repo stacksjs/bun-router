@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
+import fs from 'node:fs/promises'
 import process from 'node:process'
 
 interface DocsOptions {
@@ -26,125 +27,204 @@ interface RouteDoc {
   security?: string[]
 }
 
+function escapeMarkdownCell(value: string): string {
+  return String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+}
+
 /**
  * Extracts route parameters from a path
  * @example "/users/{id}" -> { id: "string" }
+ * @example "/users/:id" -> { id: "string" }
  */
-function extractRouteParams(path: string): { [key: string]: string } {
+export function extractRouteParams(path: string): { [key: string]: string } {
   const params: { [key: string]: string } = {}
-  const matches = path.match(/\{([^}]+)\}/g)
+  const braceMatches = path.match(/\{([^}]+)\}/g)
 
-  if (matches) {
-    matches.forEach((match) => {
+  if (braceMatches) {
+    braceMatches.forEach((match) => {
       const param = match.slice(1, -1)
-      // Check for type annotations in the parameter name
-      const [name, type] = param.split(':')
+      const [rawName, type] = param.split(':')
+      const name = rawName.replace(/\?$/, '')
       params[name] = type || 'string'
     })
+  }
+
+  const withoutBraces = path.replace(/\{[^}]+\}/g, '')
+  const colonMatches = withoutBraces.matchAll(/(?:^|\/):([a-zA-Z_]\w*)/g)
+  for (const match of colonMatches) {
+    const name = match[1]
+    if (!(name in params)) {
+      params[name] = 'string'
+    }
   }
 
   return params
 }
 
 /**
- * Attempts to load JSDoc comments from an action handler file
+ * Linear-time JSDoc block parser (no super-linear regex backtracking).
+ * Strips leading `*` markers, supports multi-line tags, and flushes standalone request examples.
+ */
+export function parseActionJSDoc(source: string): Partial<RouteDoc> {
+  const startIdx = source.indexOf('/**')
+  if (startIdx === -1)
+    return {}
+  const endIdx = source.indexOf('*/', startIdx + 3)
+  if (endIdx === -1)
+    return {}
+
+  const rawLines = source.slice(startIdx + 3, endIdx).split(/\r?\n/)
+  const lines = rawLines.map(line => line.replace(/^\s*\*\s?/, ''))
+
+  let description = ''
+  const params: { [key: string]: string } = {}
+  const query: { [key: string]: string } = {}
+  const body: { [key: string]: string } = {}
+  const responses: { [key: string]: string } = {}
+  const examples: { request?: string, response?: string }[] = []
+  const tags: string[] = []
+  const security: string[] = []
+  let deprecated = false
+
+  let currentExample: { request?: string, response?: string } = {}
+  let i = 0
+
+  const flushExample = (): void => {
+    if (currentExample.request !== undefined || currentExample.response !== undefined) {
+      examples.push(currentExample)
+      currentExample = {}
+    }
+  }
+
+  const collectContinuation = (initial: string): string => {
+    const parts = [initial]
+    while (i + 1 < lines.length && !lines[i + 1].trimStart().startsWith('@')) {
+      i++
+      parts.push(lines[i].trim())
+    }
+    return parts.filter(Boolean).join(' ').trim()
+  }
+
+  for (; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (!trimmed.startsWith('@'))
+      continue
+
+    if (trimmed.startsWith('@deprecated')) {
+      deprecated = true
+      continue
+    }
+
+    if (trimmed.startsWith('@description')) {
+      const rest = trimmed.slice('@description'.length).trim()
+      description = collectContinuation(rest)
+      continue
+    }
+
+    const tagMatch = /^@tags?\s+(.+)$/.exec(trimmed)
+    if (tagMatch) {
+      tags.push(...tagMatch[1].split(/\s*,\s*/).filter(Boolean))
+      continue
+    }
+
+    const secMatch = /^@security\s+(.+)$/.exec(trimmed)
+    if (secMatch) {
+      security.push(secMatch[1].trim())
+      continue
+    }
+
+    const paramMatch = /^@param\s+\{([^}]+)\}\s+([\w.]+)\s*(.*)$/.exec(trimmed)
+    if (paramMatch) {
+      const [, type, name, firstDesc] = paramMatch
+      const cleanDesc = collectContinuation(firstDesc)
+      const formatted = cleanDesc ? `${type} - ${cleanDesc}` : type
+      if (name.startsWith('query.')) {
+        query[name.slice(6)] = formatted
+      }
+      else if (name.startsWith('body.')) {
+        body[name.slice(5)] = formatted
+      }
+      else {
+        params[name] = formatted
+      }
+      continue
+    }
+
+    const respMatch = /^@response\s+\{(\d+)\}\s*(.*)$/.exec(trimmed)
+    if (respMatch) {
+      const [, code, firstDesc] = respMatch
+      responses[code] = collectContinuation(firstDesc)
+      continue
+    }
+
+    const exMatch = /^@example\s+(request|response)\b/.exec(trimmed)
+    if (exMatch) {
+      const exType = exMatch[1]
+      // Advance to opening ``` fence
+      let j = i + 1
+      while (j < lines.length && lines[j].trim() === '') j++
+      if (j < lines.length && lines[j].trim().startsWith('```')) {
+        const blockLines: string[] = []
+        j++
+        while (j < lines.length && !lines[j].trim().startsWith('```')) {
+          blockLines.push(lines[j])
+          j++
+        }
+        i = j
+        const content = blockLines.join('\n').trim()
+        if (exType === 'request') {
+          if (currentExample.request !== undefined) {
+            flushExample()
+          }
+          currentExample.request = content
+        }
+        else {
+          currentExample.response = content
+          flushExample()
+        }
+      }
+    }
+  }
+
+  flushExample()
+
+  return {
+    ...(description ? { description } : {}),
+    ...(Object.keys(params).length > 0 ? { params } : {}),
+    ...(Object.keys(query).length > 0 ? { query } : {}),
+    ...(Object.keys(body).length > 0 ? { body } : {}),
+    ...(Object.keys(responses).length > 0 ? { responses } : {}),
+    ...(examples.length > 0 ? { examples } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(security.length > 0 ? { security } : {}),
+    ...(deprecated ? { deprecated } : {}),
+  }
+}
+
+/**
+ * Attempts to load JSDoc comments from an action handler file (with canonical path containment)
  */
 async function loadActionDocs(handlerPath: string): Promise<Partial<RouteDoc>> {
   try {
-    const fullPath = join(process.cwd(), 'src/actions', `${handlerPath.replace(/\//g, '_').toLowerCase()}.ts`)
-    const source = await Bun.file(fullPath).text()
+    const actionsRoot = resolve(process.cwd(), 'src/actions')
+    const normalized = handlerPath.replace(/\.ts$/, '')
+    const candidates = [
+      resolve(actionsRoot, `${normalized}.ts`),
+      resolve(actionsRoot, `${normalized.replace(/\//g, '_').toLowerCase()}.ts`),
+    ]
 
-    // Basic JSDoc parser
-    const docComment = source.match(/\/\*\*([\s\S]*?)\*\//)
-    if (!docComment)
-      return {}
-
-    const doc = docComment[1]
-
-    // eslint-disable-next-line regexp/no-super-linear-backtracking
-    const description = doc.match(/@description\s+(.+?)(?=@|\n\s*\*\/|$)/s)?.[1].trim() || ''
-    const params: { [key: string]: string } = {}
-    const query: { [key: string]: string } = {}
-    const body: { [key: string]: string } = {}
-    const responses: { [key: string]: string } = {}
-    const examples: { request?: string, response?: string }[] = []
-    const tags: string[] = []
-    const security: string[] = []
-
-    // Parse @tags
-    const tagMatches = doc.match(/@tags?\s+(.+)/g)
-    if (tagMatches) {
-      tagMatches.forEach((match) => {
-        const tag = match.replace(/@tags?\s+/, '').trim()
-        tags.push(...tag.split(/\s*,\s*/))
-      })
-    }
-
-    // Parse @security
-    const securityMatches = doc.match(/@security\s+(.+)/g)
-    if (securityMatches) {
-      securityMatches.forEach((match) => {
-        const scheme = match.replace(/@security\s+/, '').trim()
-        security.push(scheme)
-      })
-    }
-
-    // Parse @param with enhanced type support
-    // eslint-disable-next-line regexp/no-super-linear-backtracking
-    const paramMatches = doc.matchAll(/@param\s+\{([^}]+)\}\s+(\w+(?:\.\w+)?)\s+(.+?)(?=@|\n\s*\*\/|$)/gs)
-    for (const match of paramMatches) {
-      const [, type, name, desc] = match
-      const cleanDesc = desc.trim()
-      if (name.startsWith('query.')) {
-        query[name.slice(6)] = `${type} - ${cleanDesc}`
+    for (const candidate of candidates) {
+      if (!candidate.startsWith(actionsRoot + sep)) {
+        continue
       }
-      else if (name.startsWith('body.')) {
-        body[name.slice(5)] = `${type} - ${cleanDesc}`
-      }
-      else {
-        params[name] = `${type} - ${cleanDesc}`
+      const file = Bun.file(candidate)
+      if (await file.exists()) {
+        const source = await file.text()
+        return parseActionJSDoc(source)
       }
     }
 
-    // Parse @response with enhanced status code descriptions
-    // eslint-disable-next-line regexp/no-super-linear-backtracking
-    const responseMatches = doc.matchAll(/@response\s+\{(\d+)\}\s+(.+?)(?=@|\n\s*\*\/|$)/gs)
-    for (const match of responseMatches) {
-      const [, code, desc] = match
-      responses[code] = desc.trim()
-    }
-
-    // Parse @example blocks
-    // eslint-disable-next-line regexp/no-super-linear-backtracking
-    const exampleMatches = doc.matchAll(/@example\s+(request|response)[\t\v\f\r \xA0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]*\n\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```/g)
-    let currentExample: { request?: string, response?: string } = {}
-
-    for (const match of exampleMatches) {
-      const [, type, content] = match
-      if (type === 'request') {
-        currentExample = { request: content.trim() }
-      }
-      else if (type === 'response') {
-        currentExample.response = content.trim()
-        examples.push(currentExample)
-        currentExample = {}
-      }
-    }
-
-    // Check for @deprecated tag
-    const deprecated = doc.includes('@deprecated')
-
-    return {
-      description,
-      params,
-      query,
-      body,
-      responses,
-      examples: examples.length > 0 ? examples : undefined,
-      tags: tags.length > 0 ? tags : undefined,
-      security: security.length > 0 ? security : undefined,
-      deprecated,
-    }
+    return {}
   }
   catch (error) {
     if (error instanceof Error) {
@@ -233,7 +313,7 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
         markdown += '| Parameter | Description |\n'
         markdown += '|-----------|-------------|\n'
         for (const [name, desc] of Object.entries(route.params!)) {
-          markdown += `| ${name} | ${desc} |\n`
+          markdown += `| ${escapeMarkdownCell(name)} | ${escapeMarkdownCell(desc)} |\n`
         }
         markdown += '\n'
       }
@@ -243,7 +323,7 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
         markdown += '| Parameter | Description |\n'
         markdown += '|-----------|-------------|\n'
         for (const [name, desc] of Object.entries(route.query!)) {
-          markdown += `| ${name} | ${desc} |\n`
+          markdown += `| ${escapeMarkdownCell(name)} | ${escapeMarkdownCell(desc)} |\n`
         }
         markdown += '\n'
       }
@@ -253,7 +333,7 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
         markdown += '| Field | Description |\n'
         markdown += '|-------|-------------|\n'
         for (const [name, desc] of Object.entries(route.body!)) {
-          markdown += `| ${name} | ${desc} |\n`
+          markdown += `| ${escapeMarkdownCell(name)} | ${escapeMarkdownCell(desc)} |\n`
         }
         markdown += '\n'
       }
@@ -263,7 +343,7 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
         markdown += '| Status | Description |\n'
         markdown += '|--------|-------------|\n'
         for (const [code, desc] of Object.entries(route.responses!)) {
-          markdown += `| ${code} | ${desc} |\n`
+          markdown += `| ${escapeMarkdownCell(code)} | ${escapeMarkdownCell(desc)} |\n`
         }
         markdown += '\n'
       }
@@ -342,7 +422,8 @@ export async function generateApiDocs(options: DocsOptions = {}): Promise<void> 
 
           if (typeof route.handler === 'string') {
             const actionDocs = await loadActionDocs(route.handler)
-            Object.assign(routeDoc, actionDocs)
+            const mergedParams = { ...routeDoc.params, ...actionDocs.params }
+            Object.assign(routeDoc, actionDocs, { params: mergedParams })
           }
 
           routes.push(routeDoc)
@@ -374,7 +455,8 @@ export async function generateApiDocs(options: DocsOptions = {}): Promise<void> 
 
           if (typeof route.handler === 'string') {
             const actionDocs = await loadActionDocs(route.handler)
-            Object.assign(routeDoc, actionDocs)
+            const mergedParams = { ...routeDoc.params, ...actionDocs.params }
+            Object.assign(routeDoc, actionDocs, { params: mergedParams })
           }
 
           routes.push(routeDoc)
@@ -387,8 +469,9 @@ export async function generateApiDocs(options: DocsOptions = {}): Promise<void> 
       }
     }
 
-    // Generate and write markdown
+    // Generate and write markdown (ensure parent directory exists)
     const markdown = generateMarkdown(routes, { groupBy, includeExamples })
+    await fs.mkdir(dirname(resolve(output)), { recursive: true })
     await Bun.write(output, markdown)
   }
   catch (error) {

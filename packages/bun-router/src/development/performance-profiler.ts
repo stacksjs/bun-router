@@ -241,6 +241,11 @@ export class PerformanceProfiler {
         startTime: startPoint.timestamp,
         endTime,
       })
+      const phasePoints = profile.phases[phase]
+      const endPoint = phasePoints[phasePoints.length - 1]
+      if (endPoint) {
+        endPoint.duration = duration
+      }
     }
   }
 
@@ -427,10 +432,29 @@ export class PerformanceProfiler {
   }
 
   /**
+   * Disconnect GC observer and release all profiler resources
+   */
+  dispose(): void {
+    try {
+      this.gcObserver?.disconnect()
+    }
+    catch {
+      // ignore disconnect errors
+    }
+    this.gcObserver = undefined
+    this.clear()
+  }
+
+  /**
    * Determine if request should be profiled
    */
   private shouldProfile(): boolean {
-    return Math.random() < (this.config.sampleRate || 0.1)
+    const rate = this.config.sampleRate ?? 0.1
+    if (rate <= 0)
+      return false
+    if (rate >= 1)
+      return true
+    return Math.random() < rate
   }
 
   /**
@@ -546,11 +570,34 @@ export class PerformanceProfiler {
       this.metrics.p99ResponseTime = durations[Math.floor(durations.length * 0.99)]
     }
 
-    // Update memory metrics
+    // Update memory, CPU, and RPS metrics
     const memoryUsages = profiles.map(p => p.memory.peak.heapUsed)
     if (memoryUsages.length > 0) {
       this.metrics.memoryUsageAverage = memoryUsages.reduce((sum, m) => sum + m, 0) / memoryUsages.length
       this.metrics.memoryUsagePeak = Math.max(...memoryUsages)
+    }
+
+    const cpuUsages = profiles.map(p => (p.cpu.userTime + p.cpu.systemTime) / 1000)
+    if (cpuUsages.length > 0) {
+      this.metrics.cpuUsageAverage = cpuUsages.reduce((sum, c) => sum + c, 0) / cpuUsages.length
+    }
+
+    if (profiles.length >= 2) {
+      let minStart = Infinity
+      let maxEnd = -Infinity
+      for (const p of profiles) {
+        if (p.startTime < minStart)
+          minStart = p.startTime
+        const end = p.endTime ?? p.startTime
+        if (end > maxEnd)
+          maxEnd = end
+      }
+      const spanSeconds = Math.max((maxEnd - minStart) / 1000, 0.001)
+      this.metrics.requestsPerSecond = profiles.length / spanSeconds
+    }
+    else if (profiles.length === 1) {
+      const durSec = Math.max((profiles[0].totalDuration || 1) / 1000, 0.001)
+      this.metrics.requestsPerSecond = 1 / durSec
     }
 
     // Update slowest routes

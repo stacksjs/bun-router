@@ -90,6 +90,7 @@ export class RouteInspector {
   private routes = new Map<string, RouteMetadata>()
   private groups = new Map<string, RouteGroup>()
   private routeStats = new Map<string, RouteMetadata['stats']>()
+  private routeSeq = 0
 
   /**
    * Register a route for inspection
@@ -104,6 +105,7 @@ export class RouteInspector {
     const id = this.generateRouteId(method, pattern)
 
     const metadata: RouteMetadata = {
+      ...options,
       id,
       method: method.toUpperCase(),
       pattern,
@@ -120,7 +122,7 @@ export class RouteInspector {
         order: index,
       })),
       params: this.extractRouteParameters(pattern),
-      constraints: {},
+      constraints: options.constraints ?? {},
       metadata: {
         registeredAt: Date.now(),
         ...this.getCallSiteInfo(),
@@ -130,8 +132,8 @@ export class RouteInspector {
         hits: 0,
         averageResponseTime: 0,
         errors: 0,
+        ...options.stats,
       },
-      ...options,
     }
 
     this.routes.set(id, metadata)
@@ -158,7 +160,8 @@ export class RouteInspector {
       }
 
       if (filter.pattern) {
-        const regex = new RegExp(filter.pattern.replace(/\*/g, '.*'))
+        const escaped = filter.pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+        const regex = new RegExp(escaped)
         routes = routes.filter(route => regex.test(route.pattern))
       }
 
@@ -383,10 +386,10 @@ export class RouteInspector {
   }
 
   /**
-   * Generate unique route ID
+   * Generate unique route ID (monotonic sequence prevents same-millisecond collisions)
    */
   private generateRouteId(method: string, pattern: string): string {
-    return `${method.toLowerCase()}_${pattern.replace(/[^a-z0-9]/gi, '_')}_${Date.now()}`
+    return `${method.toLowerCase()}_${pattern.replace(/[^a-z0-9]/gi, '_')}_${Date.now()}_${++this.routeSeq}`
   }
 
   /**
@@ -541,9 +544,20 @@ export class RouteInspector {
   }
 
   /**
-   * Export routes to CSV format
+   * Export routes to CSV format (RFC-4180 quoting with spreadsheet formula-injection guard)
    */
   private exportToCsv(routes: RouteMetadata[]): string {
+    const escapeCsvCell = (raw: string): string => {
+      let safe = String(raw)
+      if (/^[=+\-@\t\r]/.test(safe)) {
+        safe = `'${safe}`
+      }
+      if (/[",\r\n]/.test(safe)) {
+        return `"${safe.replace(/"/g, '""')}"`
+      }
+      return safe
+    }
+
     const headers = ['Method', 'Pattern', 'Handler', 'Middleware', 'Hits', 'Avg Response Time', 'Errors']
     const rows = routes.map(route => [
       route.method,
@@ -555,7 +569,7 @@ export class RouteInspector {
       route.stats.errors.toString(),
     ])
 
-    return [headers, ...rows].map(row => row.join(',')).join('\n')
+    return [headers, ...rows].map(row => row.map(escapeCsvCell).join(',')).join('\n')
   }
 
   /**
@@ -605,7 +619,9 @@ export class RouteInspector {
     }
 
     routes.forEach((route) => {
-      const path = route.pattern.replace(/\{([^}]+)\}/g, '{$1}')
+      const path = route.pattern
+        .replace(/\{([^}:?]+)(?:\?)?(?::[^}]+)?\}/g, '{$1}')
+        .replace(/:([a-zA-Z_]\w*)(?:\?)?/g, '{$1}')
       const method = route.method.toLowerCase()
 
       if (!openapi.paths[path]) {
@@ -727,23 +743,25 @@ export const RouteInspectionHelpers = {
   },
 
   /**
-   * Export routes to file
+   * Export routes to file (writes to disk via Bun.write when filename is supplied)
    */
-  exportRoutes: (format: 'json' | 'csv' | 'markdown' | 'openapi' = 'json', filename?: string): void => {
+  exportRoutes: async (format: 'json' | 'csv' | 'markdown' | 'openapi' = 'json', filename?: string): Promise<string> => {
     const inspector = getRouteInspector()
     if (!inspector) {
       console.log('Route inspector not initialized')
-      return
+      return ''
     }
 
     const content = inspector.exportRoutes(format)
 
     if (filename) {
-      // In a real implementation, you'd write to file
+      await Bun.write(filename, content)
       console.log(`Routes exported to ${filename}`)
     }
     else {
       console.log(content)
     }
+
+    return content
   },
 }

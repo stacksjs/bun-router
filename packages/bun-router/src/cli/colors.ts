@@ -25,5 +25,16 @@ export const chalk = {
   gray: (text: string) => `${colors.gray}${text}${colors.reset}`,
   bold: (text: string) => `${colors.bold}${text}${colors.reset}`,
   dim: (text: string) => `${colors.dim}${text}${colors.reset}`,
-  hex: (_color: string) => (text: string): string => text, // Simple passthrough for hex colors (color param ignored)
+  hex: (color: string) => (text: string): string => {
+    const clean = color.replace(/^#/, '')
+    const full = clean.length === 3
+      ? clean.split('').map(c => c + c).join('')
+      : clean
+    if (!/^[0-9a-f]{6}$/i.test(full))
+      return text
+    const r = Number.parseInt(full.slice(0, 2), 16)
+    const g = Number.parseInt(full.slice(2, 4), 16)
+    const b = Number.parseInt(full.slice(4, 6), 16)
+    return `\x1B[38;2;${r};${g};${b}m${text}${colors.reset}`
+  },
 }

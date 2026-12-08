@@ -7,6 +7,47 @@
 import type { EnhancedRequest } from '../types'
 import process from 'node:process'
 
+const SENSITIVE_DEBUG_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-auth-token',
+])
+
+const SENSITIVE_BODY_KEYS = new Set([
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'token',
+  'access_token',
+  'refresh_token',
+  'apikey',
+  'api_key',
+  'creditcard',
+  'credit_card',
+  'ssn',
+])
+
+function redactObjectFields(value: unknown, depth = 0): unknown {
+  if (depth > 5 || value === null || typeof value !== 'object')
+    return value
+  if (Array.isArray(value))
+    return value.map(item => redactObjectFields(item, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_BODY_KEYS.has(k.toLowerCase())) {
+      out[k] = '[REDACTED]'
+    }
+    else {
+      out[k] = redactObjectFields(v, depth + 1)
+    }
+  }
+  return out
+}
+
 export interface RouteDebugConfig {
   enabled?: boolean
   logLevel?: 'debug' | 'info' | 'warn' | 'error'
@@ -112,9 +153,13 @@ export class RouteDebugger {
       },
     }
 
-    // Include optional data based on config
+    // Include optional data based on config (redacting sensitive headers)
     if (this.config.includeHeaders) {
-      debugInfo.headers = Object.fromEntries(req.headers.entries())
+      const redactedHeaders: Record<string, string> = {}
+      req.headers.forEach((value, key) => {
+        redactedHeaders[key] = SENSITIVE_DEBUG_HEADERS.has(key.toLowerCase()) ? '[REDACTED]' : value
+      })
+      debugInfo.headers = redactedHeaders
     }
 
     if (this.config.includeQuery) {
@@ -250,10 +295,13 @@ export class RouteDebugger {
     if (!debugInfo)
       return null
 
-    // Calculate total time
-    debugInfo.timings.total = Object.values(debugInfo.timings)
-      .filter(t => t > 0)
-      .reduce((sum, t) => sum + t, 0)
+    // Calculate total time without double-counting an already-recorded total
+    if (debugInfo.timings.total <= 0) {
+      debugInfo.timings.total
+        = (debugInfo.timings.routeMatching > 0 ? debugInfo.timings.routeMatching : 0)
+        + (debugInfo.timings.middlewareExecution > 0 ? debugInfo.timings.middlewareExecution : 0)
+        + (debugInfo.timings.handlerExecution > 0 ? debugInfo.timings.handlerExecution : 0)
+    }
 
     // Update performance metrics
     const endMemory = process.memoryUsage()
@@ -321,22 +369,23 @@ export class RouteDebugger {
   }
 
   /**
-   * Capture request body safely
+   * Capture request body safely using req.clone() so downstream handlers can still read the stream
    */
   private async captureRequestBody(req: EnhancedRequest, debugInfo: RouteDebugInfo): Promise<void> {
     try {
+      const cloned = typeof req.clone === 'function' ? req.clone() : req
       if (req.headers.get('content-type')?.includes('application/json')) {
-        const text = await req.text()
+        const text = await cloned.text()
         if (text.length <= (this.config.maxBodySize || 1024 * 10)) {
-          debugInfo.body = JSON.parse(text)
+          debugInfo.body = redactObjectFields(JSON.parse(text))
         }
         else {
           debugInfo.body = `[Body too large: ${text.length} bytes]`
         }
       }
       else if (req.headers.get('content-type')?.includes('application/x-www-form-urlencoded')) {
-        const formData = await req.formData()
-        debugInfo.body = Object.fromEntries((formData as any).entries())
+        const formData = await cloned.formData()
+        debugInfo.body = redactObjectFields(Object.fromEntries((formData as any).entries()))
       }
     }
     catch (error) {

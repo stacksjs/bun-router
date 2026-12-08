@@ -1,5 +1,11 @@
+import { pathToFileURL } from 'node:url'
 import process from 'node:process'
 import { chalk } from './colors'
+
+function escapeGlobToRegExp(glob: string): RegExp {
+  const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+  return new RegExp(`^${escaped}$`)
+}
 
 /**
  * Formats console output with consistent styling
@@ -27,10 +33,13 @@ export const logger = {
 /**
  * Load router instance from the application
  */
-export async function loadRouter(): Promise<any> {
+export async function loadRouter(bustCache = false): Promise<any> {
   try {
     const routesFile = `${process.cwd()}/routes/index.ts`
-    const { router } = await import(routesFile)
+    const specifier = bustCache
+      ? `${pathToFileURL(routesFile).href}?t=${Date.now()}`
+      : routesFile
+    const { router } = await import(specifier)
 
     if (!router) {
       logger.error(`Could not find router instance in ${routesFile}.`)
@@ -64,24 +73,24 @@ export function setupDebouncedWatcher(
 }
 
 /**
- * Utility to get method color for console output
+ * Utility to get hex color for HTTP method
  */
 export function getMethodColor(method: string): string {
   switch (method.toUpperCase()) {
     case 'GET':
-      return chalk.cyan.toString()
+      return '#06B6D4'
     case 'POST':
-      return chalk.green.toString()
+      return '#22C55E'
     case 'PUT':
-      return chalk.yellow.toString()
+      return '#EAB308'
     case 'PATCH':
-      return chalk.yellow.toString()
+      return '#F59E0B'
     case 'DELETE':
-      return chalk.red.toString()
+      return '#EF4444'
     case 'OPTIONS':
-      return chalk.gray.toString()
+      return '#6B7280'
     default:
-      return chalk.white.toString()
+      return '#FFFFFF'
   }
 }
 
@@ -219,9 +228,9 @@ export async function testRoutes(options: {
 
     let filteredRoutes = routes
 
-    // Filter by path pattern
+    // Filter by path pattern (safely escape regex metacharacters)
     if (options.filter) {
-      const pattern = new RegExp(options.filter.replace(/\*/g, '.*'))
+      const pattern = escapeGlobToRegExp(options.filter)
       filteredRoutes = routes.filter((route: any) => pattern.test(route.path))
     }
 
@@ -241,6 +250,7 @@ export async function testRoutes(options: {
       total: 0,
       passed: 0,
       failed: 0,
+      skipped: 0,
       errors: [] as Array<{ route: string, error: string }>,
     }
 
@@ -248,7 +258,8 @@ export async function testRoutes(options: {
       results.total++
 
       // Skip routes with parameters for now (would need parameter generation)
-      if (route.path.includes('{')) {
+      if (route.path.includes('{') || /:[a-zA-Z_]/.test(route.path)) {
+        results.skipped++
         logger.debug(`Skipping parameterized route: ${route.method} ${route.path}`)
         continue
       }
@@ -285,6 +296,7 @@ export async function testRoutes(options: {
     console.log(`\n📊 Test Results:`)
     console.log(`  Total: ${results.total}`)
     console.log(`  Passed: ${chalk.green(String(results.passed))}`)
+    console.log(`  Skipped: ${chalk.yellow(String(results.skipped))}`)
     console.log(`  Failed: ${chalk.red(String(results.failed))}`)
 
     if (results.errors.length > 0) {
@@ -383,10 +395,16 @@ export async function clearCaches(options: { stats?: boolean }): Promise<void> {
       if (router.getCacheStats) {
         const stats = router.getCacheStats()
         console.log('📊 Cache statistics before clearing:')
-        console.log(`  Hit rate: ${stats.hitRate}%`)
-        console.log(`  Total hits: ${stats.hits}`)
-        console.log(`  Total misses: ${stats.misses}`)
-        console.log(`  Cache size: ${stats.size}`)
+        if (stats.hitRate !== undefined)
+          console.log(`  Hit rate: ${stats.hitRate}%`)
+        if (stats.hits !== undefined)
+          console.log(`  Total hits: ${stats.hits}`)
+        if (stats.misses !== undefined)
+          console.log(`  Total misses: ${stats.misses}`)
+        if (stats.size !== undefined)
+          console.log(`  Cache size: ${stats.size}`)
+        if (stats.maxSize !== undefined)
+          console.log(`  Max cache size: ${stats.maxSize}`)
       }
 
       if (router.routeCache) {
