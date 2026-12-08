@@ -1,3 +1,6 @@
+import { realpath } from 'node:fs/promises'
+import { resolve, sep } from 'node:path'
+
 /**
  * Static File Serving
  *
@@ -24,6 +27,10 @@ export interface StaticFileConfig {
    * Streamed responses support HTTP Range requests (206). Default: 5 MiB.
    */
   maxCacheFileSize?: number
+  /**
+   * Maximum total bytes retained in the in-memory file cache. Default: 50 MiB.
+   */
+  maxCacheTotalSize?: number
 }
 
 export interface FileCache {
@@ -50,9 +57,11 @@ export interface FileStats {
  */
 export class StaticFileServer {
   private config: Required<StaticFileConfig>
+  private resolvedRoot: string
+  private realRootPromise: Promise<string> | null = null
   private cache = new Map<string, FileCache>()
+  private cacheBytes = 0
   private stats = new Map<string, FileStats>()
-  private compressionCache = new Map<string, ArrayBuffer>()
 
   constructor(config: StaticFileConfig) {
     this.config = {
@@ -69,7 +78,29 @@ export class StaticFileServer {
       cacheControl: config.cacheControl ?? '',
       dotfiles: config.dotfiles ?? 'ignore',
       maxCacheFileSize: config.maxCacheFileSize ?? 5 * 1024 * 1024, // 5 MiB
+      maxCacheTotalSize: config.maxCacheTotalSize ?? 50 * 1024 * 1024, // 50 MiB
       ...config,
+    }
+    this.resolvedRoot = resolve(this.config.root)
+  }
+
+  private async getRealRoot(): Promise<string> {
+    if (!this.realRootPromise) {
+      this.realRootPromise = realpath(this.resolvedRoot).catch(() => this.resolvedRoot)
+    }
+    return this.realRootPromise
+  }
+
+  private async isContainedInRoot(candidatePath: string): Promise<boolean> {
+    try {
+      const [realRoot, realCandidate] = await Promise.all([
+        this.getRealRoot(),
+        realpath(candidatePath),
+      ])
+      return realCandidate === realRoot || realCandidate.startsWith(realRoot + sep)
+    }
+    catch {
+      return false
     }
   }
 
@@ -94,14 +125,13 @@ export class StaticFileServer {
       return new Response('Forbidden', { status: 403 })
     }
 
-    // Handle dotfiles
-    if (this.config.dotfiles !== 'allow' && pathname.includes('/.')) {
+    // Handle dotfiles across all path segments (never fall through to resolveFile!)
+    const hasDotSegment = pathname.split('/').some(seg => seg.length > 0 && seg.startsWith('.'))
+    if (this.config.dotfiles !== 'allow' && hasDotSegment) {
       if (this.config.dotfiles === 'deny') {
         return new Response('Forbidden', { status: 403 })
       }
-      if (this.config.fallthrough) {
-        return null
-      }
+      return this.config.fallthrough ? null : new Response('Not Found', { status: 404 })
     }
 
     // Try to serve file
@@ -166,7 +196,7 @@ export class StaticFileServer {
         }
       }
 
-      this.cache.set(filePath, fileCache)
+      this.setCachedEntry(filePath, fileCache)
       return this.serveCachedFile(request, fileCache, requestPath, startTime)
     }
     catch (error) {
@@ -191,8 +221,9 @@ export class StaticFileServer {
     const supportsGzip = acceptEncoding.includes('gzip')
     const useCompressed = supportsGzip && cached.compressed
 
-    // Set content type
+    // Set content type & nosniff
     headers.set('Content-Type', cached.mimeType)
+    headers.set('X-Content-Type-Options', 'nosniff')
 
     // Set ETag
     if (this.config.etag) {
@@ -230,22 +261,46 @@ export class StaticFileServer {
       headers.set('Cache-Control', cacheControl)
     }
 
-    // Set compression headers
+    // Set compression headers — always emit Vary when a compressed variant exists
     const content = useCompressed ? cached.compressed! : cached.content
+    if (cached.compressed) {
+      headers.set('Vary', 'Accept-Encoding')
+    }
     if (useCompressed) {
       headers.set('Content-Encoding', 'gzip')
-      headers.set('Vary', 'Accept-Encoding')
     }
 
     headers.set('Content-Length', content.byteLength.toString())
 
-    // Custom headers
-    this.config.setHeaders(new Response(), requestPath, { size: cached.size })
+    const isHead = request.method === 'HEAD'
+    const response = new Response(isHead ? null : content, { headers })
+
+    // Apply custom headers directly to the real response
+    this.config.setHeaders(response, requestPath, { size: cached.size })
 
     // Update stats
-    this.updateStats(requestPath, content.byteLength, startTime, false)
+    this.updateStats(requestPath, isHead ? 0 : content.byteLength, startTime, false)
 
-    return new Response(content, { headers })
+    return response
+  }
+
+  private setCachedEntry(filePath: string, entry: FileCache): void {
+    const entrySize = entry.content.byteLength + (entry.compressed?.byteLength ?? 0)
+    const existing = this.cache.get(filePath)
+    if (existing) {
+      this.cacheBytes -= existing.content.byteLength + (existing.compressed?.byteLength ?? 0)
+      this.cache.delete(filePath)
+    }
+    while (this.cacheBytes + entrySize > this.config.maxCacheTotalSize && this.cache.size > 0) {
+      const oldestKey = this.cache.keys().next().value
+      if (oldestKey === undefined)
+        break
+      const oldest = this.cache.get(oldestKey)!
+      this.cacheBytes -= oldest.content.byteLength + (oldest.compressed?.byteLength ?? 0)
+      this.cache.delete(oldestKey)
+    }
+    this.cache.set(filePath, entry)
+    this.cacheBytes += entrySize
   }
 
   /**
@@ -265,6 +320,7 @@ export class StaticFileServer {
 
     const headers = new Headers()
     headers.set('Content-Type', mimeType)
+    headers.set('X-Content-Type-Options', 'nosniff')
     headers.set('Accept-Ranges', 'bytes')
 
     if (this.config.lastModified) {
@@ -308,36 +364,50 @@ export class StaticFileServer {
 
       headers.set('Content-Range', `bytes ${start}-${end}/${size}`)
       headers.set('Content-Length', String(end - start + 1))
-      this.updateStats(requestPath, end - start + 1, startTime, false)
-      return new Response(file.slice(start, end + 1), { status: 206, headers })
+      const isHead = request.method === 'HEAD'
+      this.updateStats(requestPath, isHead ? 0 : end - start + 1, startTime, false)
+      const response = new Response(isHead ? null : file.slice(start, end + 1), { status: 206, headers })
+      this.config.setHeaders(response, requestPath, { size })
+      return response
     }
 
+    const isHead = request.method === 'HEAD'
     headers.set('Content-Length', String(size))
-    this.updateStats(requestPath, size, startTime, false)
-    return new Response(file, { headers })
+    this.updateStats(requestPath, isHead ? 0 : size, startTime, false)
+    const response = new Response(isHead ? null : file, { headers })
+    this.config.setHeaders(response, requestPath, { size })
+    return response
   }
 
   /**
-   * Resolve file path, handling index files and extensions
+   * Resolve file path safely within root, handling index files, extensions, and symlinks
    */
   private async resolveFile(pathname: string): Promise<string | null> {
-    const fullPath = this.joinPath(this.config.root, pathname)
+    const relativePath = pathname.replace(/^\/+/, '')
+    const fullPath = resolve(this.resolvedRoot, relativePath)
+
+    if (fullPath !== this.resolvedRoot && !fullPath.startsWith(this.resolvedRoot + sep)) {
+      return null
+    }
 
     // Try exact path first
     const file = Bun.file(fullPath)
     if (await file.exists()) {
       const stat = await file.stat()
       if (stat.isFile()) {
-        return fullPath
+        return (await this.isContainedInRoot(fullPath)) ? fullPath : null
       }
 
       // If directory, try index files
       if (stat.isDirectory()) {
         for (const index of this.config.index) {
-          const indexPath = this.joinPath(fullPath, index)
+          const indexPath = resolve(fullPath, index)
           const indexFile = Bun.file(indexPath)
           if (await indexFile.exists()) {
-            return indexPath
+            const indexStat = await indexFile.stat()
+            if (indexStat.isFile() && await this.isContainedInRoot(indexPath)) {
+              return indexPath
+            }
           }
         }
       }
@@ -348,22 +418,14 @@ export class StaticFileServer {
       const extPath = fullPath + ext
       const extFile = Bun.file(extPath)
       if (await extFile.exists()) {
-        return extPath
+        const extStat = await extFile.stat()
+        if (extStat.isFile() && await this.isContainedInRoot(extPath)) {
+          return extPath
+        }
       }
     }
 
     return null
-  }
-
-  /**
-   * Join paths safely
-   */
-  private joinPath(...parts: string[]): string {
-    return parts
-      .map(part => part.replace(/^\/+|\/+$/g, ''))
-      .filter(part => part.length > 0)
-      .join('/')
-      .replace(/^(?!\/)/, '/')
   }
 
   /**
@@ -433,6 +495,11 @@ export class StaticFileServer {
 
     let stats = this.stats.get(path)
     if (!stats) {
+      if (this.stats.size >= 10_000) {
+        const oldestKey = this.stats.keys().next().value
+        if (oldestKey !== undefined)
+          this.stats.delete(oldestKey)
+      }
       stats = {
         hits: 0,
         misses: 0,
@@ -468,7 +535,7 @@ export class StaticFileServer {
    */
   clearCache(): void {
     this.cache.clear()
-    this.compressionCache.clear()
+    this.cacheBytes = 0
   }
 
   /**
@@ -476,8 +543,13 @@ export class StaticFileServer {
    * the rest of the cache warm.
    */
   invalidateFile(filePath: string): void {
+    const resolved = resolve(filePath)
+    const existing = this.cache.get(resolved) ?? this.cache.get(filePath)
+    if (existing) {
+      this.cacheBytes -= existing.content.byteLength + (existing.compressed?.byteLength ?? 0)
+    }
+    this.cache.delete(resolved)
     this.cache.delete(filePath)
-    this.compressionCache.delete(filePath)
   }
 
   /**
@@ -657,7 +729,7 @@ export const FileServingUtils = {
     return {
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
-      'X-XSS-Protection': '1; mode=block',
+      'X-XSS-Protection': '0',
       'Referrer-Policy': 'strict-origin-when-cross-origin',
     }
   },
