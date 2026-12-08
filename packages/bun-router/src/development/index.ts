@@ -5,10 +5,12 @@
  */
 
 import type { EnhancedRequest } from '../types'
-import { createPerformanceProfilingMiddleware, initializePerformanceProfiler, PerformanceProfiler, PerformanceProfilingHelpers } from './performance-profiler'
-import { createRouteDebugMiddleware, initializeRouteDebugger, RouteDebugger, RouteDebugHelpers } from './route-debugger'
-import { initializeRouteInspector, RouteInspectionHelpers, RouteInspector } from './route-inspector'
-import { initializeTypeScriptUtilities, TypeScriptHelpers, TypeScriptUtilities } from './typescript-utilities'
+import { mkdir } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { createPerformanceProfilingMiddleware, PerformanceProfiler, PerformanceProfilingHelpers } from './performance-profiler'
+import { createRouteDebugMiddleware, RouteDebugger, RouteDebugHelpers } from './route-debugger'
+import { RouteInspectionHelpers, RouteInspector } from './route-inspector'
+import { TypeScriptHelpers, TypeScriptUtilities } from './typescript-utilities'
 
 export interface DevelopmentConfig {
   debug?: {
@@ -55,11 +57,11 @@ export class DevelopmentTools {
       typescript: { generateTypes: true, ...config.typescript },
     }
 
-    // Initialize components
-    this.debugger = initializeRouteDebugger(this.config.debug)
-    this.inspector = initializeRouteInspector()
-    this.profiler = initializePerformanceProfiler(this.config.profiling)
-    this.tsUtils = initializeTypeScriptUtilities(this.config.typescript)
+    // Instantiate isolated per-instance components (never clobber module-level globals)
+    this.debugger = new RouteDebugger(this.config.debug)
+    this.inspector = new RouteInspector()
+    this.profiler = new PerformanceProfiler(this.config.profiling)
+    this.tsUtils = new TypeScriptUtilities(this.config.typescript)
   }
 
   /**
@@ -68,14 +70,14 @@ export class DevelopmentTools {
   createMiddleware(): Array<(req: EnhancedRequest, next: () => Promise<Response>) => Promise<Response>> {
     const middleware: Array<(req: EnhancedRequest, next: () => Promise<Response>) => Promise<Response>> = []
 
-    // Add debugging middleware
+    // Add debugging middleware bound to this instance's debugger
     if (this.config.debug?.enabled) {
-      middleware.push(createRouteDebugMiddleware(this.config.debug))
+      middleware.push(createRouteDebugMiddleware(this.config.debug, this.debugger))
     }
 
-    // Add profiling middleware
+    // Add profiling middleware bound to this instance's profiler
     if (this.config.profiling?.enabled) {
-      middleware.push(createPerformanceProfilingMiddleware(this.config.profiling))
+      middleware.push(createPerformanceProfilingMiddleware(this.config.profiling, this.profiler))
     }
 
     // Add inspection middleware
@@ -112,17 +114,34 @@ export class DevelopmentTools {
    * Get route debugging information
    */
   debug(): {
-    listRoutes: typeof RouteInspectionHelpers.listRoutes
-    analyzeRoutes: typeof RouteInspectionHelpers.analyzeRoutes
-    exportRoutes: typeof RouteInspectionHelpers.exportRoutes
+    listRoutes: (filter?: Parameters<RouteInspector['getRoutes']>[0]) => void
+    analyzeRoutes: () => void
+    exportRoutes: (format?: 'json' | 'csv' | 'markdown' | 'openapi', filename?: string) => Promise<string>
     getDebugSession: (requestId: string) => import('./route-debugger').RouteDebugInfo | undefined
     clearSessions: () => void
   } {
     const debuggerInstance = this.debugger
+    const inspectorInstance = this.inspector
     return {
-      listRoutes: RouteInspectionHelpers.listRoutes,
-      analyzeRoutes: RouteInspectionHelpers.analyzeRoutes,
-      exportRoutes: RouteInspectionHelpers.exportRoutes,
+      listRoutes: (filter?: Parameters<RouteInspector['getRoutes']>[0]): void => {
+        const routes = inspectorInstance.getRoutes(filter)
+        console.log('\n📋 Registered Routes:')
+        for (const route of routes) {
+          console.log(`${route.method.padEnd(6)} ${route.pattern} (${route.stats.hits} hits)`)
+        }
+      },
+      analyzeRoutes: (): void => {
+        const analysis = inspectorInstance.analyzeRoutes()
+        console.log(`\n📊 Route Analysis: ${analysis.totalRoutes} routes, ${analysis.unusedRoutes.length} unused`)
+      },
+      exportRoutes: async (format: 'json' | 'csv' | 'markdown' | 'openapi' = 'json', filename?: string): Promise<string> => {
+        const content = inspectorInstance.exportRoutes(format)
+        if (filename) {
+          await mkdir(dirname(resolve(filename)), { recursive: true })
+          await Bun.write(filename, content)
+        }
+        return content
+      },
       getDebugSession: (requestId: string): import('./route-debugger').RouteDebugInfo | undefined => debuggerInstance.getDebugSession(requestId),
       clearSessions: (): void => debuggerInstance.clearSessions(),
     }
@@ -240,28 +259,71 @@ export class DevelopmentTools {
   }
 
   /**
+   * Release all resources (GC observers, sessions, routes, profiles, types)
+   */
+  dispose(): void {
+    this.profiler.dispose()
+    this.debugger.clearSessions()
+    this.inspector.clear()
+    this.tsUtils.clear()
+  }
+
+  /**
+   * Resolve the registered inspector route ID for an incoming request.
+   */
+  private resolveRouteId(req: EnhancedRequest): string | undefined {
+    const reqRoute = (req as any).route
+    if (reqRoute?.id && this.inspector.getRoute(reqRoute.id)) {
+      return reqRoute.id
+    }
+
+    const reqPattern = reqRoute?.pattern || reqRoute?.path
+    if (typeof reqPattern === 'string') {
+      const exact = this.inspector.getRoutes({ method: req.method }).find(r => r.pattern === reqPattern)
+      if (exact)
+        return exact.id
+    }
+
+    let pathname = req.url
+    try {
+      pathname = new URL(req.url, 'http://localhost').pathname
+    }
+    catch {
+      const qIdx = req.url.indexOf('?')
+      pathname = qIdx === -1 ? req.url : req.url.slice(0, qIdx)
+    }
+
+    const matched = this.inspector.findMatchingRoutes(req.method, pathname)
+    return matched[0]?.id
+  }
+
+  /**
    * Create inspection middleware
    */
   private createInspectionMiddleware() {
     return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
       const startTime = performance.now()
-      const _pattern = (req as any).route?.pattern || req.url
-      const routeId = (req as any).route?.id
 
       try {
         const response = await next()
 
-        if (routeId && this.config.inspection?.trackStats) {
-          const duration = performance.now() - startTime
-          this.inspector.recordRouteAccess(routeId, duration, false)
+        if (this.config.inspection?.trackStats) {
+          const routeId = this.resolveRouteId(req)
+          if (routeId) {
+            const duration = performance.now() - startTime
+            this.inspector.recordRouteAccess(routeId, duration, response.status >= 500)
+          }
         }
 
         return response
       }
       catch (error) {
-        if (routeId && this.config.inspection?.trackStats) {
-          const duration = performance.now() - startTime
-          this.inspector.recordRouteAccess(routeId, duration, true)
+        if (this.config.inspection?.trackStats) {
+          const routeId = this.resolveRouteId(req)
+          if (routeId) {
+            const duration = performance.now() - startTime
+            this.inspector.recordRouteAccess(routeId, duration, true)
+          }
         }
         throw error
       }
@@ -329,6 +391,14 @@ export class DevelopmentRouter {
    */
   getRoutes(): import('./route-inspector').RouteMetadata[] {
     return this.devTools.routes().list()
+  }
+
+  /**
+   * Release development tools resources
+   */
+  dispose(): void {
+    this.devTools.dispose()
+    this.routes.clear()
   }
 
   /**
@@ -466,6 +536,7 @@ export const DevelopmentPresets = {
 
 // Export all components
 export {
+  clearHotModuleCache,
   createHotReloadMiddleware,
   getHotReload,
   HotReloadDecorators,

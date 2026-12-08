@@ -5,8 +5,8 @@
  */
 
 import { watch } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 
 export interface HotReloadConfig {
   enabled?: boolean
@@ -51,6 +51,8 @@ export class HotReloadManager {
   private watchers = new Map<string, any>()
   private debounceTimer?: ReturnType<typeof setTimeout>
   private isReloading = false
+  private pendingReload = false
+  private stopped = false
 
   constructor(config: HotReloadConfig = {}) {
     this.config = {
@@ -149,6 +151,19 @@ export class HotReloadManager {
     })
     this.watchers.clear()
 
+    // Close any stale global watchers left behind from a previous reload
+    if (this.state.watchers && this.state.watchers.size > 0) {
+      this.state.watchers.forEach((watcher) => {
+        try {
+          watcher.close()
+        }
+        catch {
+          // Ignore errors when closing stale watchers
+        }
+      })
+      this.state.watchers.clear()
+    }
+
     // Setup new watchers
     for (const watchPath of this.config.watchPaths) {
       try {
@@ -159,14 +174,22 @@ export class HotReloadManager {
           }
         })
 
+        // Prevent uncaught 'error' events on fs.FSWatcher from crashing the process
+        if (typeof watcher.on === 'function') {
+          watcher.on('error', (err: unknown) => {
+            this.config.onError(err instanceof Error ? err : new Error(String(err)))
+          })
+        }
+
         this.watchers.set(watchPath, watcher)
+        this.state.watchers.set(watchPath, watcher)
 
         if (this.config.verbose) {
           console.log(`👀 Watching: ${resolvedPath}`)
         }
       }
       catch (err) {
-        this.config.onError(err as Error)
+        this.config.onError(err instanceof Error ? err : new Error(String(err)))
       }
     }
   }
@@ -175,7 +198,7 @@ export class HotReloadManager {
    * Handle file change event
    */
   private handleFileChange(eventType: string, filePath: string): void {
-    if (this.isReloading)
+    if (this.stopped)
       return
 
     // Check if file should be ignored
@@ -190,9 +213,14 @@ export class HotReloadManager {
       console.log(`📁 File ${eventType}: ${filePath}`)
     }
 
-    // Add to changed files
+    // Add to changed files (even if currently reloading, so changes are queued instead of dropped)
     if (!this.state.changedFiles.includes(filePath)) {
       this.state.changedFiles.push(filePath)
+    }
+
+    if (this.isReloading) {
+      this.pendingReload = true
+      return
     }
 
     // Debounce reload
@@ -201,6 +229,7 @@ export class HotReloadManager {
     }
 
     this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined
       this.triggerReload()
     }, this.config.debounceMs)
   }
@@ -236,37 +265,61 @@ export class HotReloadManager {
    * Trigger hot reload
    */
   private triggerReload(): void {
-    if (this.isReloading)
+    if (this.isReloading || this.stopped)
       return
 
     this.isReloading = true
+    const filesToReload = [...this.state.changedFiles]
+    this.state.changedFiles = []
+
+    const finish = (): void => {
+      this.isReloading = false
+      if (!this.stopped && (this.pendingReload || this.state.changedFiles.length > 0)) {
+        this.pendingReload = false
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer)
+        }
+        this.debounceTimer = setTimeout(() => {
+          this.debounceTimer = undefined
+          this.triggerReload()
+        }, this.config.debounceMs)
+      }
+    }
 
     try {
-      // Call reload callback
-      this.config.onReload(this.state.changedFiles)
+      const result: unknown = this.config.onReload(filesToReload)
 
       // Update state
       this.state.lastReload = Date.now()
 
       if (this.config.verbose) {
-        console.log(`🔄 Hot reload triggered for ${this.state.changedFiles.length} files`)
+        console.log(`🔄 Hot reload triggered for ${filesToReload.length} files`)
       }
 
-      // Clear changed files
-      this.state.changedFiles = []
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        Promise.resolve(result).then(
+          () => finish(),
+          (error) => {
+            this.config.onError(error instanceof Error ? error : new Error(String(error)))
+            finish()
+          },
+        )
+        return
+      }
     }
     catch (error) {
-      this.config.onError(error as Error)
+      this.config.onError(error instanceof Error ? error : new Error(String(error)))
     }
-    finally {
-      this.isReloading = false
-    }
+
+    finish()
   }
 
   /**
    * Preserve state across reloads
    */
   preserveState<T>(key: string, value: T): void {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+      return
     if (this.config.preserveState) {
       this.state.preservedState[key] = value
       globalThis.__HOT_RELOAD_PRESERVE__[key] = value
@@ -277,7 +330,7 @@ export class HotReloadManager {
    * Restore preserved state
    */
   restoreState<T>(key: string, defaultValue?: T): T | undefined {
-    if (this.config.preserveState && key in this.state.preservedState) {
+    if (this.config.preserveState && Object.hasOwn(this.state.preservedState, key)) {
       return this.state.preservedState[key] as T
     }
     return defaultValue
@@ -288,8 +341,12 @@ export class HotReloadManager {
    */
   clearState(key?: string): void {
     if (key) {
-      delete this.state.preservedState[key]
-      delete globalThis.__HOT_RELOAD_PRESERVE__[key]
+      if (Object.hasOwn(this.state.preservedState, key)) {
+        delete this.state.preservedState[key]
+      }
+      if (globalThis.__HOT_RELOAD_PRESERVE__ && Object.hasOwn(globalThis.__HOT_RELOAD_PRESERVE__, key)) {
+        delete globalThis.__HOT_RELOAD_PRESERVE__[key]
+      }
     }
     else {
       this.state.preservedState = {}
@@ -320,21 +377,31 @@ export class HotReloadManager {
    * Stop hot reload
    */
   stop(): void {
+    this.stopped = true
+    this.pendingReload = false
+
     // Clear debounce timer
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer)
+      this.debounceTimer = undefined
     }
 
     // Close this instance's watchers
-    this.watchers.forEach((watcher) => {
+    this.watchers.forEach((watcher, key) => {
       try {
         watcher.close()
       }
       catch {
         // Ignore errors when closing watchers
       }
+      if (this.state.watchers.get(key) === watcher) {
+        this.state.watchers.delete(key)
+      }
     })
     this.watchers.clear()
+
+    // Clear cached hot modules so stopped runs release references
+    hotModuleCache.clear()
 
     if (this.config.verbose) {
       console.log('🛑 Hot reload stopped')
@@ -426,7 +493,7 @@ export const HotReloadUtils = {
             }
           }
           else {
-            const mod = await import(`${pathToFileURL(resolved).href}?t=${Date.now()}`)
+            const mod = await import(`${resolved}?t=${Date.now()}`)
             const loaded = mod.default ?? mod
             if (loaded && typeof loaded === 'object') {
               currentConfig = { ...currentConfig, ...loaded }
@@ -454,19 +521,49 @@ export const HotReloadUtils = {
 }
 
 /**
+ * mtime-keyed cache for hot-loaded handlers & middleware so unchanged files
+ * reuse the already-imported module instead of leaking a new ESM record per request.
+ */
+interface HotModuleEntry {
+  mtimeMs: number
+  exported: unknown
+}
+
+const hotModuleCache = new Map<string, HotModuleEntry>()
+
+async function loadHotModule(filePath: string): Promise<unknown> {
+  const resolved = resolve(filePath)
+  const fileStat = await stat(resolved)
+  const cached = hotModuleCache.get(resolved)
+  if (cached && cached.mtimeMs === fileStat.mtimeMs) {
+    return cached.exported
+  }
+
+  const specifier = `${resolved}?t=${fileStat.mtimeMs}`
+  const loadedModule = await import(specifier)
+  const exported = loadedModule.default || loadedModule
+  hotModuleCache.set(resolved, { mtimeMs: fileStat.mtimeMs, exported })
+  return exported
+}
+
+/**
+ * Clear the hot handler/middleware mtime module cache.
+ */
+export function clearHotModuleCache(): void {
+  hotModuleCache.clear()
+}
+
+/**
  * Hot reload helpers for common patterns
  */
 export const HotReloadHelpers = {
   /**
-   * Create hot-reloadable route handlers (cache-busted ESM import)
+   * Create hot-reloadable route handlers (mtime-cached ESM import — only re-imports when file changes)
    */
   createHotHandler: (handlerPath: string) => {
     return async (request: Request): Promise<Response> => {
       try {
-        const resolved = resolve(handlerPath)
-        const specifier = `${pathToFileURL(resolved).href}?t=${Date.now()}`
-        const handlerModule = await import(specifier)
-        const handler = handlerModule.default || handlerModule
+        const handler = await loadHotModule(handlerPath)
 
         if (typeof handler === 'function') {
           return await handler(request)
@@ -483,15 +580,12 @@ export const HotReloadHelpers = {
   },
 
   /**
-   * Create hot-reloadable middleware (fail-closed: never bypasses middleware on load error)
+   * Create hot-reloadable middleware (fail-closed, mtime-cached ESM import)
    */
   createHotMiddleware: (middlewarePath: string) => {
     return async (request: Request, next: () => Promise<Response>): Promise<Response> => {
       try {
-        const resolved = resolve(middlewarePath)
-        const specifier = `${pathToFileURL(resolved).href}?t=${Date.now()}`
-        const middlewareModule = await import(specifier)
-        const middleware = middlewareModule.default || middlewareModule
+        const middleware = await loadHotModule(middlewarePath)
 
         if (typeof middleware === 'function') {
           return await middleware(request, next)
@@ -556,6 +650,7 @@ export const HotReloadHelpers = {
       server: server as ReturnType<typeof Bun.serve>,
       hotReload: hotReload as HotReloadManager,
       stop: (): void => {
+        hotReload.clearState(serverKey)
         hotReload.stop()
         server.stop()
       },

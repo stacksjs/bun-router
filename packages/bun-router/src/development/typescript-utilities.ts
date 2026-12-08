@@ -6,6 +6,106 @@
 
 import type { EnhancedRequest } from '../types'
 
+const VALID_TS_IDENTIFIER = /^[A-Za-z_$][\w$]*$/
+
+function findBalancedBraceEnd(str: string, startIndex: number): number {
+  let depth = 0
+  for (let i = startIndex; i < str.length; i++) {
+    if (str[i] === '{')
+      depth++
+    else if (str[i] === '}') {
+      depth--
+      if (depth === 0)
+        return i
+    }
+  }
+  return -1
+}
+
+function formatTsPropertyKey(name: string): string {
+  return VALID_TS_IDENTIFIER.test(name) ? name : JSON.stringify(name)
+}
+
+function sanitizeTsIdentifier(raw: string, fallback = 'Custom'): string {
+  const parts = raw
+    .replace(/[^A-Za-z0-9_$]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+  if (parts.length === 0)
+    return fallback
+  const joined = parts
+    .map(p => p.charAt(0).toUpperCase() + p.slice(1))
+    .join('')
+  return /^\d/.test(joined) ? `_${joined}` : joined
+}
+
+/**
+ * Split top-level object literal members by ';', ',' or '\n', respecting nested `{}`, `[]`, `<>`, `()`.
+ */
+function splitTopLevelMembers(inner: string): string[] {
+  const members: string[] = []
+  let depthBrace = 0
+  let depthBracket = 0
+  let depthAngle = 0
+  let depthParen = 0
+  let quote: string | null = null
+  let current = ''
+
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]
+    if (quote) {
+      current += ch
+      if (ch === '\\' && i + 1 < inner.length) {
+        current += inner[++i]
+      }
+      else if (ch === quote) {
+        quote = null
+      }
+      continue
+    }
+
+    if (ch === '\'' || ch === '"') {
+      quote = ch
+      current += ch
+      continue
+    }
+
+    if (ch === '{')
+      depthBrace++
+    else if (ch === '}' && depthBrace > 0)
+      depthBrace--
+    else if (ch === '[')
+      depthBracket++
+    else if (ch === ']' && depthBracket > 0)
+      depthBracket--
+    else if (ch === '<')
+      depthAngle++
+    else if (ch === '>' && depthAngle > 0)
+      depthAngle--
+    else if (ch === '(')
+      depthParen++
+    else if (ch === ')' && depthParen > 0)
+      depthParen--
+
+    if (depthBrace === 0 && depthBracket === 0 && depthAngle === 0 && depthParen === 0 && (ch === ';' || ch === ',' || ch === '\n')) {
+      const trimmed = current.trim()
+      if (trimmed)
+        members.push(trimmed)
+      current = ''
+      continue
+    }
+
+    current += ch
+  }
+
+  const tail = current.trim()
+  if (tail)
+    members.push(tail)
+
+  return members
+}
+
 export interface TypeScriptConfig {
   strictMode?: boolean
   generateTypes?: boolean
@@ -105,6 +205,7 @@ export class TypeScriptUtilities {
    */
   generateRouteTypes(): string {
     const routes = Array.from(this.routeTypes.values())
+    const nameMap = this.assignUniqueRouteTypeNames(routes)
     let output = ''
 
     // Add imports
@@ -112,15 +213,15 @@ export class TypeScriptUtilities {
     output += '\n\n'
 
     // Generate parameter types
-    output += this.generateParamTypes(routes)
+    output += this.generateParamTypes(routes, nameMap)
     output += '\n\n'
 
     // Generate handler types
-    output += this.generateHandlerTypes(routes)
+    output += this.generateHandlerTypes(routes, nameMap)
     output += '\n\n'
 
     // Generate route registry type
-    output += this.generateRouteRegistryType(routes)
+    output += this.generateRouteRegistryType(routes, nameMap)
     output += '\n\n'
 
     // Generate utility types
@@ -172,17 +273,24 @@ export class TypeScriptUtilities {
       },
     }
 
+    const usedOperationIds = new Map<string, number>()
+
     routes.forEach((route) => {
-      const path = route.pattern.replace(/\{([^}:]+)(?::[^}]+)?\}/g, '{$1}')
+      const path = this.normalizeOpenAPIPath(route.pattern)
       const method = route.method.toLowerCase()
 
       if (!openapi.paths[path]) {
         openapi.paths[path] = {}
       }
 
+      const baseOpId = `${method}${this.pathToOperationId(path)}`
+      const seenCount = (usedOperationIds.get(baseOpId) ?? 0) + 1
+      usedOperationIds.set(baseOpId, seenCount)
+      const operationId = seenCount === 1 ? baseOpId : `${baseOpId}_${seenCount}`
+
       const operation: any = {
         summary: `${route.method} ${route.pattern}`,
-        operationId: `${method}${this.pathToOperationId(path)}`,
+        operationId,
         responses: {
           200: {
             description: 'Success',
@@ -253,7 +361,7 @@ export class TypeScriptUtilities {
     }
 
     // Validate request body
-    if (typeInfo.bodyType !== 'unknown' && req.body) {
+    if (typeInfo.bodyType !== 'unknown') {
       const bodyErrors = this.validateBody(req, typeInfo.bodyType)
       errors.push(...bodyErrors)
     }
@@ -281,8 +389,10 @@ import type { EnhancedRequest } from '@stacksjs/bun-router'
 export class TypeSafeRouteBuilder {
 `
 
+    const nameMap = this.assignUniqueRouteTypeNames(routes)
     routes.forEach((route) => {
-      const methodName = `${route.method.toLowerCase()}${this.pathToMethodName(route.pattern)}`
+      const uniqueBase = nameMap.get(route) || this.pathToTypeName(route.pattern)
+      const methodName = `${route.method.toLowerCase()}${uniqueBase}`
 
       output += `  /**
    * ${route.method} ${route.pattern}
@@ -314,6 +424,8 @@ export class TypeSafeRouteBuilder {
  * Middleware type definitions
  */
 
+import type { EnhancedRequest } from '@stacksjs/bun-router'
+
 export type MiddlewareFunction<T = any> = (
   req: EnhancedRequest,
   next: () => Promise<Response>
@@ -323,8 +435,17 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
 
 `
 
+    const emittedNames = new Set<string>()
     middlewareTypes.forEach((type) => {
-      output += `export type ${type}Middleware = MiddlewareFunction\n`
+      const sanitized = sanitizeTsIdentifier(type, 'Custom')
+      const baseName = sanitized.endsWith('Middleware') ? sanitized : `${sanitized}Middleware`
+      let finalName = baseName
+      let suffix = 2
+      while (emittedNames.has(finalName)) {
+        finalName = `${baseName}_${suffix++}`
+      }
+      emittedNames.add(finalName)
+      output += `export type ${finalName} = MiddlewareFunction\n`
     })
 
     return output
@@ -371,31 +492,102 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
 
     const properties = params.map((param) => {
       const type = param.type === 'number' ? 'number' : 'string'
-      return `  ${param.name}: ${type}`
+      const key = formatTsPropertyKey(param.name)
+      const opt = param.optional ? '?' : ''
+      return `  ${key}${opt}: ${type}`
     }).join('\n')
 
     return `{\n${properties}\n}`
   }
 
   /**
-   * Extract path parameters from pattern
+   * Extract path parameters from pattern (supports balanced `{id:[0-9]{1,5}}`, `{id?}`, `:id`, `:id?`)
    */
   private extractPathParameters(pattern: string): Array<{ name: string, type: string, optional: boolean }> {
     const params: Array<{ name: string, type: string, optional: boolean }> = []
-    const paramRegex = /\{([^}]+)\}/g
+    let i = 0
 
-    for (const match of pattern.matchAll(paramRegex)) {
-      const paramDef = match[1]
-      const [name, constraint] = paramDef.split(':')
+    while (i < pattern.length) {
+      if (pattern[i] === '{') {
+        const end = findBalancedBraceEnd(pattern, i)
+        if (end !== -1) {
+          const paramDef = pattern.slice(i + 1, end)
+          const colonIdx = paramDef.indexOf(':')
+          const rawName = (colonIdx === -1 ? paramDef : paramDef.slice(0, colonIdx)).trim()
+          const constraint = colonIdx === -1 ? undefined : paramDef.slice(colonIdx + 1).trim()
+          const optional = rawName.endsWith('?')
+          const name = optional ? rawName.slice(0, -1).trim() : rawName
 
-      params.push({
-        name: name.trim(),
-        type: this.inferParamType(constraint),
-        optional: paramDef.includes('?'),
-      })
+          if (name) {
+            params.push({
+              name,
+              type: this.inferParamType(constraint),
+              optional,
+            })
+          }
+          i = end + 1
+          continue
+        }
+      }
+      else if (pattern[i] === ':' && (i === 0 || pattern[i - 1] === '/')) {
+        let j = i + 1
+        while (j < pattern.length && /[a-zA-Z0-9_-]/.test(pattern[j])) {
+          j++
+        }
+        const name = pattern.slice(i + 1, j)
+        const optional = pattern[j] === '?'
+        if (name) {
+          params.push({
+            name,
+            type: 'string',
+            optional,
+          })
+          i = optional ? j + 1 : j
+          continue
+        }
+      }
+      i++
     }
 
     return params
+  }
+
+  /**
+   * Normalize a route pattern to OpenAPI `{param}` syntax.
+   */
+  private normalizeOpenAPIPath(pattern: string): string {
+    let result = ''
+    let i = 0
+    while (i < pattern.length) {
+      if (pattern[i] === '{') {
+        const end = findBalancedBraceEnd(pattern, i)
+        if (end !== -1) {
+          const inner = pattern.slice(i + 1, end)
+          const colonIdx = inner.indexOf(':')
+          const rawName = (colonIdx === -1 ? inner : inner.slice(0, colonIdx)).trim()
+          const name = rawName.endsWith('?') ? rawName.slice(0, -1).trim() : rawName
+          result += `{${name}}`
+          i = end + 1
+          continue
+        }
+      }
+      else if (pattern[i] === ':' && (i === 0 || pattern[i - 1] === '/')) {
+        let j = i + 1
+        while (j < pattern.length && /[a-zA-Z0-9_-]/.test(pattern[j])) {
+          j++
+        }
+        if (j > i + 1) {
+          const name = pattern.slice(i + 1, j)
+          const optional = pattern[j] === '?'
+          result += `{${name}}`
+          i = optional ? j + 1 : j
+          continue
+        }
+      }
+      result += pattern[i]
+      i++
+    }
+    return result
   }
 
   /**
@@ -405,7 +597,7 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
     if (!constraint)
       return 'string'
 
-    if (constraint.includes('number') || constraint.includes('int'))
+    if (constraint.includes('number') || constraint.includes('int') || constraint.includes('\\d') || constraint.includes('[0-9]'))
       return 'number'
     if (constraint.includes('uuid'))
       return 'string'
@@ -440,22 +632,33 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
   }
 
   /**
+   * Assign collision-free PascalCase base names for each route (e.g. `/users/{id}` vs `/users/id`).
+   */
+  private assignUniqueRouteTypeNames(routes: RouteTypeInfo[]): Map<RouteTypeInfo, string> {
+    const map = new Map<RouteTypeInfo, string>()
+    const usedPerMethod = new Map<string, number>()
+
+    for (const route of routes) {
+      const base = this.pathToTypeName(route.pattern)
+      const dedupeKey = `${route.method}:${base}`
+      const count = (usedPerMethod.get(dedupeKey) ?? 0) + 1
+      usedPerMethod.set(dedupeKey, count)
+      map.set(route, count === 1 ? base : `${base}_${count}`)
+    }
+
+    return map
+  }
+
+  /**
    * Generate parameter types
    */
-  private generateParamTypes(routes: RouteTypeInfo[]): string {
-    const paramTypes = new Set<string>()
-
-    routes.forEach((route) => {
-      if (route.paramsType !== 'Record<string, string>' && !route.paramsType.startsWith('{')) {
-        paramTypes.add(route.paramsType)
-      }
-    })
-
+  private generateParamTypes(routes: RouteTypeInfo[], nameMap: Map<RouteTypeInfo, string>): string {
     let output = '// Route parameter types\n'
 
     routes.forEach((route) => {
       if (route.paramsType.startsWith('{')) {
-        const typeName = `${route.method}${this.pathToTypeName(route.pattern)}Params`
+        const base = nameMap.get(route) || this.pathToTypeName(route.pattern)
+        const typeName = `${route.method}${base}Params`
         output += `export interface ${typeName} ${route.paramsType}\n\n`
       }
     })
@@ -466,11 +669,12 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
   /**
    * Generate handler types
    */
-  private generateHandlerTypes(routes: RouteTypeInfo[]): string {
+  private generateHandlerTypes(routes: RouteTypeInfo[], nameMap: Map<RouteTypeInfo, string>): string {
     let output = '// Route handler types\n'
 
     routes.forEach((route) => {
-      const handlerName = `${route.method}${this.pathToTypeName(route.pattern)}Handler`
+      const base = nameMap.get(route) || this.pathToTypeName(route.pattern)
+      const handlerName = `${route.method}${base}Handler`
       output += `export type ${handlerName} = ${route.handlerSignature}\n\n`
     })
 
@@ -480,12 +684,13 @@ export type MiddlewareWithConfig<T> = (config: T) => MiddlewareFunction
   /**
    * Generate route registry type
    */
-  private generateRouteRegistryType(routes: RouteTypeInfo[]): string {
+  private generateRouteRegistryType(routes: RouteTypeInfo[], nameMap: Map<RouteTypeInfo, string>): string {
     let output = '// Route registry type\nexport interface RouteRegistry {\n'
 
     routes.forEach((route) => {
       const key = JSON.stringify(`${route.method} ${route.pattern}`)
-      const handlerType = `${route.method}${this.pathToTypeName(route.pattern)}Handler`
+      const base = nameMap.get(route) || this.pathToTypeName(route.pattern)
+      const handlerType = `${route.method}${base}Handler`
       output += `  ${key}: ${handlerType}\n`
     })
 
@@ -516,17 +721,26 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
   }
 
   /**
-   * Convert path to type name
+   * Convert path to valid PascalCase type name (handles `/` as `Root` and leading digits)
    */
   private pathToTypeName(path: string): string {
-    return path
+    const parts = path
       .replace(/[{}]/g, '')
       .replace(/[^a-z0-9]/gi, '_')
       .replace(/_+/g, '_')
       .replace(/^_|_$/g, '')
       .split('_')
+      .filter(Boolean)
+
+    if (parts.length === 0) {
+      return 'Root'
+    }
+
+    const name = parts
       .map(part => part.charAt(0).toUpperCase() + part.slice(1))
       .join('')
+
+    return /^\d/.test(name) ? `Route${name}` : name
   }
 
   /**
@@ -545,23 +759,25 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
   }
 
   /**
-   * Convert TypeScript type expression to ValidationSchema (supports object literals, arrays, primitives)
+   * Convert TypeScript type expression to ValidationSchema (supports nested object literals, arrays, primitives)
    */
   private typeToSchema(rawType: string): ValidationSchema {
     const type = rawType.trim()
 
-    // Object literal type: { id: number; name?: string }
+    // Object literal type: { id: number; user: { name: string; age: number }; 'user-id'?: string }
     if (type.startsWith('{') && type.endsWith('}')) {
       const inner = type.slice(1, -1).trim()
       const properties: Record<string, ValidationSchema> = {}
       const required: string[] = []
 
       if (inner.length > 0) {
-        const entries = inner.split(/[;\n,]+/).map(s => s.trim()).filter(Boolean)
+        const entries = splitTopLevelMembers(inner)
         for (const entry of entries) {
-          const match = /^([A-Za-z_$][\w$]*)(\?)?\s*:\s*(.+)$/.exec(entry)
+          const match = /^(?:'([^']+)'|"([^"]+)"|([A-Za-z_$][\w$-]*))(\?)?\s*:\s*([\s\S]+)$/.exec(entry)
           if (match) {
-            const [, propName, optionalMark, propType] = match
+            const propName = match[1] ?? match[2] ?? match[3]
+            const optionalMark = match[4]
+            const propType = match[5].trim()
             properties[propName] = this.typeToSchema(propType)
             if (!optionalMark) {
               required.push(propName)
@@ -581,7 +797,7 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
     if (type.endsWith('[]')) {
       return { type: 'array', items: this.typeToSchema(type.slice(0, -2)) }
     }
-    const arrayMatch = /^Array<(.+)>$/.exec(type)
+    const arrayMatch = /^Array<([\s\S]+)>$/.exec(type)
     if (arrayMatch) {
       return { type: 'array', items: this.typeToSchema(arrayMatch[1]) }
     }
@@ -607,6 +823,82 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
     return this.typeToSchema(type)
   }
 
+  private validateValueAgainstSchema(
+    value: unknown,
+    schema: ValidationSchema,
+    fieldPath: string,
+    coerceStrings: boolean,
+  ): string[] {
+    const errors: string[] = []
+
+    if (schema.type === 'number') {
+      const isNum = (typeof value === 'number' && Number.isFinite(value))
+        || (coerceStrings && typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)))
+      if (!isNum) {
+        errors.push(`Invalid ${fieldPath}: expected finite number`)
+      }
+      return errors
+    }
+
+    if (schema.type === 'boolean') {
+      const isBool = typeof value === 'boolean'
+        || (coerceStrings && (value === 'true' || value === 'false'))
+      if (!isBool) {
+        errors.push(`Invalid ${fieldPath}: expected boolean`)
+      }
+      return errors
+    }
+
+    if (schema.type === 'string') {
+      if (typeof value !== 'string') {
+        errors.push(`Invalid ${fieldPath}: expected string`)
+      }
+      return errors
+    }
+
+    if (schema.type === 'array') {
+      if (!Array.isArray(value)) {
+        errors.push(`Invalid ${fieldPath}: expected array`)
+        return errors
+      }
+      if (schema.items) {
+        for (let i = 0; i < value.length; i++) {
+          errors.push(...this.validateValueAgainstSchema(value[i], schema.items, `${fieldPath}[${i}]`, coerceStrings))
+        }
+      }
+      return errors
+    }
+
+    if (schema.type === 'object') {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        errors.push(`Invalid ${fieldPath}: expected object`)
+        return errors
+      }
+      if (!schema.properties) {
+        return errors
+      }
+
+      const obj = value as Record<string, unknown>
+      for (const reqKey of schema.required ?? []) {
+        const val = Object.hasOwn(obj, reqKey) ? obj[reqKey] : undefined
+        if (val === undefined || val === null || val === '') {
+          errors.push(`Missing required ${fieldPath} field: ${reqKey}`)
+        }
+      }
+
+      for (const [key, propSchema] of Object.entries(schema.properties)) {
+        if (!Object.hasOwn(obj, key))
+          continue
+        const val = obj[key]
+        if (val === undefined)
+          continue
+        errors.push(...this.validateValueAgainstSchema(val, propSchema, `${fieldPath} field "${key}"`, coerceStrings))
+      }
+    }
+
+    return errors
+  }
+
   private validateAgainstSchema(
     data: Record<string, any> | undefined,
     expectedType: string,
@@ -614,45 +906,14 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
     coerceStrings = false,
   ): string[] {
     const schema = this.typeToSchema(expectedType)
-    const errors: string[] = []
     if (schema.type !== 'object' || !schema.properties) {
-      return errors
+      if (data === undefined)
+        return []
+      return this.validateValueAgainstSchema(data, schema, location, coerceStrings)
     }
 
     const obj = data && typeof data === 'object' ? data : {}
-    for (const reqKey of schema.required ?? []) {
-      if (obj[reqKey] === undefined || obj[reqKey] === null || obj[reqKey] === '') {
-        errors.push(`Missing required ${location} field: ${reqKey}`)
-      }
-    }
-
-    for (const [key, propSchema] of Object.entries(schema.properties)) {
-      const value = obj[key]
-      if (value === undefined)
-        continue
-      if (propSchema.type === 'number') {
-        const isNum = typeof value === 'number'
-          || (coerceStrings && typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)))
-        if (!isNum) {
-          errors.push(`Invalid ${location} field "${key}": expected number`)
-        }
-      }
-      else if (propSchema.type === 'boolean') {
-        const isBool = typeof value === 'boolean'
-          || (coerceStrings && (value === 'true' || value === 'false'))
-        if (!isBool) {
-          errors.push(`Invalid ${location} field "${key}": expected boolean`)
-        }
-      }
-      else if (propSchema.type === 'string' && typeof value !== 'string') {
-        errors.push(`Invalid ${location} field "${key}": expected string`)
-      }
-      else if (propSchema.type === 'array' && !Array.isArray(value)) {
-        errors.push(`Invalid ${location} field "${key}": expected array`)
-      }
-    }
-
-    return errors
+    return this.validateValueAgainstSchema(obj, schema, location, coerceStrings)
   }
 
   /**
@@ -668,7 +929,7 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
   private validateQuery(req: EnhancedRequest, expectedType: string): string[] {
     let queryObj: Record<string, string> = {}
     try {
-      queryObj = Object.fromEntries(new URL(req.url).searchParams.entries())
+      queryObj = Object.fromEntries(new URL(req.url, 'http://localhost').searchParams.entries())
     }
     catch {
       queryObj = (req as any).query || {}
@@ -677,13 +938,27 @@ export type TypedRequest<T extends RoutePattern> = EnhancedRequest & {
   }
 
   /**
-   * Validate request body
+   * Validate request body (rejects unparsed ReadableStream bodies instead of silently passing)
    */
   private validateBody(req: EnhancedRequest, expectedType: string): string[] {
-    const parsedBody = (req as any).jsonBody ?? (typeof req.body === 'object' && !(req.body instanceof ReadableStream) ? req.body : undefined)
-    if (!parsedBody)
-      return []
-    return this.validateAgainstSchema(parsedBody as Record<string, any>, expectedType, 'body', false)
+    if ((req as any).jsonBody !== undefined) {
+      return this.validateAgainstSchema((req as any).jsonBody, expectedType, 'body', false)
+    }
+
+    if (req.body instanceof ReadableStream) {
+      return ['Request body has not been parsed (received ReadableStream); parse JSON body before validating']
+    }
+
+    if (req.body && typeof req.body === 'object') {
+      return this.validateAgainstSchema(req.body as Record<string, any>, expectedType, 'body', false)
+    }
+
+    const schema = this.typeToSchema(expectedType)
+    if (schema.required && schema.required.length > 0) {
+      return this.validateAgainstSchema({}, expectedType, 'body', false)
+    }
+
+    return []
   }
 }
 

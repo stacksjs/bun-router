@@ -4,6 +4,80 @@
  * Route listing, metadata inspection, and route analysis
  */
 
+import { mkdir } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+
+/**
+ * Linear-time glob matcher supporting '*' wildcard without ReDoS backtracking.
+ * When the pattern contains no '*', performs a substring match (matching previous RegExp behavior).
+ */
+function matchPatternGlob(pattern: string, input: string): boolean {
+  if (!pattern.includes('*')) {
+    return input.includes(pattern)
+  }
+
+  // Substring-style glob: wrap with implicit leading/trailing '*' if not anchored
+  const p = `*${pattern}*`
+  let pi = 0
+  let si = 0
+  let starIdx = -1
+  let matchIdx = 0
+
+  while (si < input.length) {
+    if (pi < p.length && p[pi] === input[si]) {
+      pi++
+      si++
+    }
+    else if (pi < p.length && p[pi] === '*') {
+      starIdx = pi
+      matchIdx = si
+      pi++
+    }
+    else if (starIdx !== -1) {
+      pi = starIdx + 1
+      matchIdx++
+      si = matchIdx
+    }
+    else {
+      return false
+    }
+  }
+
+  while (pi < p.length && p[pi] === '*') {
+    pi++
+  }
+
+  return pi === p.length
+}
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function escapeMarkdownCell(raw: string): string {
+  return String(raw)
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ')
+}
+
+/**
+ * Find the matching closing '}' for an opening '{' at `startIndex` (handles nested `{1,5}` quantifiers).
+ */
+function findBalancedBraceEnd(str: string, startIndex: number): number {
+  let depth = 0
+  for (let i = startIndex; i < str.length; i++) {
+    if (str[i] === '{')
+      depth++
+    else if (str[i] === '}') {
+      depth--
+      if (depth === 0)
+        return i
+    }
+  }
+  return -1
+}
+
 export interface RouteMetadata {
   id: string
   method: string
@@ -160,9 +234,7 @@ export class RouteInspector {
       }
 
       if (filter.pattern) {
-        const escaped = filter.pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-        const regex = new RegExp(escaped)
-        routes = routes.filter(route => regex.test(route.pattern))
+        routes = routes.filter(route => matchPatternGlob(filter.pattern!, route.pattern))
       }
 
       if (filter.group) {
@@ -433,22 +505,53 @@ export class RouteInspector {
   }
 
   /**
-   * Extract route parameters from pattern
+   * Extract route parameters from pattern (supports `{id}`, `{id?}`, `{id:[0-9]{1,5}}`, `:id`, `:id?`)
    */
   private extractRouteParameters(pattern: string): RouteMetadata['params'] {
     const params: RouteMetadata['params'] = []
-    const paramRegex = /\{([^}]+)\}/g
+    let i = 0
 
-    for (const match of pattern.matchAll(paramRegex)) {
-      const paramDef = match[1]
-      const [name, constraint] = paramDef.split(':')
+    while (i < pattern.length) {
+      if (pattern[i] === '{') {
+        const end = findBalancedBraceEnd(pattern, i)
+        if (end !== -1) {
+          const paramDef = pattern.slice(i + 1, end)
+          const colonIdx = paramDef.indexOf(':')
+          const rawName = (colonIdx === -1 ? paramDef : paramDef.slice(0, colonIdx)).trim()
+          const constraint = colonIdx === -1 ? undefined : paramDef.slice(colonIdx + 1).trim()
+          const optional = rawName.endsWith('?')
+          const name = optional ? rawName.slice(0, -1).trim() : rawName
 
-      params.push({
-        name: name.trim(),
-        type: this.inferParameterType(constraint),
-        optional: paramDef.includes('?'),
-        constraint,
-      })
+          if (name) {
+            params.push({
+              name,
+              type: this.inferParameterType(constraint),
+              optional,
+              constraint,
+            })
+          }
+          i = end + 1
+          continue
+        }
+      }
+      else if (pattern[i] === ':' && (i === 0 || pattern[i - 1] === '/')) {
+        let j = i + 1
+        while (j < pattern.length && /[a-zA-Z0-9_-]/.test(pattern[j])) {
+          j++
+        }
+        const name = pattern.slice(i + 1, j)
+        const optional = pattern[j] === '?'
+        if (name) {
+          params.push({
+            name,
+            type: 'string',
+            optional,
+          })
+          i = optional ? j + 1 : j
+          continue
+        }
+      }
+      i++
     }
 
     return params
@@ -465,7 +568,7 @@ export class RouteInspector {
       return 'uuid'
     if (constraint.includes('slug'))
       return 'slug'
-    if (constraint.includes('number') || constraint.includes('int'))
+    if (constraint.includes('number') || constraint.includes('int') || constraint.includes('\\d') || constraint.includes('[0-9]'))
       return 'number'
 
     return 'string'
@@ -503,14 +606,84 @@ export class RouteInspector {
   }
 
   /**
-   * Convert route pattern to regex
+   * Convert route pattern to regex (escapes all literal metacharacters, handles balanced `{id:regex}`,
+   * optional `{id?}`/`:id?`, `:param`, and collapses consecutive `*` wildcards to prevent ReDoS)
    */
   private patternToRegex(pattern: string): RegExp {
-    const regexPattern = pattern
-      .replace(/\{[^}]+\}/g, '([^/]+)')
-      .replace(/\*/g, '.*')
+    let regexStr = '^'
+    let i = 0
 
-    return new RegExp(`^${regexPattern}$`)
+    while (i < pattern.length) {
+      // Optional slash + param: `/{id?}` or `/:id?`
+      if (pattern[i] === '/' && i + 1 < pattern.length) {
+        if (pattern[i + 1] === '{') {
+          const end = findBalancedBraceEnd(pattern, i + 1)
+          if (end !== -1) {
+            const inner = pattern.slice(i + 2, end)
+            const colonIdx = inner.indexOf(':')
+            const rawName = (colonIdx === -1 ? inner : inner.slice(0, colonIdx)).trim()
+            if (rawName.endsWith('?')) {
+              regexStr += '(?:/([^/]+))?'
+              i = end + 1
+              continue
+            }
+          }
+        }
+        else if (pattern[i + 1] === ':') {
+          let j = i + 2
+          while (j < pattern.length && /[a-zA-Z0-9_-]/.test(pattern[j])) {
+            j++
+          }
+          if (j > i + 2 && pattern[j] === '?') {
+            regexStr += '(?:/([^/]+))?'
+            i = j + 1
+            continue
+          }
+        }
+      }
+
+      if (pattern[i] === '{') {
+        const end = findBalancedBraceEnd(pattern, i)
+        if (end !== -1) {
+          const inner = pattern.slice(i + 1, end)
+          const colonIdx = inner.indexOf(':')
+          const rawName = (colonIdx === -1 ? inner : inner.slice(0, colonIdx)).trim()
+          const optional = rawName.endsWith('?')
+          regexStr += optional ? '([^/]*)' : '([^/]+)'
+          i = end + 1
+          continue
+        }
+      }
+
+      if (pattern[i] === ':' && (i === 0 || pattern[i - 1] === '/')) {
+        let j = i + 1
+        while (j < pattern.length && /[a-zA-Z0-9_-]/.test(pattern[j])) {
+          j++
+        }
+        if (j > i + 1) {
+          const optional = pattern[j] === '?'
+          regexStr += optional ? '([^/]*)' : '([^/]+)'
+          i = optional ? j + 1 : j
+          continue
+        }
+      }
+
+      if (pattern[i] === '*') {
+        // Collapse consecutive '*' wildcards to avoid super-linear backtracking
+        while (i + 1 < pattern.length && pattern[i + 1] === '*') {
+          i++
+        }
+        regexStr += '.*'
+        i++
+        continue
+      }
+
+      regexStr += escapeRegexLiteral(pattern[i])
+      i++
+    }
+
+    regexStr += '$'
+    return new RegExp(regexStr)
   }
 
   /**
@@ -588,21 +761,60 @@ export class RouteInspector {
     })
 
     groupedRoutes.forEach((groupRoutes, groupName) => {
-      markdown += `## ${groupName}\n\n`
+      markdown += `## ${escapeMarkdownCell(groupName)}\n\n`
       markdown += '| Method | Pattern | Handler | Middleware | Stats |\n'
       markdown += '|--------|---------|---------|------------|-------|\n'
 
       groupRoutes.forEach((route) => {
-        const middleware = route.middleware.map(mw => mw.name).join(', ')
+        const middleware = escapeMarkdownCell(route.middleware.map(mw => mw.name).join(', '))
         const stats = `${route.stats.hits} hits, ${route.stats.averageResponseTime.toFixed(2)}ms avg`
+        const safePattern = escapeMarkdownCell(route.pattern).replace(/`/g, '\\`')
 
-        markdown += `| ${route.method} | \`${route.pattern}\` | ${route.handler.name} | ${middleware} | ${stats} |\n`
+        markdown += `| ${escapeMarkdownCell(route.method)} | \`${safePattern}\` | ${escapeMarkdownCell(route.handler.name)} | ${middleware} | ${stats} |\n`
       })
 
       markdown += '\n'
     })
 
     return markdown
+  }
+
+  /**
+   * Normalize a route pattern to OpenAPI `{param}` syntax while preserving custom action colons (`/users:export`).
+   */
+  private normalizeOpenAPIPath(pattern: string): string {
+    let result = ''
+    let i = 0
+    while (i < pattern.length) {
+      if (pattern[i] === '{') {
+        const end = findBalancedBraceEnd(pattern, i)
+        if (end !== -1) {
+          const inner = pattern.slice(i + 1, end)
+          const colonIdx = inner.indexOf(':')
+          const rawName = (colonIdx === -1 ? inner : inner.slice(0, colonIdx)).trim()
+          const name = rawName.endsWith('?') ? rawName.slice(0, -1).trim() : rawName
+          result += `{${name}}`
+          i = end + 1
+          continue
+        }
+      }
+      else if (pattern[i] === ':' && (i === 0 || pattern[i - 1] === '/')) {
+        let j = i + 1
+        while (j < pattern.length && /[a-zA-Z0-9_-]/.test(pattern[j])) {
+          j++
+        }
+        if (j > i + 1) {
+          const name = pattern.slice(i + 1, j)
+          const optional = pattern[j] === '?'
+          result += `{${name}}`
+          i = optional ? j + 1 : j
+          continue
+        }
+      }
+      result += pattern[i]
+      i++
+    }
+    return result
   }
 
   /**
@@ -619,9 +831,7 @@ export class RouteInspector {
     }
 
     routes.forEach((route) => {
-      const path = route.pattern
-        .replace(/\{([^}:?]+)(?:\?)?(?::[^}]+)?\}/g, '{$1}')
-        .replace(/:([a-zA-Z_]\w*)(?:\?)?/g, '{$1}')
+      const path = this.normalizeOpenAPIPath(route.pattern)
       const method = route.method.toLowerCase()
 
       if (!openapi.paths[path]) {
@@ -634,7 +844,7 @@ export class RouteInspector {
         parameters: route.params.map(param => ({
           name: param.name,
           in: 'path',
-          required: !param.optional,
+          required: true, // OpenAPI 3.0 mandates `required: true` on all `in: 'path'` parameters
           schema: {
             type: param.type === 'number' ? 'integer' : 'string',
           },
@@ -755,6 +965,7 @@ export const RouteInspectionHelpers = {
     const content = inspector.exportRoutes(format)
 
     if (filename) {
+      await mkdir(dirname(resolve(filename)), { recursive: true })
       await Bun.write(filename, content)
       console.log(`Routes exported to ${filename}`)
     }

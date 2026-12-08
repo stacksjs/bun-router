@@ -91,6 +91,29 @@ export interface PerformanceMetrics {
   }>
 }
 
+function extractPathnameSafe(url: string): string {
+  try {
+    return new URL(url, 'http://localhost').pathname
+  }
+  catch {
+    const qIdx = url.indexOf('?')
+    return qIdx === -1 ? url : url.slice(0, qIdx)
+  }
+}
+
+const ZERO_MEMORY: NodeJS.MemoryUsage = {
+  rss: 0,
+  heapTotal: 0,
+  heapUsed: 0,
+  external: 0,
+  arrayBuffers: 0,
+}
+
+const ZERO_CPU: NodeJS.CpuUsage = {
+  user: 0,
+  system: 0,
+}
+
 /**
  * Performance profiler for route analysis
  */
@@ -101,6 +124,7 @@ export class PerformanceProfiler {
   private metrics: PerformanceMetrics
   private gcObserver?: PerformanceObserver
   private memoryBaseline: NodeJS.MemoryUsage
+  private readonly maxActiveProfiles: number
 
   constructor(config: ProfileConfig = {}) {
     this.config = {
@@ -116,8 +140,9 @@ export class PerformanceProfiler {
       ...config,
     }
 
+    this.maxActiveProfiles = Math.max(this.config.maxProfiles || 1000, 100)
     this.metrics = this.initializeMetrics()
-    this.memoryBaseline = process.memoryUsage()
+    this.memoryBaseline = this.config.includeMemory ? process.memoryUsage() : { ...ZERO_MEMORY }
 
     if (this.config.includeGc) {
       this.setupGcObserver()
@@ -134,12 +159,14 @@ export class PerformanceProfiler {
 
     const profileId = this.generateProfileId()
     const startTime = performance.now()
+    const initialMem = this.config.includeMemory ? process.memoryUsage() : { ...ZERO_MEMORY }
+    const initialCpu = this.config.includeCpu ? process.cpuUsage() : { ...ZERO_CPU }
 
     const profile: RouteProfile = {
       id: profileId,
       requestId: this.extractRequestId(req),
       method: req.method,
-      path: new URL(req.url).pathname,
+      path: extractPathnameSafe(req.url),
       pattern,
       startTime,
       phases: {
@@ -149,12 +176,12 @@ export class PerformanceProfiler {
         responseGeneration: [],
       },
       memory: {
-        initial: process.memoryUsage(),
-        peak: process.memoryUsage(),
+        initial: initialMem,
+        peak: initialMem,
         allocations: 0,
       },
       cpu: {
-        initial: process.cpuUsage(),
+        initial: initialCpu,
         userTime: 0,
         systemTime: 0,
       },
@@ -163,11 +190,19 @@ export class PerformanceProfiler {
       recommendations: [],
     }
 
+    // Bound activeProfiles to prevent unbounded leaks from aborted requests
+    if (this.activeProfiles.size >= this.maxActiveProfiles) {
+      const oldestKey = this.activeProfiles.keys().next().value
+      if (oldestKey !== undefined) {
+        this.activeProfiles.delete(oldestKey)
+      }
+    }
+
     this.activeProfiles.set(profileId, profile)
 
     // Add profile reference to request
-    ;(req as any).profileId = profileId
-    ;(req as any).profiler = this
+    Reflect.set(req, 'profileId', profileId)
+    Reflect.set(req, 'profiler', this)
 
     return profileId
   }
@@ -561,41 +596,54 @@ export class PerformanceProfiler {
    */
   private updateMetrics(_profile: RouteProfile): void {
     const profiles = Array.from(this.profiles.values())
+    if (profiles.length === 0) {
+      this.metrics = this.initializeMetrics()
+      return
+    }
+
     const durations = profiles.map(p => p.totalDuration || 0).sort((a, b) => a - b)
+    let durationSum = 0
+    for (let i = 0; i < durations.length; i++) {
+      durationSum += durations[i]
+    }
+    this.metrics.averageResponseTime = durationSum / durations.length
+    this.metrics.p50ResponseTime = durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.5))]
+    this.metrics.p95ResponseTime = durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]
+    this.metrics.p99ResponseTime = durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.99))]
 
-    if (durations.length > 0) {
-      this.metrics.averageResponseTime = durations.reduce((sum, d) => sum + d, 0) / durations.length
-      this.metrics.p50ResponseTime = durations[Math.floor(durations.length * 0.5)]
-      this.metrics.p95ResponseTime = durations[Math.floor(durations.length * 0.95)]
-      this.metrics.p99ResponseTime = durations[Math.floor(durations.length * 0.99)]
+    // Update memory, CPU, GC, and RPS metrics without argument-spread stack overflows
+    let memSum = 0
+    let memPeak = 0
+    let cpuSum = 0
+    let gcDurationSum = 0
+    let minStart = Infinity
+    let maxEnd = -Infinity
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i]
+      const heap = p.memory.peak.heapUsed
+      memSum += heap
+      if (heap > memPeak)
+        memPeak = heap
+      cpuSum += (p.cpu.userTime + p.cpu.systemTime) / 1000
+      if (p.gc)
+        gcDurationSum += p.gc.duration
+      if (p.startTime < minStart)
+        minStart = p.startTime
+      const end = p.endTime ?? p.startTime
+      if (end > maxEnd)
+        maxEnd = end
     }
 
-    // Update memory, CPU, and RPS metrics
-    const memoryUsages = profiles.map(p => p.memory.peak.heapUsed)
-    if (memoryUsages.length > 0) {
-      this.metrics.memoryUsageAverage = memoryUsages.reduce((sum, m) => sum + m, 0) / memoryUsages.length
-      this.metrics.memoryUsagePeak = Math.max(...memoryUsages)
-    }
-
-    const cpuUsages = profiles.map(p => (p.cpu.userTime + p.cpu.systemTime) / 1000)
-    if (cpuUsages.length > 0) {
-      this.metrics.cpuUsageAverage = cpuUsages.reduce((sum, c) => sum + c, 0) / cpuUsages.length
-    }
+    this.metrics.memoryUsageAverage = memSum / profiles.length
+    this.metrics.memoryUsagePeak = memPeak
+    this.metrics.cpuUsageAverage = cpuSum / profiles.length
+    this.metrics.gcPressure = durationSum > 0 ? gcDurationSum / durationSum : 0
 
     if (profiles.length >= 2) {
-      let minStart = Infinity
-      let maxEnd = -Infinity
-      for (const p of profiles) {
-        if (p.startTime < minStart)
-          minStart = p.startTime
-        const end = p.endTime ?? p.startTime
-        if (end > maxEnd)
-          maxEnd = end
-      }
       const spanSeconds = Math.max((maxEnd - minStart) / 1000, 0.001)
       this.metrics.requestsPerSecond = profiles.length / spanSeconds
     }
-    else if (profiles.length === 1) {
+    else {
       const durSec = Math.max((profiles[0].totalDuration || 1) / 1000, 0.001)
       this.metrics.requestsPerSecond = 1 / durSec
     }
@@ -663,6 +711,7 @@ let globalProfiler: PerformanceProfiler | null = null
  * Initialize global performance profiler
  */
 export function initializePerformanceProfiler(config?: ProfileConfig): PerformanceProfiler {
+  globalProfiler?.dispose()
   globalProfiler = new PerformanceProfiler(config)
   return globalProfiler
 }
@@ -677,11 +726,11 @@ export function getPerformanceProfiler(): PerformanceProfiler | null {
 /**
  * Performance profiling middleware factory
  */
-export function createPerformanceProfilingMiddleware(config?: ProfileConfig) {
-  const profiler = globalProfiler || new PerformanceProfiler(config)
+export function createPerformanceProfilingMiddleware(config?: ProfileConfig, profilerInstance?: PerformanceProfiler) {
+  const profiler = profilerInstance || globalProfiler || new PerformanceProfiler(config)
 
   return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-    const pattern = (req as any).route?.pattern || req.url
+    const pattern = (req as any).route?.pattern || (req as any).route?.path || extractPathnameSafe(req.url)
     const profileId = profiler.startProfiling(req, pattern)
 
     if (!profileId) {
@@ -689,14 +738,13 @@ export function createPerformanceProfilingMiddleware(config?: ProfileConfig) {
     }
 
     try {
-      // Record middleware execution start
-      const middlewareTimingId = profiler.startTiming(profileId, 'middlewareExecution', 'total')
+      // Attribute downstream next() execution to handlerExecution (not middlewareExecution),
+      // avoiding false-positive "Middleware overhead is high" warnings on every request.
+      const handlerTimingId = profiler.startTiming(profileId, 'handlerExecution', 'downstream')
 
       const response = await next()
 
-      // Record middleware execution end
-      profiler.endTiming(profileId, 'middlewareExecution', middlewareTimingId)
-
+      profiler.endTiming(profileId, 'handlerExecution', handlerTimingId)
       profiler.finishProfiling(profileId, response)
 
       return response

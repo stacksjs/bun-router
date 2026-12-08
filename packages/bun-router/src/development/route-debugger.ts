@@ -6,6 +6,7 @@
 
 import type { EnhancedRequest } from '../types'
 import process from 'node:process'
+import { BodyTooLargeError, readBoundedText } from '../request/bounded-body'
 
 const SENSITIVE_DEBUG_HEADERS = new Set([
   'authorization',
@@ -16,36 +17,81 @@ const SENSITIVE_DEBUG_HEADERS = new Set([
   'x-auth-token',
 ])
 
-const SENSITIVE_BODY_KEYS = new Set([
+const SENSITIVE_FIELD_KEYS = new Set([
   'password',
   'passwd',
   'pwd',
   'secret',
   'token',
-  'access_token',
-  'refresh_token',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
   'apikey',
-  'api_key',
+  'authtoken',
+  'authorization',
+  'cookie',
+  'sessionid',
   'creditcard',
-  'credit_card',
+  'cardnumber',
+  'cvv',
   'ssn',
+  'privatekey',
+  'clientsecret',
 ])
 
-function redactObjectFields(value: unknown, depth = 0): unknown {
-  if (depth > 5 || value === null || typeof value !== 'object')
+const MAX_REDACT_DEPTH = 32
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[-_\s]/g, '')
+  return SENSITIVE_FIELD_KEYS.has(normalized)
+}
+
+function redactObjectFields(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== 'object')
     return value
+  if (depth >= MAX_REDACT_DEPTH)
+    return '[REDACTED:MAX_DEPTH]'
+  if (seen.has(value as object))
+    return '[Circular]'
+  seen.add(value as object)
+
   if (Array.isArray(value))
-    return value.map(item => redactObjectFields(item, depth + 1))
+    return value.map(item => redactObjectFields(item, depth + 1, seen))
+
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_BODY_KEYS.has(k.toLowerCase())) {
+    if (isSensitiveKey(k)) {
       out[k] = '[REDACTED]'
     }
     else {
-      out[k] = redactObjectFields(v, depth + 1)
+      out[k] = redactObjectFields(v, depth + 1, seen)
     }
   }
   return out
+}
+
+/**
+ * Strip ANSI escape sequences and control characters (CR/LF/NUL/etc.) to prevent
+ * terminal escape injection and log forging from attacker-controlled inputs.
+ */
+function sanitizeLogText(input: string): string {
+  // Strip ANSI CSI and OSC sequences first, then neutralize C0/DEL control chars
+  return input
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1F\x7F]/g, ' ')
+}
+
+function parseUrlSafe(url: string): URL {
+  try {
+    return new URL(url, 'http://localhost')
+  }
+  catch {
+    return new URL('http://localhost/')
+  }
 }
 
 export interface RouteDebugConfig {
@@ -57,6 +103,7 @@ export interface RouteDebugConfig {
   includeQuery?: boolean
   includeTimings?: boolean
   maxBodySize?: number
+  maxSessions?: number
   colorOutput?: boolean
   outputFormat?: 'console' | 'json' | 'structured'
 }
@@ -118,6 +165,7 @@ export class RouteDebugger {
       includeQuery: true,
       includeTimings: true,
       maxBodySize: 1024 * 10, // 10KB
+      maxSessions: 1000,
       colorOutput: true,
       outputFormat: 'console',
       ...config,
@@ -132,14 +180,14 @@ export class RouteDebugger {
       return ''
 
     const requestId = this.generateRequestId()
-    const _startTime = performance.now()
+    const parsedUrl = parseUrlSafe(req.url)
 
     const debugInfo: RouteDebugInfo = {
       requestId,
       timestamp: Date.now(),
       method: req.method,
       url: req.url,
-      path: new URL(req.url).pathname,
+      path: parsedUrl.pathname,
       matchAttempts: [],
       timings: {
         routeMatching: 0,
@@ -163,8 +211,11 @@ export class RouteDebugger {
     }
 
     if (this.config.includeQuery) {
-      const url = new URL(req.url)
-      debugInfo.query = Object.fromEntries(url.searchParams.entries())
+      const redactedQuery: Record<string, string> = {}
+      parsedUrl.searchParams.forEach((value, key) => {
+        redactedQuery[key] = isSensitiveKey(key) ? '[REDACTED]' : value
+      })
+      debugInfo.query = redactedQuery
     }
 
     if (this.config.includeParams && (req as any).params) {
@@ -172,7 +223,16 @@ export class RouteDebugger {
     }
 
     if (this.config.includeBody && req.body) {
-      this.captureRequestBody(req, debugInfo)
+      void this.captureRequestBody(req, debugInfo)
+    }
+
+    // Bound active debug sessions to prevent leaks on aborted/unclosed requests
+    const maxSessions = this.config.maxSessions ?? 1000
+    if (maxSessions > 0 && this.debugSessions.size >= maxSessions) {
+      const oldestKey = this.debugSessions.keys().next().value
+      if (oldestKey !== undefined) {
+        this.debugSessions.delete(oldestKey)
+      }
     }
 
     this.debugSessions.set(requestId, debugInfo)
@@ -369,48 +429,61 @@ export class RouteDebugger {
   }
 
   /**
-   * Capture request body safely using req.clone() so downstream handlers can still read the stream
+   * Capture request body safely with stream-bounded reading so large/chunked bodies
+   * never exhaust memory and downstream handlers can still read the stream.
    */
   private async captureRequestBody(req: EnhancedRequest, debugInfo: RouteDebugInfo): Promise<void> {
+    const maxBytes = this.config.maxBodySize ?? 1024 * 10
     try {
-      const cloned = typeof req.clone === 'function' ? req.clone() : req
-      if (req.headers.get('content-type')?.includes('application/json')) {
-        const text = await cloned.text()
-        if (text.length <= (this.config.maxBodySize || 1024 * 10)) {
-          debugInfo.body = redactObjectFields(JSON.parse(text))
-        }
-        else {
-          debugInfo.body = `[Body too large: ${text.length} bytes]`
-        }
+      const contentType = req.headers.get('content-type')?.toLowerCase() ?? ''
+      if (!contentType.includes('application/json') && !contentType.includes('application/x-www-form-urlencoded')) {
+        return
       }
-      else if (req.headers.get('content-type')?.includes('application/x-www-form-urlencoded')) {
-        const formData = await cloned.formData()
-        debugInfo.body = redactObjectFields(Object.fromEntries((formData as any).entries()))
+
+      const cloned = typeof req.clone === 'function' ? req.clone() : req
+      const text = await readBoundedText(cloned, maxBytes)
+
+      if (contentType.includes('application/json')) {
+        debugInfo.body = redactObjectFields(JSON.parse(text))
+      }
+      else if (contentType.includes('application/x-www-form-urlencoded')) {
+        const params = new URLSearchParams(text)
+        const formObj: Record<string, string> = {}
+        params.forEach((value, key) => {
+          formObj[key] = isSensitiveKey(key) ? '[REDACTED]' : value
+        })
+        debugInfo.body = formObj
       }
     }
     catch (error) {
-      debugInfo.body = `[Error reading body: ${error instanceof Error ? error.message : String(error)}]`
+      if (error instanceof BodyTooLargeError) {
+        debugInfo.body = `[Body too large: exceeds ${maxBytes} bytes]`
+      }
+      else {
+        debugInfo.body = `[Error reading body: ${error instanceof Error ? error.message : String(error)}]`
+      }
     }
   }
 
   /**
-   * Log debug message
+   * Log debug message (sanitizes ANSI escapes and control characters against log forging)
    */
   private log(level: string, message: string, data?: any): void {
     if (!this.shouldLog(level))
       return
 
     const timestamp = new Date().toISOString()
+    const safeMessage = sanitizeLogText(message)
 
     switch (this.config.outputFormat) {
       case 'json':
-        console.log(JSON.stringify({ timestamp, level, message, data }))
+        console.log(JSON.stringify({ timestamp, level, message: safeMessage, data }))
         break
 
       case 'structured':
-        console.log(`[${timestamp}] [${level.toUpperCase()}] ${message}`)
+        console.log(`[${timestamp}] [${level.toUpperCase()}] ${safeMessage}`)
         if (data)
-          console.log('  Data:', JSON.stringify(data, null, 2))
+          console.log('  Data:', sanitizeLogText(JSON.stringify(data, null, 2)))
         break
 
       default: // console
@@ -423,10 +496,10 @@ export class RouteDebugger {
           }
           const reset = '\x1B[0m'
           const color = colors[level as keyof typeof colors] || ''
-          console.log(`${color}[ROUTE-DEBUG]${reset} ${message}`)
+          console.log(`${color}[ROUTE-DEBUG]${reset} ${safeMessage}`)
         }
         else {
-          console.log(`[ROUTE-DEBUG] ${message}`)
+          console.log(`[ROUTE-DEBUG] ${safeMessage}`)
         }
         if (data && level !== 'debug') {
           console.log('  ', data)
@@ -502,15 +575,15 @@ export function getRouteDebugger(): RouteDebugger | null {
 /**
  * Route debugging middleware factory
  */
-export function createRouteDebugMiddleware(config?: RouteDebugConfig) {
-  const routeDebugger = globalDebugger || new RouteDebugger(config)
+export function createRouteDebugMiddleware(config?: RouteDebugConfig, debuggerInstance?: RouteDebugger) {
+  const routeDebugger = debuggerInstance || globalDebugger || new RouteDebugger(config)
 
   return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
     const requestId = routeDebugger.startDebugging(req)
 
     // Add debugger to request for route matching
-    ;(req as any).debugger = routeDebugger
-    ;(req as any).debugRequestId = requestId
+    Reflect.set(req, 'debugger', routeDebugger)
+    Reflect.set(req, 'debugRequestId', requestId)
 
     const startTime = performance.now()
 
