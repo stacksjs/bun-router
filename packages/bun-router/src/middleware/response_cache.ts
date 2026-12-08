@@ -1,5 +1,6 @@
 import type { EnhancedRequest, Middleware, NextFunction } from '../types'
-import { mkdir } from 'node:fs/promises'
+import { Buffer } from 'node:buffer'
+import { mkdir, rename, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getNodeCrypto } from '../crypto'
 
@@ -9,9 +10,9 @@ export interface CacheEntry {
     status: number
     statusText: string
     headers: Record<string, string>
-    // In-memory entries hold the raw bytes; entries round-tripped through
-    // the JSON file cache come back as a plain number array
-    body: Uint8Array | number[]
+    // In-memory entries hold raw Uint8Array bytes; file-cache entries store base64 (or legacy number[])
+    body: Uint8Array | number[] | string
+    bodyEncoding?: 'base64'
     contentType: string
   }
   createdAt: number
@@ -67,6 +68,8 @@ interface MemoryCacheEntry extends CacheEntry {
 export class ResponseCache implements Middleware {
   private options: Required<ResponseCacheOptions>
   private memoryCache = new Map<string, MemoryCacheEntry>()
+  private currentMemoryBytes = 0
+  private revalidatingKeys = new Set<string>()
   private cacheStats = {
     hits: 0,
     misses: 0,
@@ -163,19 +166,26 @@ export class ResponseCache implements Middleware {
 
   public async cleanup(): Promise<void> {
     const now = Date.now()
+    const swrGrace = this.options.staleWhileRevalidate?.enabled
+      ? (this.options.staleWhileRevalidate.maxAge ?? 0)
+      : 0
 
-    // Clean memory cache - check expiration properly
+    // Clean memory cache - remove entries past hard expiration (expiresAt + swrGrace)
     const keysToDelete: string[] = []
     for (const [key, entry] of this.memoryCache.entries()) {
-      if (entry.expiresAt <= now) {
+      if (entry.expiresAt + swrGrace <= now) {
         keysToDelete.push(key)
       }
     }
 
-    // Delete expired keys
+    // Delete expired keys and adjust incremental byte counter
     for (const key of keysToDelete) {
-      this.memoryCache.delete(key)
-      this.cacheStats.deletes++
+      const removed = this.memoryCache.get(key)
+      if (removed) {
+        this.currentMemoryBytes = Math.max(0, this.currentMemoryBytes - removed.size)
+        this.memoryCache.delete(key)
+        this.cacheStats.deletes++
+      }
     }
 
     // Clean file cache if using file storage
@@ -237,6 +247,7 @@ export class ResponseCache implements Middleware {
 
     const keyData = [
       req.method,
+      url.host,
       url.pathname,
       url.search,
       ...varyParts,
@@ -369,24 +380,31 @@ export class ResponseCache implements Middleware {
     return this.options.etag.weak ? `W/"${etag}"` : `"${etag}"`
   }
 
+  private getSwrGraceMs(): number {
+    return this.options.staleWhileRevalidate?.enabled
+      ? Math.max(0, this.options.staleWhileRevalidate.maxAge ?? 0)
+      : 0
+  }
+
   private async getFromMemoryCache(key: string): Promise<CacheEntry | null> {
     const entry = this.memoryCache.get(key)
     if (!entry)
       return null
 
-    // Check if entry is expired
+    // Check if entry is past hard expiration (expiresAt + optional SWR grace window)
     const now = Date.now()
-    if (entry.expiresAt <= now) {
+    if (entry.expiresAt + this.getSwrGraceMs() <= now) {
+      this.currentMemoryBytes = Math.max(0, this.currentMemoryBytes - entry.size)
       this.memoryCache.delete(key)
       this.cacheStats.deletes++
+      this.updateCacheStats()
       return null
     }
 
-    // Update access time for LRU
-    entry.lastAccessed = Date.now()
+    // Update access time and refresh true LRU ordering (delete + set moves key to Map tail)
+    entry.lastAccessed = now
     entry.accessCount++
-
-    // Re-insert to update the entry in the map
+    this.memoryCache.delete(key)
     this.memoryCache.set(key, entry)
     return entry
   }
@@ -405,18 +423,26 @@ export class ResponseCache implements Middleware {
 
       const data = await file.json() as CacheEntry
 
-      // Check if entry is expired
+      // Check if entry is past hard expiration
       const now = Date.now()
-      if (data.expiresAt <= now) {
+      if (data.expiresAt + this.getSwrGraceMs() <= now) {
         // Delete expired file
         try {
-          const { unlink } = await import('node:fs/promises')
           await unlink(filePath)
         }
         catch (deleteError) {
           console.warn(`[ResponseCache] Error deleting expired file cache:`, deleteError)
         }
         return null
+      }
+
+      // Hydrate base64 or legacy number[] body into Uint8Array
+      if (data.response.bodyEncoding === 'base64' && typeof data.response.body === 'string') {
+        data.response.body = new Uint8Array(Buffer.from(data.response.body, 'base64'))
+        delete data.response.bodyEncoding
+      }
+      else if (Array.isArray(data.response.body)) {
+        data.response.body = new Uint8Array(data.response.body)
       }
 
       return data
@@ -428,26 +454,24 @@ export class ResponseCache implements Middleware {
   }
 
   private async setMemoryCache(key: string, entry: CacheEntry): Promise<void> {
-    // Replace existing key if present (preserve LRU ordering)
-    if (this.memoryCache.has(key)) {
+    // Replace existing key if present (preserve LRU ordering and incremental byte counter)
+    const existing = this.memoryCache.get(key)
+    if (existing) {
+      this.currentMemoryBytes = Math.max(0, this.currentMemoryBytes - existing.size)
       this.memoryCache.delete(key)
     }
 
     const maxEntries = this.options.storage.maxEntries || 100
     const maxSize = this.options.storage.maxSize || 100 * 1024 * 1024
 
-    // Evict until entry count AND byte size fit within configured limits
-    let currentBytes = 0
-    for (const existing of this.memoryCache.values()) {
-      currentBytes += existing.size
-    }
-    while ((this.memoryCache.size >= maxEntries || currentBytes + entry.size > maxSize) && this.memoryCache.size > 0) {
+    // Evict LRU entries in O(1) per eviction until count AND bytes fit limits
+    while ((this.memoryCache.size >= maxEntries || this.currentMemoryBytes + entry.size > maxSize) && this.memoryCache.size > 0) {
       const oldestKey = this.memoryCache.keys().next().value
       if (oldestKey === undefined)
         break
       const oldest = this.memoryCache.get(oldestKey)
       if (oldest)
-        currentBytes -= oldest.size
+        this.currentMemoryBytes = Math.max(0, this.currentMemoryBytes - oldest.size)
       this.memoryCache.delete(oldestKey)
       this.cacheStats.deletes++
     }
@@ -460,6 +484,7 @@ export class ResponseCache implements Middleware {
     }
 
     this.memoryCache.set(key, memoryEntry)
+    this.currentMemoryBytes += entry.size
     this.updateCacheStats()
   }
 
@@ -468,45 +493,40 @@ export class ResponseCache implements Middleware {
       return
 
     try {
-      const filePath = join(this.options.storage.directory, `${this.safeFileKey(key)}.cache`)
-      // Uint8Array doesn't JSON-serialize as an array — convert at the
-      // file boundary only (memory entries keep the compact byte view)
-      const serializable = entry.response.body instanceof Uint8Array
-        ? { ...entry, response: { ...entry.response, body: Array.from(entry.response.body) } }
+      const safeKey = this.safeFileKey(key)
+      const filePath = join(this.options.storage.directory, `${safeKey}.cache`)
+      const tmpPath = join(this.options.storage.directory, `.${safeKey}.${crypto.randomUUID()}.tmp`)
+
+      // Encode Uint8Array as base64 instead of boxed number[] JSON (~3x smaller, much faster)
+      const bodyBytes = entry.response.body instanceof Uint8Array
+        ? entry.response.body
+        : Array.isArray(entry.response.body)
+          ? new Uint8Array(entry.response.body)
+          : null
+
+      const serializable = bodyBytes
+        ? {
+            ...entry,
+            response: {
+              ...entry.response,
+              body: Buffer.from(bodyBytes).toString('base64'),
+              bodyEncoding: 'base64' as const,
+            },
+          }
         : entry
-      const content = JSON.stringify(serializable)
-      await Bun.write(filePath, content)
+
+      // Atomic write via temp file + rename so concurrent readers never observe partial JSON
+      await Bun.write(tmpPath, JSON.stringify(serializable))
+      await rename(tmpPath, filePath)
     }
     catch (error) {
       console.warn(`[ResponseCache] Failed to write file cache: ${error}`)
     }
   }
 
-  private evictLRU(): void {
-    if (this.memoryCache.size === 0)
-      return
-
-    // Find the entry with the oldest lastAccessed time
-    let oldestKey: string | null = null
-    let oldestTime = Number.MAX_SAFE_INTEGER
-
-    for (const [key, entry] of this.memoryCache.entries()) {
-      if (entry.lastAccessed < oldestTime) {
-        oldestTime = entry.lastAccessed
-        oldestKey = key
-      }
-    }
-
-    if (oldestKey) {
-      this.memoryCache.delete(oldestKey)
-      this.cacheStats.deletes++
-    }
-  }
-
   private updateCacheStats(): void {
     this.cacheStats.size = this.memoryCache.size
-    this.cacheStats.memoryUsage = Array.from(this.memoryCache.values())
-      .reduce((total, entry) => total + entry.size, 0)
+    this.cacheStats.memoryUsage = this.currentMemoryBytes
   }
 
   private generateCacheKey(req: EnhancedRequest): string {
@@ -641,28 +661,47 @@ export class ResponseCache implements Middleware {
     let cachedEntry = bypassLookup ? null : await this.getCachedResponse(cacheKey)
 
     // Check if cached entry is expired or fails response Vary matching
-    if (cachedEntry && cachedEntry.expiresAt <= Date.now()) {
-      await this.deleteCachedResponse(cacheKey)
-      cachedEntry = null
+    let isStale = false
+    const now = Date.now()
+    if (cachedEntry && cachedEntry.expiresAt <= now) {
+      const swrGrace = this.getSwrGraceMs()
+      if (swrGrace > 0 && now < cachedEntry.expiresAt + swrGrace) {
+        isStale = true
+      }
+      else {
+        await this.deleteCachedResponse(cacheKey)
+        cachedEntry = null
+      }
     }
     if (cachedEntry && !this.matchesVarySnapshot(req, cachedEntry)) {
       cachedEntry = null
+      isStale = false
     }
 
     if (cachedEntry) {
       // Track cache hit
       this.cacheStats.hits++
 
+      // Trigger deduplicated background revalidation when serving stale-while-revalidate
+      if (isStale && !this.revalidatingKeys.has(cacheKey)) {
+        this.revalidatingKeys.add(cacheKey)
+        void this.backgroundRevalidate(cacheKey, req, next).finally(() => {
+          this.revalidatingKeys.delete(cacheKey)
+        })
+      }
+
+      const cacheStatus = isStale ? 'STALE' : 'HIT'
+
       // Handle conditional requests
       const conditionalResponse = this.handleConditionalRequest(req, cachedEntry)
       if (conditionalResponse) {
-        return this.withHeader(conditionalResponse, 'X-Cache', 'HIT')
+        return this.withHeader(conditionalResponse, 'X-Cache', cacheStatus)
       }
 
       // Return cached response
       const response = this.createResponseFromEntry(cachedEntry)
       if (response) {
-        return this.withHeader(response, 'X-Cache', 'HIT')
+        return this.withHeader(response, 'X-Cache', cacheStatus)
       }
     }
 
@@ -682,7 +721,7 @@ export class ResponseCache implements Middleware {
     // Check if response should be cached
     if (this.options.shouldCache(req, missResponse)) {
       try {
-        const { entry, response: updatedResponse } = await this.createCacheEntry(req, missResponse)
+        const { entry, response: updatedResponse } = await this.createCacheEntry(req, missResponse, cacheKey)
         await this.setCachedResponse(cacheKey, entry)
         return updatedResponse
       }
@@ -696,7 +735,9 @@ export class ResponseCache implements Middleware {
 
   private async deleteCachedResponse(key: string): Promise<void> {
     // Remove from memory cache
-    if (this.memoryCache.has(key)) {
+    const existing = this.memoryCache.get(key)
+    if (existing) {
+      this.currentMemoryBytes = Math.max(0, this.currentMemoryBytes - existing.size)
       this.memoryCache.delete(key)
       this.cacheStats.deletes++
     }
@@ -719,7 +760,11 @@ export class ResponseCache implements Middleware {
     this.updateCacheStats()
   }
 
-  private async createCacheEntry(req: EnhancedRequest, res: Response): Promise<{ entry: CacheEntry, response: Response }> {
+  private async createCacheEntry(
+    req: EnhancedRequest,
+    res: Response,
+    cacheKey?: string,
+  ): Promise<{ entry: CacheEntry, response: Response }> {
     // Read the body once and rebuild the outgoing response from the same
     // bytes — cheaper than clone(), which tees the stream and buffers it
     // twice. Bytes are kept as a Uint8Array (the old number[] conversion
@@ -743,7 +788,7 @@ export class ResponseCache implements Middleware {
     }
 
     const entry: CacheEntry = {
-      key: this.generateCacheKey(req),
+      key: cacheKey ?? this.generateCacheKey(req),
       response: {
         status: res.status,
         statusText: res.statusText,
@@ -790,13 +835,15 @@ export class ResponseCache implements Middleware {
     // Add cache headers
     headers.set('Age', Math.floor((Date.now() - entry.createdAt) / 1000).toString())
 
-    // Convert body back to Uint8Array if it's an array (null for 204/304)
-    const rawBody = Array.isArray(entry.response.body)
-      ? new Uint8Array(entry.response.body)
-      : entry.response.body
+    // Convert body back to Uint8Array if it's base64 or a legacy number[] (null for 204/304)
+    const rawBody = entry.response.bodyEncoding === 'base64' && typeof entry.response.body === 'string'
+      ? new Uint8Array(Buffer.from(entry.response.body, 'base64'))
+      : Array.isArray(entry.response.body)
+        ? new Uint8Array(entry.response.body)
+        : entry.response.body
     const body = entry.response.status === 204 || entry.response.status === 304 ? null : rawBody
 
-    return new Response(body, {
+    return new Response(body as any, {
       status: entry.response.status,
       statusText: entry.response.statusText,
       headers,
@@ -807,7 +854,7 @@ export class ResponseCache implements Middleware {
     try {
       const response = await next()
       if (response && this.options.shouldCache(req, response)) {
-        const { entry } = await this.createCacheEntry(req, response)
+        const { entry } = await this.createCacheEntry(req, response, cacheKey)
         await this.setCachedResponse(cacheKey, entry)
       }
     }
@@ -846,6 +893,7 @@ export class ResponseCache implements Middleware {
 
     // Clear memory cache
     this.memoryCache.clear()
+    this.currentMemoryBytes = 0
     this.cacheStats.deletes += currentSize
 
     // Clear file cache if using file storage
@@ -885,6 +933,8 @@ export class ResponseCache implements Middleware {
       clearInterval(this.cleanupInterval)
     }
     this.memoryCache.clear()
+    this.currentMemoryBytes = 0
+    this.revalidatingKeys.clear()
   }
 }
 

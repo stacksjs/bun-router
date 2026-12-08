@@ -7,19 +7,21 @@ import { LRUCache } from '../cache/lru-cache'
 export interface RouteCacheConfig {
   ttl?: number // Time to live in milliseconds
   maxSize?: number // Maximum number of cached responses
+  maxBodySize?: number // Maximum response body size in bytes to cache (default 10MB)
   tags?: string[] // Cache tags for invalidation
   varyBy?: string[] // Headers to vary cache by
   excludeQuery?: string[] // Query parameters to exclude from cache key
   condition?: (req: EnhancedRequest) => boolean // Condition to determine if response should be cached
+  manager?: RouteCacheManager // Optional custom cache manager
 }
 
 /**
  * Cached response metadata
  */
 export interface CachedResponse {
-  response: Response
-  headers: Record<string, string>
+  headers: Array<[string, string]> | Record<string, string>
   status: number
+  statusText?: string
   body: string | Uint8Array
   timestamp: number
   ttl?: number
@@ -27,54 +29,52 @@ export interface CachedResponse {
   etag?: string
 }
 
+const DEFAULT_MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
+
+function matchesIfNoneMatch(clientETag: string, targetETag: string): boolean {
+  const stripWeak = (t: string) => t.trim().replace(/^W\//i, '')
+  const target = stripWeak(targetETag)
+  const tags = clientETag.split(',').map(t => t.trim())
+  return tags.includes('*') || tags.some(t => stripWeak(t) === target)
+}
+
 /**
  * Cache key generator for route responses
  */
 export class RouteCacheKeyGenerator {
   /**
-   * Generate cache key from request
+   * Generate structured, collision-free cache key from request
    */
   static generateKey(req: EnhancedRequest, config: RouteCacheConfig): string {
     const url = new URL(req.url)
-    const method = req.method
-    const path = url.pathname
-
-    // Base key components (include hostname so multi-tenant hosts never collide)
-    const keyParts = [method, url.hostname, path]
-
-    // Add query parameters (excluding specified ones)
+    const method = req.method === 'HEAD' ? 'GET' : req.method
     const excludeQuery = config.excludeQuery || []
 
-    const relevantQuery: string[] = []
+    const relevantQuery: Array<[string, string]> = []
     for (const [key, value] of url.searchParams.entries()) {
       if (!excludeQuery.includes(key)) {
-        relevantQuery.push(`${key}=${value}`)
+        relevantQuery.push([key, value])
       }
     }
+    relevantQuery.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : (a[0] < b[0] ? -1 : 1)))
 
-    if (relevantQuery.length > 0) {
-      keyParts.push(relevantQuery.sort().join('&'))
-    }
-
-    // Add vary headers (hash sensitive headers like Authorization/Cookie so raw tokens are never stored/leaked)
+    const varyValues: Array<[string, string]> = []
     if (config.varyBy) {
-      const varyValues: string[] = []
       for (const header of config.varyBy) {
         const value = req.headers.get(header)
-        if (value) {
+        if (value !== null) {
           const lower = header.toLowerCase()
           const safeVal = (lower === 'authorization' || lower === 'cookie' || lower === 'x-api-key')
             ? new Bun.CryptoHasher('sha256').update(value).digest('hex')
             : value
-          varyValues.push(`${header}:${safeVal}`)
+          varyValues.push([lower, safeVal])
         }
       }
-      if (varyValues.length > 0) {
-        keyParts.push(varyValues.join('|'))
-      }
+      varyValues.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     }
 
-    return keyParts.join('::')
+    // Encode structured tuple with origin (scheme + host + port) so delimiters in values never collide
+    return JSON.stringify([method, url.origin, url.pathname, relevantQuery, varyValues])
   }
 }
 
@@ -135,8 +135,8 @@ export class RouteCacheManager {
     // Clean up any stale tag mappings before overwriting an existing key
     this.removeKeyTags(key)
 
-    // Store in cache
-    this.cache.set(key, response)
+    // Store in cache (forward per-entry TTL so LRUCache expiry/prune stay accurate)
+    this.cache.set(key, response, response.ttl)
 
     // Update tag indexes
     this.keyTags.set(key, new Set(response.tags))
@@ -219,10 +219,36 @@ export class RouteCacheManager {
  */
 export const routeCacheManager: RouteCacheManager = new RouteCacheManager()
 
+const taggedManagers = new Set<WeakRef<RouteCacheManager>>()
+
+function invalidateAllManagersByTags(tags: string[]): number {
+  let count = routeCacheManager.invalidateByTags(tags)
+  for (const ref of taggedManagers) {
+    const mgr = ref.deref()
+    if (!mgr) {
+      taggedManagers.delete(ref)
+      continue
+    }
+    count += mgr.invalidateByTags(tags)
+  }
+  return count
+}
+
 /**
  * Create route caching middleware
  */
 export function createRouteCacheMiddleware(config: RouteCacheConfig) {
+  const manager = config.manager
+    ?? (config.maxSize !== undefined && config.maxSize > 0
+      ? new RouteCacheManager(config.maxSize)
+      : routeCacheManager)
+
+  if (manager !== routeCacheManager && config.tags && config.tags.length > 0) {
+    taggedManagers.add(new WeakRef(manager))
+  }
+
+  const maxBodySize = config.maxBodySize ?? DEFAULT_MAX_BODY_SIZE
+
   return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
     // Check if caching condition is met
     if (config.condition && !config.condition(req)) {
@@ -234,6 +260,8 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
       return await next()
     }
 
+    const isHead = req.method === 'HEAD'
+
     // Respect request Cache-Control bypass directives
     const reqCC = req.headers.get('Cache-Control')?.toLowerCase() ?? ''
     const bypassLookup = reqCC.includes('no-cache')
@@ -244,9 +272,9 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
     const cacheKey = RouteCacheKeyGenerator.generateKey(req, config)
 
     // Try to get from cache unless bypassed
-    const cached = bypassLookup ? null : await routeCacheManager.get(cacheKey)
+    const cached = bypassLookup ? null : await manager.get(cacheKey)
     if (cached) {
-      // Return cached response
+      // Return cached response (preserving multi-value headers)
       const headers = new Headers(cached.headers)
 
       // Add opaque cache headers (NEVER emit raw cacheKey which could expose vary headers)
@@ -257,18 +285,15 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
 
         // Check if client has matching ETag (supports weak comparison, comma-lists, and '*')
         const clientETag = req.headers.get('If-None-Match')
-        if (clientETag) {
-          const stripWeak = (t: string) => t.trim().replace(/^W\//i, '')
-          const target = stripWeak(cached.etag)
-          const tags = clientETag.split(',').map(t => t.trim())
-          if (tags.includes('*') || tags.some(t => stripWeak(t) === target)) {
-            return new Response(null, { status: 304, headers })
-          }
+        if (clientETag && matchesIfNoneMatch(clientETag, cached.etag)) {
+          return new Response(null, { status: 304, headers })
         }
       }
 
-      return new Response(cached.body as any, {
+      const body = isHead || cached.status === 204 || cached.status === 304 ? null : (cached.body as any)
+      return new Response(body, {
         status: cached.status,
+        statusText: cached.statusText,
         headers,
       })
     }
@@ -290,6 +315,7 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
     const hasUnkeyedAuth = !isPublic && (
       (Boolean(req.headers.get('Authorization')) && !varyLower.includes('authorization'))
       || (Boolean(req.headers.get('Cookie')) && !varyLower.includes('cookie'))
+      || (Boolean(req.headers.get('X-Api-Key')) && !varyLower.includes('x-api-key'))
     )
 
     // Respect response s-maxage / max-age if present
@@ -304,58 +330,73 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
     }
     const zeroTtl = effectiveTtl !== undefined && effectiveTtl <= 0
 
-    // Only cache safe successful responses
+    // Pre-check Content-Length against maxBodySize to avoid buffering huge bodies
+    const clHeader = response.headers.get('Content-Length')?.trim()
+    const declaredTooLarge = Boolean(
+      clHeader && /^\d+$/.test(clHeader) && Number(clHeader) > maxBodySize,
+    )
+
+    // Only cache safe successful GET responses (never cache empty HEAD responses under GET key)
     if (
-      response.status >= 200
+      !isHead
+      && response.status >= 200
       && response.status < 300
       && !isPrivateOrNoStore
       && !hasSetCookie
       && !hasVaryStar
       && !hasUnkeyedAuth
       && !zeroTtl
+      && !declaredTooLarge
     ) {
       try {
-        // Clone response to cache it
+        // Read body once from a clone only if we're under maxBodySize
         const responseClone = response.clone()
-        const body = await responseClone.arrayBuffer()
+        const bodyBuf = await responseClone.arrayBuffer()
+        if (bodyBuf.byteLength > maxBodySize) {
+          return response
+        }
 
-        // Generate ETag using fast native Bun.hash
-        const etag = `"${Bun.hash(new Uint8Array(body)).toString(16)}"`
+        const bodyBytes = new Uint8Array(bodyBuf)
+        // Preserve upstream ETag if present; otherwise compute fast native Bun.hash ETag
+        const upstreamETag = responseClone.headers.get('ETag')
+        const etag = upstreamETag || `"${Bun.hash(bodyBytes).toString(16)}"`
 
-        // Prepare headers for caching
-        const headers: Record<string, string> = {}
-        responseClone.headers.forEach((value, key) => {
-          headers[key] = value
-        })
+        // Preserve multi-value headers as entries array
+        const headers: Array<[string, string]> = Array.from(responseClone.headers.entries())
 
-        // Create cached response
         const cachedResponse: CachedResponse = {
-          response: responseClone as Response,
           headers,
           status: response.status,
-          body: new Uint8Array(body),
+          statusText: response.statusText,
+          body: bodyBytes,
           timestamp: Date.now(),
           ttl: effectiveTtl,
           tags: config.tags || [],
           etag,
         }
 
-        // Store in cache
-        await routeCacheManager.set(cacheKey, cachedResponse)
+        await manager.set(cacheKey, cachedResponse)
 
         // Add cache headers to original response (never leak raw cacheKey)
         const originalHeaders = new Headers(response.headers)
         originalHeaders.set('X-Cache', 'MISS')
         originalHeaders.set('ETag', etag)
 
+        // Honor If-None-Match even on MISS
+        const clientETag = req.headers.get('If-None-Match')
+        if (clientETag && matchesIfNoneMatch(clientETag, etag)) {
+          void response.body?.cancel?.().catch(() => {})
+          return new Response(null, { status: 304, headers: originalHeaders })
+        }
+
         return new Response(response.body, {
           status: response.status,
+          statusText: response.statusText,
           headers: originalHeaders,
         })
       }
       catch (error) {
         console.error('Error caching response:', error)
-        // Return original response if caching fails
         return response
       }
     }
@@ -436,14 +477,14 @@ export const CacheInvalidation = {
    * Invalidate by tags
    */
   byTags: (tags: string[]): number => {
-    return routeCacheManager.invalidateByTags(tags)
+    return invalidateAllManagersByTags(tags)
   },
 
   /**
    * Invalidate all user-related cache
    */
   forUser: (userId: string): number => {
-    return routeCacheManager.invalidateByTags([`user:${userId}`])
+    return invalidateAllManagersByTags([`user:${userId}`])
   },
 
   /**
@@ -451,7 +492,7 @@ export const CacheInvalidation = {
    */
   forModel: (modelName: string, id?: string): number => {
     const tags = id ? [`${modelName}:${id}`, modelName] : [modelName]
-    return routeCacheManager.invalidateByTags(tags)
+    return invalidateAllManagersByTags(tags)
   },
 
   /**
@@ -459,5 +500,13 @@ export const CacheInvalidation = {
    */
   all: (): void => {
     routeCacheManager.clear()
+    for (const ref of taggedManagers) {
+      const mgr = ref.deref()
+      if (!mgr) {
+        taggedManagers.delete(ref)
+        continue
+      }
+      mgr.clear()
+    }
   },
 }

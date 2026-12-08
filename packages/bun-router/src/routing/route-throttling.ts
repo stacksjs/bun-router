@@ -10,6 +10,12 @@ export interface ThrottleConfig {
   maxAttempts: number // Maximum attempts allowed
   windowMs: number // Time window in milliseconds
   keyGenerator?: (req: EnhancedRequest) => string // Custom key generator
+  /** Optional secondary bucket enforced alongside the primary bucket (e.g. IP ceiling on auth routes) */
+  secondaryLimit?: {
+    maxAttempts: number
+    windowMs?: number
+    keyGenerator: (req: EnhancedRequest) => string
+  }
   skipIf?: (req: EnhancedRequest) => boolean // Skip rate limiting condition
   onLimitReached?: (req: EnhancedRequest, info: RateLimitInfo) => Response // Custom response when limit reached
   headers?: boolean // Include rate limit headers in response
@@ -53,14 +59,68 @@ interface RateLimitEntry {
  */
 export class RateLimiter {
   private cache: LRUCache<RateLimitEntry>
+  private secondaryCache?: LRUCache<RateLimitEntry>
   private config: ThrottleConfig
 
   constructor(config: ThrottleConfig, cacheSize: number = 10000) {
+    if (!Number.isFinite(config.maxAttempts) || config.maxAttempts <= 0) {
+      throw new Error(`Invalid rate limit maxAttempts: ${config.maxAttempts}`)
+    }
+    if (!Number.isFinite(config.windowMs) || config.windowMs <= 0) {
+      throw new Error(`Invalid rate limit windowMs: ${config.windowMs}`)
+    }
     this.config = config
     this.cache = new LRUCache<RateLimitEntry>({
       maxSize: cacheSize,
       ttl: config.windowMs * 2, // Keep entries longer than window for cleanup
     })
+    if (config.secondaryLimit) {
+      const secWindow = config.secondaryLimit.windowMs ?? config.windowMs
+      if (!Number.isFinite(config.secondaryLimit.maxAttempts) || config.secondaryLimit.maxAttempts <= 0) {
+        throw new Error(`Invalid secondary rate limit maxAttempts: ${config.secondaryLimit.maxAttempts}`)
+      }
+      if (!Number.isFinite(secWindow) || secWindow <= 0) {
+        throw new Error(`Invalid secondary rate limit windowMs: ${secWindow}`)
+      }
+      this.secondaryCache = new LRUCache<RateLimitEntry>({
+        maxSize: cacheSize,
+        ttl: secWindow * 2,
+      })
+    }
+  }
+
+  private bumpBucket(
+    cache: LRUCache<RateLimitEntry>,
+    key: string,
+    maxAttempts: number,
+    windowMs: number,
+    now: number,
+  ): { allowed: boolean, info: RateLimitInfo } {
+    let entry = cache.get(key)
+
+    if (!entry || now >= entry.resetTime) {
+      entry = {
+        count: 1,
+        resetTime: now + windowMs,
+        firstHit: now,
+      }
+      cache.set(key, entry, windowMs * 2)
+    }
+    else {
+      // Mutate counter in place: `cache.get()` already refreshed LRU position
+      // and avoiding `cache.set()` skips redundant byte estimation and TTL resets.
+      entry.count++
+    }
+
+    const info: RateLimitInfo = {
+      totalHits: entry.count,
+      resetTime: new Date(entry.resetTime),
+      remaining: Math.max(0, maxAttempts - entry.count),
+      limit: maxAttempts,
+      windowMs,
+    }
+
+    return { allowed: entry.count <= maxAttempts, info }
   }
 
   /**
@@ -81,37 +141,21 @@ export class RateLimiter {
       }
     }
 
-    const key = this.generateKey(req)
     const now = Date.now()
+    const key = this.generateKey(req)
+    const primary = this.bumpBucket(this.cache, key, this.config.maxAttempts, this.config.windowMs, now)
 
-    let entry = this.cache.get(key)
-
-    // Clean up expired entry or create new one
-    if (!entry || now >= entry.resetTime) {
-      entry = {
-        count: 1,
-        resetTime: now + this.config.windowMs,
-        firstHit: now,
+    if (this.config.secondaryLimit && this.secondaryCache) {
+      const sec = this.config.secondaryLimit
+      const secWindow = sec.windowMs ?? this.config.windowMs
+      const secKey = sec.keyGenerator(req)
+      const secondary = this.bumpBucket(this.secondaryCache, secKey, sec.maxAttempts, secWindow, now)
+      if (!secondary.allowed && primary.allowed) {
+        return secondary
       }
     }
-    else {
-      entry.count++
-    }
 
-    // Update cache
-    this.cache.set(key, entry)
-
-    const info: RateLimitInfo = {
-      totalHits: entry.count,
-      resetTime: new Date(entry.resetTime),
-      remaining: Math.max(0, this.config.maxAttempts - entry.count),
-      limit: this.config.maxAttempts,
-      windowMs: this.config.windowMs,
-    }
-
-    const allowed = entry.count <= this.config.maxAttempts
-
-    return { allowed, info }
+    return primary
   }
 
   /**
@@ -215,6 +259,20 @@ export class RateLimitRegistry {
     }
     return this.register(name, config)
   }
+
+  /**
+   * Remove a registered limiter by name
+   */
+  delete(name: string): boolean {
+    return this.limiters.delete(name)
+  }
+
+  /**
+   * Clear all registered limiters
+   */
+  clear(): void {
+    this.limiters.clear()
+  }
 }
 
 /**
@@ -268,14 +326,15 @@ export function createRateLimitMiddleware(config: ThrottleConfig, name?: string)
     // Continue to next middleware/handler
     const response = await next()
 
-    // Add rate limit headers to successful responses
-    if (response && config.headers !== false && response.status < 400) {
+    // Add rate limit headers to all non-informational responses (including 4xx/5xx)
+    if (response && config.headers !== false && response.status >= 200) {
       const headers = new Headers(response.headers)
       headers.set('X-RateLimit-Limit', info.limit.toString())
       headers.set('X-RateLimit-Remaining', info.remaining.toString())
       headers.set('X-RateLimit-Reset', Math.ceil(info.resetTime.getTime() / 1000).toString())
 
-      return new Response(response.body, {
+      const body = response.status === 204 || response.status === 304 ? null : response.body
+      return new Response(body, {
         status: response.status,
         statusText: response.statusText,
         headers,
@@ -295,8 +354,16 @@ export function createRateLimitMiddleware(config: ThrottleConfig, name?: string)
  */
 export function parseThrottleString(throttleStr: ThrottlePattern): ThrottleConfig {
   const parts = throttleStr.split(',')
-  const maxAttempts = Number.parseInt(parts[0], 10)
+  if (parts.length > 2) {
+    throw new Error(`Invalid throttle format: ${throttleStr}`)
+  }
 
+  const maxAttemptsRaw = parts[0].trim()
+  if (!/^\d+$/.test(maxAttemptsRaw)) {
+    throw new Error(`Invalid throttle max attempts: ${parts[0]}`)
+  }
+
+  const maxAttempts = Number.parseInt(maxAttemptsRaw, 10)
   if (Number.isNaN(maxAttempts) || maxAttempts <= 0) {
     throw new Error(`Invalid throttle max attempts: ${parts[0]}`)
   }
@@ -367,31 +434,47 @@ export const ThrottleFactory = {
   }),
 
   /**
-   * Authentication rate limiting (5 attempts per 15 minutes)
+   * Authentication rate limiting (5 attempts per (IP, email) + 25 attempts per IP per 15 minutes)
    */
-  auth: (): ThrottleConfig => ({
-    maxAttempts: 5,
-    windowMs: 15 * 60 * 1000,
-    keyGenerator: (req) => {
-      const ip = limiterAddress(req)
-      const email = (req.jsonBody as any)?.email || (req.formBody as any)?.email || (req.query as any)?.email || 'unknown'
-      return `auth:${ip}:${email}`
-    },
-    onLimitReached: (req, info) => new Response(
-      JSON.stringify({
-        error: 'Too many authentication attempts',
-        message: 'Please try again later',
-        retryAfter: Math.ceil((info.resetTime.getTime() - Date.now()) / 1000),
-      }),
-      {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': Math.ceil((info.resetTime.getTime() - Date.now()) / 1000).toString(),
-        },
+  auth: (options?: { maxAttempts?: number, ipMaxAttempts?: number, windowMs?: number }): ThrottleConfig => {
+    const windowMs = options?.windowMs ?? 15 * 60 * 1000
+    const maxAttempts = options?.maxAttempts ?? 5
+    const ipMaxAttempts = options?.ipMaxAttempts ?? 25
+    return {
+      maxAttempts,
+      windowMs,
+      keyGenerator: (req) => {
+        const ip = limiterAddress(req)
+        const rawEmail = (req.jsonBody as any)?.email ?? (req.formBody as any)?.email ?? (req.query as any)?.email
+        const email = typeof rawEmail === 'string' && rawEmail.trim().length > 0
+          ? rawEmail.trim().toLowerCase().slice(0, 254)
+          : 'unknown'
+        return `auth:${ip}:${email}`
       },
-    ),
-  }),
+      secondaryLimit: {
+        maxAttempts: ipMaxAttempts,
+        windowMs,
+        keyGenerator: req => `auth:ip:${limiterAddress(req)}`,
+      },
+      onLimitReached: (_req, info) => {
+        const retryAfterSec = Math.max(1, Math.ceil((info.resetTime.getTime() - Date.now()) / 1000))
+        return new Response(
+          JSON.stringify({
+            error: 'Too many authentication attempts',
+            message: 'Please try again later',
+            retryAfter: retryAfterSec,
+          }),
+          {
+            status: 429,
+            headers: {
+              'Content-Type': 'application/json',
+              'Retry-After': retryAfterSec.toString(),
+            },
+          },
+        )
+      },
+    }
+  },
 
   /**
    * Upload rate limiting (10 uploads per hour)

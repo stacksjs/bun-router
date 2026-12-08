@@ -220,7 +220,6 @@ describe('Router groups, named routes, middleware, and server hardening', () => 
   it('RouteCacheManager hashes Authorization, hides X-Cache-Key, cleans tagIndex on evict, and skips private/Set-Cookie', async () => {
     const manager = new RouteCacheManager(2)
     await manager.set('k1', {
-      response: new Response('1'),
       headers: {},
       status: 200,
       body: new Uint8Array([1]),
@@ -229,7 +228,6 @@ describe('Router groups, named routes, middleware, and server hardening', () => 
       tags: ['tagA'],
     })
     await manager.set('k2', {
-      response: new Response('2'),
       headers: {},
       status: 200,
       body: new Uint8Array([2]),
@@ -239,7 +237,6 @@ describe('Router groups, named routes, middleware, and server hardening', () => 
     })
     // Trigger LRU eviction of k1
     await manager.set('k3', {
-      response: new Response('3'),
       headers: {},
       status: 200,
       body: new Uint8Array([3]),

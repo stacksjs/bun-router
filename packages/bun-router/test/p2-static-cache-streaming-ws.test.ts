@@ -136,7 +136,6 @@ describe('Pass 2.3: Static files, HTTP caches, streaming/SSE, and WebSocket hard
   it('RouteCacheManager cleans stale tags on overwrite and route cache middleware skips unkeyed Authorization', async () => {
     const mgr = new RouteCacheManager(100)
     await mgr.set('k1', {
-      response: new Response('a'),
       headers: {},
       status: 200,
       body: 'a',
@@ -144,7 +143,6 @@ describe('Pass 2.3: Static files, HTTP caches, streaming/SSE, and WebSocket hard
       tags: ['old-tag'],
     })
     await mgr.set('k1', {
-      response: new Response('b'),
       headers: {},
       status: 200,
       body: 'b',

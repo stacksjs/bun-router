@@ -415,30 +415,81 @@ export class LRUCache<T = any> {
   }
 
   /**
-   * Estimate size of a value in bytes
+   * Estimate size of a value in bytes without calling `JSON.stringify`
+   * (avoiding catastrophic byte-boxing on objects containing `Uint8Array` bodies).
    */
-  private estimateValueSize(value: any): number {
+  private estimateValueSize(value: unknown, depth: number = 0, seen?: WeakSet<object>): number {
     if (value === null || value === undefined)
       return 0
-    if (typeof value === 'string')
-      return value.length * 2
-    if (typeof value === 'number')
+    const kind = typeof value
+    if (kind === 'string')
+      return (value as string).length * 2
+    if (kind === 'number')
       return 8
-    if (typeof value === 'boolean')
-      return 1
+    if (kind === 'boolean')
+      return 4
+    if (kind === 'bigint')
+      return 16
+    if (kind === 'symbol' || kind === 'function')
+      return 64
     if (value instanceof ArrayBuffer)
       return value.byteLength
-    if (value instanceof Uint8Array)
-      return value.length
+    if (ArrayBuffer.isView(value))
+      return value.byteLength
+    if (value instanceof Date)
+      return 16
+    if (depth >= 4)
+      return 64
 
-    // For objects, rough JSON size estimation
-    try {
-      const json = JSON.stringify(value)
-      return json ? json.length * 2 : 0
+    const obj = value as object
+    const visited = seen ?? new WeakSet<object>()
+    if (visited.has(obj))
+      return 8
+    visited.add(obj)
+
+    if (Array.isArray(obj)) {
+      let total = 32
+      const limit = Math.min(obj.length, 64)
+      for (let i = 0; i < limit; i++) {
+        total += this.estimateValueSize(obj[i], depth + 1, visited)
+      }
+      if (obj.length > limit && limit > 0) {
+        total += Math.round(((total - 32) / limit) * (obj.length - limit))
+      }
+      return total
     }
-    catch {
-      return 100 // fallback estimate
+
+    if (obj instanceof Map) {
+      let total = 48
+      let count = 0
+      for (const [k, v] of obj) {
+        if (count++ >= 64)
+          break
+        total += this.estimateValueSize(k, depth + 1, visited) + this.estimateValueSize(v, depth + 1, visited)
+      }
+      return total
     }
+
+    if (obj instanceof Set) {
+      let total = 48
+      let count = 0
+      for (const v of obj) {
+        if (count++ >= 64)
+          break
+        total += this.estimateValueSize(v, depth + 1, visited)
+      }
+      return total
+    }
+
+    const keys = Object.keys(obj)
+    let total = 32
+    const limit = Math.min(keys.length, 64)
+    const record = obj as Record<string, unknown>
+    for (let i = 0; i < limit; i++) {
+      const k = keys[i]!
+      total += k.length * 2 + this.estimateValueSize(record[k], depth + 1, visited)
+    }
+    return total
   }
 }
 
