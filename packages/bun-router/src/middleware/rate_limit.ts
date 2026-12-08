@@ -51,8 +51,8 @@ export default class RateLimit implements Middleware {
     // Merge options with configuration (options take precedence)
     this.options = {
       // Basic settings
-      windowMs: options.windowMs || rateLimitConfig.timeWindow || securityRateLimitConfig.timeWindow || 60 * 1000,
-      maxRequests: options.maxRequests || rateLimitConfig.max || securityRateLimitConfig.max || 100,
+      windowMs: options.windowMs ?? rateLimitConfig.timeWindow ?? securityRateLimitConfig.timeWindow ?? 60 * 1000,
+      maxRequests: options.maxRequests ?? rateLimitConfig.max ?? securityRateLimitConfig.max ?? 100,
 
       // Headers
       standardHeaders: options.standardHeaders ?? true,
@@ -110,7 +110,12 @@ export default class RateLimit implements Middleware {
   }
 
   private getLimiter(): Promise<TsRateLimiter> {
-    this.limiterPromise ??= this.initLimiter()
+    if (!this.limiterPromise) {
+      this.limiterPromise = this.initLimiter().catch((err) => {
+        this.limiterPromise = undefined
+        throw err
+      })
+    }
     return this.limiterPromise
   }
 
@@ -140,23 +145,15 @@ export default class RateLimit implements Middleware {
       }
       : undefined
 
-    // Initialize the rate limiter (suppress noisy logs from ts-rate-limiter)
-    const originalConsoleLog = console.log
-    const originalConsoleWarn = console.warn
-    console.log = () => {}
-    console.warn = () => {}
-    try {
-      const { createRateLimiter } = await import('ts-rate-limiter')
-      return await createRateLimiter(limiterOptions)
-    }
-    finally {
-      console.log = originalConsoleLog
-      console.warn = originalConsoleWarn
-    }
+    const { createRateLimiter } = await import('ts-rate-limiter')
+    return await createRateLimiter(limiterOptions)
   }
 
-  private defaultHandler(req: Request, result: any): Response {
+  private defaultHandler(_req: Request, result: any): Response {
     const headers: Record<string, string> = {}
+    const retryAfterSec = Math.max(1, Math.ceil((result.resetTime - Date.now()) / 1000))
+
+    headers['Retry-After'] = String(retryAfterSec)
 
     if (this.options.standardHeaders) {
       headers['RateLimit-Limit'] = String(result.limit)
@@ -168,7 +165,6 @@ export default class RateLimit implements Middleware {
       headers['X-RateLimit-Limit'] = String(result.limit)
       headers['X-RateLimit-Remaining'] = String(Math.max(0, result.limit - result.current))
       headers['X-RateLimit-Reset'] = String(Math.ceil(result.resetTime / 1000))
-      headers['Retry-After'] = String(Math.ceil(result.remaining / 1000))
     }
 
     const message = config.server?.rateLimit?.message || 'Too Many Requests'
@@ -187,55 +183,56 @@ export default class RateLimit implements Middleware {
       return response || new Response('Not Found', { status: 404 })
     }
 
+    let result: any = null
     try {
       const limiter = await this.getLimiter()
-      // Check if request exceeds rate limit
-      const result = await limiter.check(req)
-
-      if (!result.allowed) {
-        return this.options.handler
-          ? await this.options.handler(req, {
-              remaining: result.remaining,
-              limit: result.limit,
-              resetTime: result.resetTime,
-            })
-          : this.defaultHandler(req, result)
-      }
-
-      // If allowed, proceed to next middleware
-      const response = await next()
-
-      if (!response) {
-        return new Response('Not Found', { status: 404 })
-      }
-
-      // Add rate limit headers to response
-      const headers = new Headers(response.headers)
-
-      if (this.options.standardHeaders) {
-        headers.set('RateLimit-Limit', String(result.limit))
-        headers.set('RateLimit-Remaining', String(Math.max(0, result.limit - result.current)))
-        headers.set('RateLimit-Reset', String(Math.ceil(result.resetTime / 1000)))
-      }
-
-      if (this.options.legacyHeaders) {
-        headers.set('X-RateLimit-Limit', String(result.limit))
-        headers.set('X-RateLimit-Remaining', String(Math.max(0, result.limit - result.current)))
-        headers.set('X-RateLimit-Reset', String(Math.ceil(result.resetTime / 1000)))
-      }
-
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      })
+      result = await limiter.check(req)
     }
     catch (error) {
       console.error('[RateLimit] Error during rate limiting:', error)
-      // Proceed to next middleware in case of error
+      // Proceed to next middleware ONCE if limiter backend fails
       const response = await next()
       return response || new Response('Not Found', { status: 404 })
     }
+
+    if (!result.allowed) {
+      return this.options.handler
+        ? await this.options.handler(req, {
+            remaining: result.remaining,
+            limit: result.limit,
+            resetTime: result.resetTime,
+          })
+        : this.defaultHandler(req, result)
+    }
+
+    // Run downstream handler OUTSIDE rate-limit try/catch so handler errors
+    // propagate normally and next() is NEVER invoked twice!
+    const response = await next()
+
+    if (!response) {
+      return new Response('Not Found', { status: 404 })
+    }
+
+    // Add rate limit headers to response
+    const headers = new Headers(response.headers)
+
+    if (this.options.standardHeaders) {
+      headers.set('RateLimit-Limit', String(result.limit))
+      headers.set('RateLimit-Remaining', String(Math.max(0, result.limit - result.current)))
+      headers.set('RateLimit-Reset', String(Math.ceil(result.resetTime / 1000)))
+    }
+
+    if (this.options.legacyHeaders) {
+      headers.set('X-RateLimit-Limit', String(result.limit))
+      headers.set('X-RateLimit-Remaining', String(Math.max(0, result.limit - result.current)))
+      headers.set('X-RateLimit-Reset', String(Math.ceil(result.resetTime / 1000)))
+    }
+
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
   }
 }
 

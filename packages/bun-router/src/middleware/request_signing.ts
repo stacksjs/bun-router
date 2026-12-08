@@ -6,6 +6,10 @@
  */
 
 import type { EnhancedRequest, Middleware, NextFunction } from '../types'
+import { getNodeCrypto } from '../crypto'
+
+const DEFAULT_SIGNED_PARTS: SignedPart[] = ['method', 'path', 'query', 'timestamp', 'body']
+const DEFAULT_MAX_SIGNING_BODY_SIZE = 10 * 1024 * 1024 // 10 MiB
 
 export type SignatureAlgorithm = 'sha256' | 'sha384' | 'sha512'
 
@@ -100,6 +104,12 @@ export interface RequestSigningOptions {
    * @default 'hex'
    */
   encoding?: 'hex' | 'base64'
+
+  /**
+   * Maximum request body bytes buffered for signature verification.
+   * @default 10485760 (10 MiB)
+   */
+  maxBodySize?: number
 }
 
 export type SignedPart = 'method' | 'path' | 'query' | 'timestamp' | 'body' | 'nonce' | 'headers'
@@ -114,6 +124,11 @@ export interface NonceStore {
    * Store a nonce
    */
   set: (nonce: string, expiry?: number) => Promise<void> | void
+
+  /**
+   * Atomically claim a nonce if absent. Returns true if claimed, false if already seen.
+   */
+  addIfAbsent?: (nonce: string, expiry?: number) => Promise<boolean> | boolean
 }
 
 export type SignatureErrorCode =
@@ -168,6 +183,14 @@ export class InMemoryNonceStore implements NonceStore {
     this.nonces.set(nonce, Date.now() + expirySeconds * 1000)
   }
 
+  addIfAbsent(nonce: string, expirySeconds: number = 300): boolean {
+    if (this.has(nonce)) {
+      return false
+    }
+    this.set(nonce, expirySeconds)
+    return true
+  }
+
   private cleanup(): void {
     const now = Date.now()
     for (const [nonce, expiry] of this.nonces.entries()) {
@@ -198,6 +221,12 @@ export default class RequestSigning implements Middleware {
   }
 
   constructor(options: RequestSigningOptions) {
+    const requireNonce = options.requireNonce ?? false
+    let signedParts = options.signedParts ? [...options.signedParts] : [...DEFAULT_SIGNED_PARTS]
+    if (requireNonce && !options.signedParts && !signedParts.includes('nonce')) {
+      signedParts = [...signedParts, 'nonce']
+    }
+
     this.options = {
       secret: options.secret,
       algorithm: options.algorithm ?? 'sha256',
@@ -207,15 +236,16 @@ export default class RequestSigning implements Middleware {
       nonceHeader: options.nonceHeader ?? 'X-Nonce',
       maxAge: options.maxAge ?? 300,
       requireTimestamp: options.requireTimestamp ?? true,
-      requireNonce: options.requireNonce ?? false,
-      signedParts: options.signedParts ?? ['method', 'path', 'timestamp', 'body'],
+      requireNonce,
+      signedParts,
       signedHeaders: options.signedHeaders ?? [],
       encoding: options.encoding ?? 'hex',
       onError: options.onError,
       exclude: options.exclude,
       nonceStore: options.nonceStore,
       stringToSign: options.stringToSign,
-    }
+      maxBodySize: options.maxBodySize ?? DEFAULT_MAX_SIGNING_BODY_SIZE,
+    } as any
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response | null> {
@@ -247,9 +277,20 @@ export default class RequestSigning implements Middleware {
       return this.options.exclude(req)
     }
 
+    // Normalize path before checking exclusions to prevent /public/../secret bypasses
     const url = new URL(req.url)
+    let normalizedPath = url.pathname
+    try {
+      normalizedPath = decodeURIComponent(url.pathname)
+    }
+    catch {
+      return false
+    }
+    if (normalizedPath.includes('..') || normalizedPath.includes('\0') || normalizedPath.includes('\\')) {
+      return false
+    }
     return this.options.exclude.some(path =>
-      url.pathname === path || url.pathname.startsWith(`${path}/`),
+      normalizedPath === path || normalizedPath.startsWith(`${path}/`),
     )
   }
 
@@ -269,7 +310,7 @@ export default class RequestSigning implements Middleware {
       this.validateTimestamp(timestamp)
     }
 
-    // Get and validate nonce
+    // Get and pre-validate nonce presence
     const nonce = req.headers.get(this.options.nonceHeader)
     if (this.options.requireNonce) {
       if (!nonce) {
@@ -295,9 +336,21 @@ export default class RequestSigning implements Middleware {
       throw new SignatureError('SIGNATURE_MISMATCH', 'Invalid signature')
     }
 
-    // Store nonce if replay protection is enabled
+    // Atomically claim nonce AFTER signature verification to prevent TOCTOU replay races
     if (this.options.requireNonce && nonce && this.options.nonceStore) {
-      await this.options.nonceStore.set(nonce, this.options.maxAge)
+      if (typeof this.options.nonceStore.addIfAbsent === 'function') {
+        const claimed = await this.options.nonceStore.addIfAbsent(nonce, this.options.maxAge)
+        if (!claimed) {
+          throw new SignatureError('NONCE_REUSED', 'Nonce has already been used (possible replay attack)')
+        }
+      }
+      else {
+        const alreadyUsed = await this.options.nonceStore.has(nonce)
+        if (alreadyUsed) {
+          throw new SignatureError('NONCE_REUSED', 'Nonce has already been used (possible replay attack)')
+        }
+        await this.options.nonceStore.set(nonce, this.options.maxAge)
+      }
     }
   }
 
@@ -315,9 +368,12 @@ export default class RequestSigning implements Middleware {
   }
 
   private validateTimestamp(timestamp: string): void {
-    const requestTime = Number.parseInt(timestamp, 10)
+    if (!/^\d+$/.test(timestamp)) {
+      throw new SignatureError('EXPIRED_TIMESTAMP', 'Invalid timestamp format')
+    }
 
-    if (Number.isNaN(requestTime)) {
+    const requestTime = Number.parseInt(timestamp, 10)
+    if (!Number.isSafeInteger(requestTime)) {
       throw new SignatureError('EXPIRED_TIMESTAMP', 'Invalid timestamp format')
     }
 
@@ -374,7 +430,15 @@ export default class RequestSigning implements Middleware {
           break
         case 'body':
           if (req.body) {
+            const maxBodySize = (this.options as any).maxBodySize ?? DEFAULT_MAX_SIGNING_BODY_SIZE
+            const clHeader = req.headers.get('content-length')
+            if (clHeader && Number.parseInt(clHeader, 10) > maxBodySize) {
+              throw new SignatureError('INVALID_SIGNATURE', 'Request body exceeds maximum signing size')
+            }
             const body = await req.clone().text()
+            if (Buffer.byteLength(body, 'utf8') > maxBodySize) {
+              throw new SignatureError('INVALID_SIGNATURE', 'Request body exceeds maximum signing size')
+            }
             parts.push(body)
           }
           break
@@ -393,46 +457,19 @@ export default class RequestSigning implements Middleware {
   }
 
   private async calculateSignature(data: string, secret: string): Promise<string> {
-    const encoder = new TextEncoder()
-    const keyData = encoder.encode(secret)
-    const messageData = encoder.encode(data)
-
-    const algorithmName = {
-      sha256: 'SHA-256',
-      sha384: 'SHA-384',
-      sha512: 'SHA-512',
-    }[this.options.algorithm]
-
-    const key = await crypto.subtle.importKey(
-      'raw',
-      keyData,
-      { name: 'HMAC', hash: algorithmName },
-      false,
-      ['sign'],
-    )
-
-    const signature = await crypto.subtle.sign('HMAC', key, messageData)
-
-    if (this.options.encoding === 'base64') {
-      return btoa(String.fromCharCode(...new Uint8Array(signature)))
-    }
-
-    return Array.from(new Uint8Array(signature))
-      .map(b => b.toString(16).padStart(2, '0'))
-      .join('')
+    return getNodeCrypto()
+      .createHmac(this.options.algorithm, secret)
+      .update(data)
+      .digest(this.options.encoding)
   }
 
   private timingSafeEqual(a: string, b: string): boolean {
-    if (a.length !== b.length) {
+    const bufA = Buffer.from(a, 'utf8')
+    const bufB = Buffer.from(b, 'utf8')
+    if (bufA.length !== bufB.length) {
       return false
     }
-
-    let result = 0
-    for (let i = 0; i < a.length; i++) {
-      result |= a.charCodeAt(i) ^ b.charCodeAt(i)
-    }
-
-    return result === 0
+    return getNodeCrypto().timingSafeEqual(bufA, bufB)
   }
 
   private defaultErrorResponse(error: SignatureError): Response {
@@ -481,7 +518,7 @@ export async function signRequest(
 ): Promise<Request> {
   const {
     algorithm = 'sha256',
-    signedParts = ['method', 'path', 'timestamp', 'body'],
+    signedParts = [...DEFAULT_SIGNED_PARTS],
     signedHeaders = [],
     signatureHeader = 'X-Signature',
     timestampHeader = 'X-Timestamp',
@@ -533,36 +570,11 @@ export async function signRequest(
 
   const stringToSign = parts.join('\n')
 
-  // Calculate signature
-  const encoder = new TextEncoder()
-  const keyData = encoder.encode(secret)
-  const messageData = encoder.encode(stringToSign)
-
-  const algorithmName = {
-    sha256: 'SHA-256',
-    sha384: 'SHA-384',
-    sha512: 'SHA-512',
-  }[algorithm]
-
-  const key = await crypto.subtle.importKey(
-    'raw',
-    keyData,
-    { name: 'HMAC', hash: algorithmName },
-    false,
-    ['sign'],
-  )
-
-  const signatureBuffer = await crypto.subtle.sign('HMAC', key, messageData)
-
-  let signature: string
-  if (encoding === 'base64') {
-    signature = btoa(String.fromCharCode(...new Uint8Array(signatureBuffer)))
-  }
-  else {
-    signature = Array.from(new Uint8Array(signatureBuffer))
-      .map(b => b.toString(16).padStart(2, '0'))
-      .join('')
-  }
+  // Calculate signature using native HMAC
+  const signature = getNodeCrypto()
+    .createHmac(algorithm, secret)
+    .update(stringToSign)
+    .digest(encoding)
 
   // Create new request with signature headers
   const headers = new Headers(request.headers)
@@ -594,45 +606,15 @@ export async function verifySignature(
   algorithm: SignatureAlgorithm = 'sha256',
   encoding: 'hex' | 'base64' = 'hex',
 ): Promise<boolean> {
-  const encoder = new TextEncoder()
-  const keyData = encoder.encode(secret)
-  const messageData = encoder.encode(stringToSign)
+  const expectedSignature = getNodeCrypto()
+    .createHmac(algorithm, secret)
+    .update(stringToSign)
+    .digest(encoding)
 
-  const algorithmName = {
-    sha256: 'SHA-256',
-    sha384: 'SHA-384',
-    sha512: 'SHA-512',
-  }[algorithm]
-
-  const key = await crypto.subtle.importKey(
-    'raw',
-    keyData,
-    { name: 'HMAC', hash: algorithmName },
-    false,
-    ['sign'],
-  )
-
-  const signatureBuffer = await crypto.subtle.sign('HMAC', key, messageData)
-
-  let expectedSignature: string
-  if (encoding === 'base64') {
-    expectedSignature = btoa(String.fromCharCode(...new Uint8Array(signatureBuffer)))
-  }
-  else {
-    expectedSignature = Array.from(new Uint8Array(signatureBuffer))
-      .map(b => b.toString(16).padStart(2, '0'))
-      .join('')
-  }
-
-  // Timing-safe comparison
-  if (signature.length !== expectedSignature.length) {
+  const bufA = Buffer.from(signature, 'utf8')
+  const bufB = Buffer.from(expectedSignature, 'utf8')
+  if (bufA.length !== bufB.length) {
     return false
   }
-
-  let result = 0
-  for (let i = 0; i < signature.length; i++) {
-    result |= signature.charCodeAt(i) ^ expectedSignature.charCodeAt(i)
-  }
-
-  return result === 0
+  return getNodeCrypto().timingSafeEqual(bufA, bufB)
 }

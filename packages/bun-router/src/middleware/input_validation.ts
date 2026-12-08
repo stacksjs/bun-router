@@ -111,8 +111,11 @@ export default class InputValidation {
         break
 
       case 'number': {
-        const num = Number(value)
-        if (Number.isNaN(num)) {
+        const isValidNumber = typeof value === 'number'
+          ? Number.isFinite(value)
+          : (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)))
+        const num = isValidNumber ? Number(value) : Number.NaN
+        if (!isValidNumber) {
           errors.push({
             field: fieldPath,
             message: 'Must be a number',
@@ -152,7 +155,7 @@ export default class InputValidation {
         break
 
       case 'email': {
-        if (typeof value === 'string' && !EMAIL_REGEX.test(value)) {
+        if (typeof value !== 'string' || !EMAIL_REGEX.test(value)) {
           errors.push({
             field: fieldPath,
             message: 'Must be a valid email address',
@@ -162,11 +165,18 @@ export default class InputValidation {
         }
         break
       }
-      case 'url':
-        try {
-          void new URL(value)
+      case 'url': {
+        let validUrl = false
+        if (typeof value === 'string') {
+          try {
+            const parsed = new URL(value)
+            validUrl = parsed.protocol === 'http:' || parsed.protocol === 'https:'
+          }
+          catch {
+            validUrl = false
+          }
         }
-        catch {
+        if (!validUrl) {
           errors.push({
             field: fieldPath,
             message: 'Must be a valid URL',
@@ -175,9 +185,10 @@ export default class InputValidation {
           })
         }
         break
+      }
 
       case 'uuid': {
-        if (typeof value === 'string' && !UUID_REGEX.test(value)) {
+        if (typeof value !== 'string' || !UUID_REGEX.test(value)) {
           errors.push({
             field: fieldPath,
             message: 'Must be a valid UUID',
@@ -188,7 +199,10 @@ export default class InputValidation {
         break
       }
       case 'date': {
-        const date = new Date(value)
+        const isDateInput = value instanceof Date
+          || (typeof value === 'string' && value.trim() !== '')
+          || (typeof value === 'number' && Number.isFinite(value))
+        const date = isDateInput ? new Date(value) : new Date(Number.NaN)
         if (Number.isNaN(date.getTime())) {
           errors.push({
             field: fieldPath,
@@ -200,7 +214,7 @@ export default class InputValidation {
         break
       }
       case 'regex':
-        if (rule.pattern && typeof value === 'string' && !rule.pattern.test(value)) {
+        if (typeof value !== 'string' || (rule.pattern && !rule.pattern.test(value))) {
           errors.push({
             field: fieldPath,
             message: 'Does not match required pattern',
@@ -251,8 +265,9 @@ export default class InputValidation {
   }
 
   private sanitizeValue(value: any, rule: ValidationRule): any {
-    if (!rule.sanitize && !this.options.sanitizeByDefault) {
-      return value
+    const shouldSanitize = rule.sanitize ?? this.options.sanitizeByDefault
+    if (!shouldSanitize) {
+      return rule.transform ? rule.transform(value) : value
     }
 
     if (typeof value === 'string') {
@@ -292,10 +307,10 @@ export default class InputValidation {
       return errors
     }
 
-    // Check for unknown fields in strict mode
-    if (this.options.strictMode && !this.options.allowUnknownFields) {
-      for (const key in obj) {
-        if (!(key in schema)) {
+    // Check for unknown fields in strict mode (guard against prototype keys)
+    if (this.options.strictMode && !this.options.allowUnknownFields && obj && typeof obj === 'object') {
+      for (const key of Object.keys(obj)) {
+        if (!Object.hasOwn(schema, key)) {
           errors.push({
             field: basePath ? `${basePath}.${key}` : key,
             message: 'Unknown field',
@@ -309,21 +324,20 @@ export default class InputValidation {
     // Validate known fields
     for (const [key, rule] of Object.entries(schema)) {
       const fieldPath = basePath ? `${basePath}.${key}` : key
-      const value = obj?.[key]
+      const value = obj && typeof obj === 'object' && Object.hasOwn(obj, key) ? obj[key] : undefined
 
       if (typeof rule === 'object' && !('type' in rule)) {
-        // Nested schema
-        if (value && typeof value === 'object') {
-          errors.push(...this.validateObject(value, rule as ValidationSchema, fieldPath, depth + 1))
-        }
+        // Nested schema — validate even when parent is absent so nested required fields fire
+        errors.push(...this.validateObject(value && typeof value === 'object' ? value : {}, rule as ValidationSchema, fieldPath, depth + 1))
       }
       else {
         // Validation rule
         const validationRule = rule as ValidationRule
         errors.push(...this.validateValue(value, validationRule, fieldPath))
 
-        // Sanitize if needed
-        if (obj && (validationRule.sanitize || this.options.sanitizeByDefault)) {
+        // Sanitize if needed (respect explicit rule.sanitize === false)
+        const shouldSanitize = validationRule.sanitize ?? this.options.sanitizeByDefault
+        if (obj && typeof obj === 'object' && (shouldSanitize || validationRule.transform)) {
           obj[key] = this.sanitizeValue(value, validationRule)
         }
       }
@@ -336,21 +350,17 @@ export default class InputValidation {
     const contentType = req.headers.get('content-type') || ''
 
     try {
+      // Always clone req before consuming body so downstream handlers can still read it
+      const cloned = req.clone()
       if (contentType.includes('application/json')) {
-        return await req.json()
+        return await cloned.json()
       }
-      else if (contentType.includes('application/x-www-form-urlencoded')) {
-        const formData = await req.formData()
-        const result: Record<string, any> = {}
+      else if (contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data')) {
+        const formData = await cloned.formData()
+        const result: Record<string, any> = Object.create(null)
         for (const [key, value] of (formData as any).entries()) {
-          result[key] = value
-        }
-        return result
-      }
-      else if (contentType.includes('multipart/form-data')) {
-        const formData = await req.formData()
-        const result: Record<string, any> = {}
-        for (const [key, value] of (formData as any).entries()) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+            continue
           result[key] = value
         }
         return result
@@ -376,12 +386,15 @@ export default class InputValidation {
     try {
       // Validate query parameters
       if (this.options.schemas?.query) {
-        const queryParams: Record<string, any> = {}
+        const queryParams: Record<string, any> = Object.create(null)
         for (const [key, value] of url.searchParams.entries()) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+            continue
           queryParams[key] = value
         }
         const queryErrors = this.validateObject(queryParams, this.options.schemas.query)
         allErrors.push(...queryErrors)
+        ;(req as any).validatedQuery = queryParams
       }
 
       // Validate request body
@@ -406,12 +419,15 @@ export default class InputValidation {
 
       // Validate headers
       if (this.options.schemas?.headers) {
-        const headers: Record<string, any> = {}
+        const headers: Record<string, any> = Object.create(null)
         for (const [key, value] of req.headers.entries()) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+            continue
           headers[key] = value
         }
         const headerErrors = this.validateObject(headers, this.options.schemas.headers)
         allErrors.push(...headerErrors)
+        ;(req as any).validatedHeaders = headers
       }
 
       // Validate route parameters
@@ -419,30 +435,31 @@ export default class InputValidation {
         const paramErrors = this.validateObject(req.params, this.options.schemas.params)
         allErrors.push(...paramErrors)
       }
-
-      // Return validation errors if any
-      if (allErrors.length > 0) {
-        if (this.options.onValidationError) {
-          return this.options.onValidationError(allErrors)
-        }
-
-        return new Response(JSON.stringify({
-          error: 'Validation Error',
-          message: 'Request validation failed',
-          errors: allErrors,
-        }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      }
-
-      const response = await next()
-      return response || new Response('Not Found', { status: 404 })
     }
     catch (error) {
       console.error('Input validation error:', error)
       return new Response('Internal Server Error', { status: 500 })
     }
+
+    // Return validation errors if any (omit raw sensitive values from default response)
+    if (allErrors.length > 0) {
+      if (this.options.onValidationError) {
+        return this.options.onValidationError(allErrors)
+      }
+
+      return new Response(JSON.stringify({
+        error: 'Validation Error',
+        message: 'Request validation failed',
+        errors: allErrors.map(({ field, message, rule }) => ({ field, message, rule })),
+      }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    // Run downstream handler OUTSIDE validation try/catch
+    const response = await next()
+    return response || new Response('Not Found', { status: 404 })
   }
 }
 

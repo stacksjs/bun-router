@@ -90,7 +90,9 @@ export class MiddlewarePipeline {
         handler,
         name,
         skipConditions: skipConditions.filter(condition =>
-          condition.name.includes(name) || condition.name === 'global',
+          condition.name === 'global'
+          || condition.name.startsWith('skip_for_')
+          || condition.name.includes(name),
         ),
         dependencies: this.extractDependencies(handler),
         canShortCircuit: this.canShortCircuit(handler),
@@ -126,8 +128,9 @@ export class MiddlewarePipeline {
       metadata: {},
     }
 
-    // Resolve dependencies
+    // Resolve dependencies and attach to request so middleware can access them
     await this.resolveDependencies(context, pipeline)
+    ;(request as any).dependencies = context.dependencies
 
     // Execute middleware chain
     let currentIndex = 0
@@ -307,7 +310,7 @@ export const SkipConditions = {
     name: `skip_for_roles_${roles.join('_')}`,
     condition: (context) => {
       const userRoles = context.request.user?.roles || []
-      return !roles.some(role => userRoles.includes(role))
+      return roles.some(role => userRoles.includes(role))
     },
   }),
 
@@ -437,23 +440,35 @@ export const MiddlewareFactory = {
     }
   },
 
-  rateLimit: (options: { maxRequests: number, windowMs: number }): MiddlewareHandler => {
+  rateLimit: (options: { maxRequests: number, windowMs: number, maxTrackedKeys?: number }): MiddlewareHandler => {
     const requests = new Map<string, number[]>()
+    const maxTrackedKeys = options.maxTrackedKeys ?? 50_000
 
     return async (req, next) => {
       const ip = clientAddress(req) ?? 'unknown'
       const now = Date.now()
       const windowStart = now - options.windowMs
 
-      if (!requests.has(ip)) {
-        requests.set(ip, [])
-      }
-
-      const userRequests = requests.get(ip)!
-      const recentRequests = userRequests.filter(time => time > windowStart)
+      const recentRequests = (requests.get(ip) || []).filter(time => time > windowStart)
 
       if (recentRequests.length >= options.maxRequests) {
+        requests.set(ip, recentRequests)
         return new Response('Too Many Requests', { status: 429 })
+      }
+
+      if (!requests.has(ip) && requests.size >= maxTrackedKeys) {
+        for (const [k, times] of requests) {
+          if (times.length === 0 || times[times.length - 1] <= windowStart) {
+            requests.delete(k)
+          }
+          if (requests.size < maxTrackedKeys)
+            break
+        }
+        if (requests.size >= maxTrackedKeys) {
+          const oldest = requests.keys().next().value
+          if (oldest !== undefined)
+            requests.delete(oldest)
+        }
       }
 
       recentRequests.push(now)

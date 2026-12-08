@@ -35,6 +35,8 @@ export interface DDoSProtectionOptions {
 
 interface RequestInfo {
   count: number
+  burstCount: number
+  burstWindowStart: number
   firstRequest: number
   lastRequest: number
   blocked: boolean
@@ -72,7 +74,7 @@ export default class DDoSProtection {
       blockDuration: options.blockDuration ?? ddosConfig.blockDuration ?? 300000, // 5 minutes
       whitelistedIPs: options.whitelistedIPs ?? ddosConfig.whitelistedIPs ?? [],
       blacklistedIPs: options.blacklistedIPs ?? ddosConfig.blacklistedIPs ?? [],
-      trustProxy: options.trustProxy ?? ddosConfig.trustProxy ?? true,
+      trustProxy: options.trustProxy ?? ddosConfig.trustProxy ?? false,
       clientAddress: options.clientAddress,
       skipSuccessfulRequests: options.skipSuccessfulRequests ?? ddosConfig.skipSuccessfulRequests ?? false,
       skipFailedRequests: options.skipFailedRequests ?? ddosConfig.skipFailedRequests ?? false,
@@ -82,10 +84,8 @@ export default class DDoSProtection {
       redis: options.redis ?? ddosConfig.redis,
     }
 
-    // Start cleanup interval for memory store
-    if (this.options.store === 'memory') {
-      this.startCleanupInterval()
-    }
+    // Start cleanup interval for in-memory backing store
+    this.startCleanupInterval()
   }
 
   /**
@@ -147,6 +147,8 @@ export default class DDoSProtection {
 
       info = {
         count: 0,
+        burstCount: 0,
+        burstWindowStart: now,
         firstRequest: now,
         lastRequest: now,
         blocked: false,
@@ -154,10 +156,26 @@ export default class DDoSProtection {
       this.requestStore.set(key, info)
     }
 
-    // Reset count if window has passed
+    // Lift expired block
+    if (info.blocked && info.blockExpires && now >= info.blockExpires) {
+      info.blocked = false
+      info.blockExpires = undefined
+      info.count = 0
+      info.burstCount = 0
+      info.firstRequest = now
+      info.burstWindowStart = now
+    }
+
+    // Reset main window count if window has passed
     if (now - info.firstRequest > this.options.windowSize!) {
       info.count = 0
       info.firstRequest = now
+    }
+
+    // Reset 1-second burst bucket if 1s has elapsed
+    if (now - info.burstWindowStart >= 1000) {
+      info.burstCount = 0
+      info.burstWindowStart = now
     }
 
     return info
@@ -169,15 +187,13 @@ export default class DDoSProtection {
       return true
     }
 
-    // Check burst limit (requests per second)
-    const _secondWindow = 1000
-    const recentRequests = info.count // Simplified for this implementation
-    if (recentRequests > this.options.burstLimit!) {
+    // Check 1-second burst limit
+    if (info.burstCount >= this.options.burstLimit!) {
       return true
     }
 
-    // Check requests per minute
-    if (info.count > this.options.maxRequestsPerMinute!) {
+    // Check requests per window (minute)
+    if (info.count >= this.options.maxRequestsPerMinute!) {
       return true
     }
 
@@ -185,12 +201,16 @@ export default class DDoSProtection {
   }
 
   private blockIP(info: RequestInfo, now: number): void {
+    // Do NOT extend blockExpires if the client is already actively blocked
+    if (info.blocked && info.blockExpires && now < info.blockExpires) {
+      return
+    }
     info.blocked = true
     info.blockExpires = now + this.options.blockDuration!
   }
 
   private createBlockedResponse(req: EnhancedRequest, info: RequestInfo): Response | Promise<Response> {
-    const retryAfter = Math.ceil((info.blockExpires! - Date.now()) / 1000)
+    const retryAfter = Math.max(1, Math.ceil((info.blockExpires! - Date.now()) / 1000))
 
     const headers = {
       'Retry-After': retryAfter.toString(),
@@ -246,8 +266,9 @@ export default class DDoSProtection {
       return this.createBlockedResponse(req, info)
     }
 
-    // Increment request count
+    // Increment request counts
     info.count++
+    info.burstCount++
     info.lastRequest = now
 
     // Process request
@@ -257,12 +278,14 @@ export default class DDoSProtection {
       return new Response('Not Found', { status: 404 })
     }
 
-    // Skip counting based on response status if configured
+    // Skip counting based on response status if configured (never below 0)
     if (this.options.skipSuccessfulRequests && response.status < 400) {
-      info.count--
+      info.count = Math.max(0, info.count - 1)
+      info.burstCount = Math.max(0, info.burstCount - 1)
     }
     if (this.options.skipFailedRequests && response.status >= 400) {
-      info.count--
+      info.count = Math.max(0, info.count - 1)
+      info.burstCount = Math.max(0, info.burstCount - 1)
     }
 
     // Add rate limit headers
