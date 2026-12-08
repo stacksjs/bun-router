@@ -23,7 +23,7 @@ export class TestResponseWrapper implements TestResponse {
     this.status = response.status
     this.statusText = response.statusText
     this.headers = this.parseHeaders(response.headers)
-    this.cookies = this.parseCookies(response.headers.get('set-cookie'))
+    this.cookies = this.parseCookies(response.headers)
     this.redirected = response.redirected
     this.url = response.url
     this.ok = response.ok
@@ -47,18 +47,30 @@ export class TestResponseWrapper implements TestResponse {
     return result
   }
 
-  private parseCookies(cookieHeader: string | null): Record<string, string> {
-    if (!cookieHeader)
-      return {}
+  private parseCookies(headers: Headers): Record<string, string> {
+    const setCookies: string[] = typeof (headers as any).getSetCookie === 'function'
+      ? (headers as any).getSetCookie()
+      : (() => {
+          const raw = headers.get('set-cookie')
+          if (!raw)
+            return []
+          // Split Set-Cookie headers without breaking on Expires=Mon, 01 Jan... commas
+          return raw.split(/,(?=\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/)
+        })()
 
-    const cookies: Record<string, string> = {}
-    cookieHeader.split(',').forEach((cookie) => {
-      const [nameValue] = cookie.trim().split(';')
-      const [name, value] = nameValue.split('=')
-      if (name && value) {
-        cookies[name.trim()] = value.trim()
+    const cookies: Record<string, string> = Object.create(null)
+    for (const cookie of setCookies) {
+      const semiIdx = cookie.indexOf(';')
+      const nameValue = (semiIdx === -1 ? cookie : cookie.slice(0, semiIdx)).trim()
+      const eqIdx = nameValue.indexOf('=')
+      if (eqIdx > 0) {
+        const name = nameValue.slice(0, eqIdx).trim()
+        const value = nameValue.slice(eqIdx + 1).trim()
+        if (name && name !== '__proto__' && name !== 'constructor' && name !== 'prototype') {
+          cookies[name] = value
+        }
       }
-    })
+    }
     return cookies
   }
 
@@ -106,7 +118,7 @@ export class TestResponseWrapper implements TestResponse {
       }
     }
     else {
-      if (JSON.stringify(this.json) !== JSON.stringify(expectedBody)) {
+      if (!Bun.deepEquals(this.json, expectedBody)) {
         throw new Error(`Expected body ${JSON.stringify(expectedBody)}, got ${JSON.stringify(this.json)}`)
       }
     }
@@ -114,10 +126,10 @@ export class TestResponseWrapper implements TestResponse {
   }
 
   /**
-   * Assert response JSON matches
+   * Assert response JSON matches (key-order independent via Bun.deepEquals)
    */
   expectJson(expectedJson: any): TestResponseWrapper {
-    if (JSON.stringify(this.json) !== JSON.stringify(expectedJson)) {
+    if (!Bun.deepEquals(this.json, expectedJson)) {
       throw new Error(`Expected JSON ${JSON.stringify(expectedJson)}, got ${JSON.stringify(this.json)}`)
     }
     return this
@@ -134,13 +146,10 @@ export class TestResponseWrapper implements TestResponse {
     Object.entries(properties).forEach(([key, expectedValue]) => {
       const actualValue = this.json[key]
 
-      // Deep comparison for objects
       if (typeof expectedValue === 'object' && expectedValue !== null
         && typeof actualValue === 'object' && actualValue !== null) {
-        const expectedStr = JSON.stringify(expectedValue)
-        const actualStr = JSON.stringify(actualValue)
-        if (expectedStr !== actualStr) {
-          throw new Error(`Expected JSON property '${key}' to be ${expectedStr}, got ${actualStr}`)
+        if (!Bun.deepEquals(actualValue, expectedValue)) {
+          throw new Error(`Expected JSON property '${key}' to be ${JSON.stringify(expectedValue)}, got ${JSON.stringify(actualValue)}`)
         }
       }
       else if (actualValue !== expectedValue) {

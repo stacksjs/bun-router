@@ -166,17 +166,24 @@ export class WebSocketTester {
   }
 
   /**
-   * Create a test client interface
+   * Create a live test client interface (getters reflect current state & messages)
    */
   getTestClient(): WSTestClient {
+    const self = this
     return {
-      send: (message: string | ArrayBuffer | Uint8Array) => this.send(message),
-      close: (code?: number, reason?: string) => this.disconnect(code, reason),
-      ping: (data?: Uint8Array) => this.ping(data),
-      pong: (data?: Uint8Array) => this.pong(data),
-      messages: this.getSentMessages(),
-      isConnected: this.isConnected,
-      readyState: this.readyState,
+      send: (message: string | ArrayBuffer | Uint8Array) => self.send(message),
+      close: (code?: number, reason?: string) => self.disconnect(code, reason),
+      ping: (data?: Uint8Array) => self.ping(data),
+      pong: (data?: Uint8Array) => self.pong(data),
+      get messages(): WSTestMessage[] {
+        return self.getSentMessages()
+      },
+      get isConnected(): boolean {
+        return self.isConnected
+      },
+      get readyState(): number {
+        return self.readyState
+      },
     }
   }
 }
@@ -187,10 +194,19 @@ export class WebSocketTester {
 export class MockServerWebSocket {
   private tester: WebSocketTester
   private _data: any
+  private subscribedTopics = new Set<string>()
 
-  constructor(data: any = {}) {
+  constructor(data: any = {}, autoConnect = true) {
     this.tester = new WebSocketTester()
     this._data = data
+    if (autoConnect) {
+      this.tester.connect()
+    }
+  }
+
+  connect(): MockServerWebSocket {
+    this.tester.connect()
+    return this
   }
 
   send(message: string | ArrayBuffer | Uint8Array): void {
@@ -209,21 +225,20 @@ export class MockServerWebSocket {
     this.tester.pong(data)
   }
 
-  publish(topic: string, message: string | ArrayBuffer | Uint8Array): void {
-    // Mock publish functionality
+  publish(_topic: string, message: string | ArrayBuffer | Uint8Array): void {
     this.tester.send(message)
   }
 
-  subscribe(_topic: string): void {
-    // Mock subscribe functionality
+  subscribe(topic: string): void {
+    this.subscribedTopics.add(topic)
   }
 
-  unsubscribe(_topic: string): void {
-    // Mock unsubscribe functionality
+  unsubscribe(topic: string): void {
+    this.subscribedTopics.delete(topic)
   }
 
-  isSubscribed(_topic: string): boolean {
-    return true // Mock implementation
+  isSubscribed(topic: string): boolean {
+    return this.subscribedTopics.has(topic)
   }
 
   cork(callback: () => void): void {
@@ -400,15 +415,29 @@ export const wsAssertions = {
   },
 
   /**
-   * Assert message was sent
+   * Assert message was sent (compares binary ArrayBuffer/Uint8Array by byte contents)
    */
   messageSent: (tester: WebSocketTester, expectedMessage: string | ArrayBuffer | Uint8Array): void => {
+    const toBytes = (val: ArrayBuffer | Uint8Array): Uint8Array =>
+      val instanceof Uint8Array ? val : new Uint8Array(val)
+
     const messages = tester.getSentMessages()
     const found = messages.some((msg) => {
       if (typeof expectedMessage === 'string' && typeof msg.data === 'string') {
         return msg.data === expectedMessage
       }
-      return msg.data === expectedMessage
+      if (typeof expectedMessage !== 'string' && typeof msg.data !== 'string') {
+        const a = toBytes(expectedMessage)
+        const b = toBytes(msg.data)
+        if (a.byteLength !== b.byteLength)
+          return false
+        for (let i = 0; i < a.byteLength; i++) {
+          if (a[i] !== b[i])
+            return false
+        }
+        return true
+      }
+      return false
     })
 
     if (!found) {
@@ -554,12 +583,17 @@ export const wsTestUtils = {
   },
 
   /**
-   * Simulate network latency
+   * Simulate network latency (guards against sending after disconnect & unrefs timer)
    */
   withLatency: (tester: WebSocketTester, latencyMs: number): WebSocketTester => {
     const originalSend = tester.send.bind(tester)
     tester.send = (data: string | ArrayBuffer | Uint8Array) => {
-      setTimeout(() => originalSend(data), latencyMs)
+      const timer = setTimeout(() => {
+        if (tester.getState().isConnected) {
+          originalSend(data)
+        }
+      }, latencyMs)
+      timer.unref?.()
       return tester
     }
     return tester

@@ -171,12 +171,23 @@ export class ModelBindingTester {
    */
   async testResolution(paramValue: string): Promise<any> {
     if (this.options.customResolver) {
-      return await this.options.customResolver(paramValue)
+      const resolved = await this.options.customResolver(paramValue)
+      if (resolved === null || resolved === undefined) {
+        throw new Error('Model not found')
+      }
+      return resolved
     }
 
-    // Mock default resolution behavior
     if (this.options.modelClass) {
-      return new (this.options.modelClass as any)({ id: paramValue })
+      const ModelClass = this.options.modelClass as any
+      if (typeof ModelClass.find === 'function') {
+        const found = await ModelClass.find(paramValue)
+        if (!found) {
+          throw new Error('Model not found')
+        }
+        return found
+      }
+      return new ModelClass({ id: paramValue })
     }
 
     return { id: paramValue }

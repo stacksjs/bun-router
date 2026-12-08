@@ -4,6 +4,33 @@ import { mock } from 'bun:test'
 import { createInMemoryCookieAccessor } from '../request/cookie-accessor'
 import { createMockRequest } from './test-request'
 
+function base64UrlEncode(input: string | Uint8Array): string {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function base64UrlDecode(segment: string): string {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return new TextDecoder().decode(bytes)
+}
+
+function hmacSign(algorithm: string, secret: string, data: string): string {
+  const hashAlg = algorithm === 'HS512' ? 'sha512' : algorithm === 'HS384' ? 'sha384' : 'sha256'
+  const hasher = new Bun.CryptoHasher(hashAlg, secret)
+  hasher.update(data)
+  return base64UrlEncode(hasher.digest())
+}
+
 /**
  * Authentication testing utilities
  */
@@ -23,18 +50,10 @@ export class AuthTester {
   }
 
   /**
-   * Set JWT token
+   * Set JWT token (mutates Headers directly to preserve Request.prototype methods)
    */
   withJWT(token: string, type: 'Bearer' | 'Basic' = 'Bearer'): AuthTester {
-    const headers = new Headers(this.request.headers)
-    headers.set('Authorization', `${type} ${token}`)
-    // Create a new request object with updated headers. The spread drops
-    // prototype methods (e.g. `clone`) from the inferred type, so re-assert
-    // the shape — the mock still carries them at runtime.
-    this.request = {
-      ...this.request,
-      headers,
-    } as EnhancedRequest
+    this.request.headers.set('Authorization', `${type} ${token}`)
     return this
   }
 
@@ -47,23 +66,19 @@ export class AuthTester {
   }
 
   /**
-   * Set API key
+   * Set API key (preserves Request.prototype)
    */
   withApiKey(apiKey: string, headerName: string = 'X-API-Key'): AuthTester {
-    const headers = new Headers(this.request.headers)
-    headers.set(headerName, apiKey)
-    this.request = { ...this.request, headers } as EnhancedRequest
+    this.request.headers.set(headerName, apiKey)
     return this
   }
 
   /**
-   * Set basic auth credentials
+   * Set basic auth credentials (preserves Request.prototype)
    */
   withBasicAuth(username: string, password: string): AuthTester {
     const credentials = btoa(`${username}:${password}`)
-    const headers = new Headers(this.request.headers)
-    headers.set('Authorization', `Basic ${credentials}`)
-    this.request = { ...this.request, headers } as EnhancedRequest
+    this.request.headers.set('Authorization', `Basic ${credentials}`)
     return this
   }
 
@@ -131,10 +146,10 @@ export class JWTTester {
       ...payload,
     }
 
-    // Simple JWT generation for testing (not cryptographically secure)
-    const encodedHeader = btoa(JSON.stringify(header)).replace(/=/g, '')
-    const encodedPayload = btoa(JSON.stringify(jwtPayload)).replace(/=/g, '')
-    const signature = btoa(`${encodedHeader}.${encodedPayload}.${this.options.secret}`).replace(/=/g, '')
+    // Real base64url + HMAC-SHA256/384/512 JWT compatible with cryptographic verifiers
+    const encodedHeader = base64UrlEncode(JSON.stringify(header))
+    const encodedPayload = base64UrlEncode(JSON.stringify(jwtPayload))
+    const signature = hmacSign(this.options.algorithm || 'HS256', this.options.secret || 'test-secret', `${encodedHeader}.${encodedPayload}`)
 
     return `${encodedHeader}.${encodedPayload}.${signature}`
   }
@@ -155,9 +170,9 @@ export class JWTTester {
       ...payload,
     }
 
-    const encodedHeader = btoa(JSON.stringify(header)).replace(/=/g, '')
-    const encodedPayload = btoa(JSON.stringify(jwtPayload)).replace(/=/g, '')
-    const signature = btoa(`${encodedHeader}.${encodedPayload}.${this.options.secret}`).replace(/=/g, '')
+    const encodedHeader = base64UrlEncode(JSON.stringify(header))
+    const encodedPayload = base64UrlEncode(JSON.stringify(jwtPayload))
+    const signature = hmacSign(this.options.algorithm || 'HS256', this.options.secret || 'test-secret', `${encodedHeader}.${encodedPayload}`)
 
     return `${encodedHeader}.${encodedPayload}.${signature}`
   }
@@ -170,14 +185,14 @@ export class JWTTester {
   }
 
   /**
-   * Decode a JWT token (for testing purposes)
+   * Decode a JWT token (base64url-safe, for testing purposes)
    */
   decodeToken(token: string): { header: any, payload: any, signature: string } {
     const [header, payload, signature] = token.split('.')
 
     return {
-      header: JSON.parse(atob(header)),
-      payload: JSON.parse(atob(payload)),
+      header: JSON.parse(base64UrlDecode(header)),
+      payload: JSON.parse(base64UrlDecode(payload)),
       signature,
     }
   }
@@ -408,7 +423,7 @@ export const authHelpers = {
   extractJWTPayload: (token: string): any => {
     try {
       const [, payload] = token.split('.')
-      return JSON.parse(atob(payload))
+      return JSON.parse(base64UrlDecode(payload))
     }
     catch {
       return null

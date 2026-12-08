@@ -226,14 +226,15 @@ export class LoadTester {
     const errorCounts = new Map<string, number>()
     const startTime = Date.now()
 
-    // Calculate total requests based on duration and rate
     const totalRequests = this.config.maxRequests
-      || Math.floor((this.config.duration / 1000) * (this.config.requestsPerSecond || this.config.concurrency))
+      || Math.max(1, Math.floor((this.config.duration / 1000) * (this.config.requestsPerSecond || this.config.concurrency)))
+    const maxConcurrency = Math.max(1, this.config.concurrency || 1)
 
-    const requestPromises: Promise<void>[] = []
+    const inFlight = new Set<Promise<void>>()
 
     for (let i = 0; i < totalRequests; i++) {
-      const requestPromise = this.makeRequest(path, method, requestOptions)
+      let trackedPromise: Promise<void>
+      trackedPromise = this.makeRequest(path, method, requestOptions)
         .then((responseTime) => {
           responseTimes.push(responseTime)
           results.successfulRequests++
@@ -243,8 +244,11 @@ export class LoadTester {
           errorCounts.set(errorMessage, (errorCounts.get(errorMessage) || 0) + 1)
           results.failedRequests++
         })
+        .finally(() => {
+          inFlight.delete(trackedPromise)
+        })
 
-      requestPromises.push(requestPromise)
+      inFlight.add(trackedPromise)
 
       // Apply rate limiting if specified
       if (this.config.requestsPerSecond) {
@@ -252,26 +256,17 @@ export class LoadTester {
         await new Promise(resolve => setTimeout(resolve, delay))
       }
 
-      // Apply concurrency limiting
-      if (requestPromises.length >= this.config.concurrency) {
-        await Promise.race(requestPromises)
-        // Remove completed promises
-        const completedPromises = requestPromises.filter(p =>
-          p.then(() => true).catch(() => true),
-        )
-        completedPromises.forEach((p) => {
-          const index = requestPromises.indexOf(p)
-          if (index > -1)
-            requestPromises.splice(index, 1)
-        })
+      // Apply concurrency limiting accurately via Set of live in-flight promises
+      if (inFlight.size >= maxConcurrency) {
+        await Promise.race(inFlight)
       }
     }
 
     // Wait for all remaining requests to complete
-    await Promise.allSettled(requestPromises)
+    await Promise.allSettled(inFlight)
 
     const endTime = Date.now()
-    const totalTime = (endTime - startTime) / 1000
+    const totalTime = Math.max((endTime - startTime) / 1000, 0.001)
 
     results.totalRequests = totalRequests
     results.averageResponseTime = responseTimes.length > 0
@@ -481,8 +476,6 @@ export const memoryTests: {
       globalThis.gc()
     }
 
-    const initialHeap = process.memoryUsage().heapUsed
-
     for (let i = 0; i < iterations; i++) {
       const result = await fn()
       results.push(result)
@@ -496,7 +489,18 @@ export const memoryTests: {
       }
     }
 
-    // Final garbage collection
+    // Measure growth using a fresh pass that does not retain fn() return values
+    // so the test harness itself cannot trigger a false positive leak detection
+    if (globalThis.gc) {
+      globalThis.gc()
+    }
+    const probeInitialHeap = process.memoryUsage().heapUsed
+    for (let i = 0; i < iterations; i++) {
+      await fn()
+      if (i % 10 === 0 && globalThis.gc) {
+        globalThis.gc()
+      }
+    }
     if (globalThis.gc) {
       globalThis.gc()
     }
@@ -505,8 +509,8 @@ export const memoryTests: {
     const averageHeapUsed = heapUsages.reduce((sum, usage) => sum + usage, 0) / heapUsages.length
     const maxHeapUsed = Math.max(...heapUsages)
 
-    // Simple memory leak detection
-    const memoryLeakDetected = (finalHeap - initialHeap) > (1024 * 1024) // 1MB threshold
+    // Memory leak detection on non-retained execution
+    const memoryLeakDetected = (finalHeap - probeInitialHeap) > (1024 * 1024) // 1MB threshold
 
     return {
       averageHeapUsed,

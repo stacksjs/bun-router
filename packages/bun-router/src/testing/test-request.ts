@@ -9,8 +9,8 @@ export class TestRequestBuilder {
   private request: Partial<EnhancedRequest>
   private url: URL
 
-  constructor(method: string, path: string, options: TestRequestOptions = {}) {
-    this.url = new URL(path, 'http://localhost:3000')
+  constructor(method: string, path: string, options: TestRequestOptions = {}, baseUrl = 'http://localhost:3000') {
+    this.url = new URL(path, baseUrl)
 
     // Apply query parameters
     if (options.query) {
@@ -53,10 +53,12 @@ export class TestRequestBuilder {
   }
 
   private parseQuery(searchParams: URLSearchParams): Record<string, string | string[]> {
-    const query: Record<string, string | string[]> = {}
+    const query: Record<string, string | string[]> = Object.create(null)
 
     for (const [key, value] of searchParams.entries()) {
-      if (query[key]) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+        continue
+      if (Object.hasOwn(query, key)) {
         if (Array.isArray(query[key])) {
           (query[key] as string[]).push(value)
         }
@@ -73,19 +75,32 @@ export class TestRequestBuilder {
   }
 
   private convertTestFiles(testFiles: TestFile[]): UploadedFile[] {
-    return testFiles.map(file => ({
-      fieldName: file.fieldName,
-      originalName: file.filename,
-      filename: `test-${Date.now()}-${file.filename}`,
-      path: `/tmp/test-uploads/${file.filename}`,
-      size: file.content instanceof ArrayBuffer
-        ? file.content.byteLength
-        : new TextEncoder().encode(file.content.toString()).length,
-      mimetype: file.mimetype || 'application/octet-stream',
-      buffer: file.content instanceof ArrayBuffer
-        ? file.content
-        : new TextEncoder().encode(file.content.toString()).buffer as ArrayBuffer,
-    }))
+    return testFiles.map((file) => {
+      let arrayBuffer: ArrayBuffer
+      if (file.content instanceof ArrayBuffer) {
+        arrayBuffer = file.content
+      }
+      else if (ArrayBuffer.isView(file.content)) {
+        arrayBuffer = file.content.buffer.slice(
+          file.content.byteOffset,
+          file.content.byteOffset + file.content.byteLength,
+        ) as ArrayBuffer
+      }
+      else {
+        const encoded = new TextEncoder().encode(String(file.content))
+        arrayBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer
+      }
+
+      return {
+        fieldName: file.fieldName,
+        originalName: file.filename,
+        filename: `test-${Date.now()}-${file.filename}`,
+        path: `/tmp/test-uploads/${file.filename}`,
+        size: arrayBuffer.byteLength,
+        mimetype: file.mimetype || 'application/octet-stream',
+        buffer: arrayBuffer,
+      }
+    })
   }
 
   private handleBody(body: any): void {
@@ -221,27 +236,49 @@ export class TestRequestBuilder {
    * Build the final request object
    */
   build(): EnhancedRequest {
-    // Create a proper Request object
-    const init: RequestInit = {
-      method: this.request.method,
-      headers: this.request.headers,
+    const method = (this.request.method || 'GET').toUpperCase()
+    const headers = new Headers(this.request.headers)
+
+    // Serialize cookies into Cookie header if not already set
+    const cookieEntries = Object.entries(this.request.cookies?.getAll() || {})
+    if (cookieEntries.length > 0 && !headers.has('cookie')) {
+      headers.set('cookie', cookieEntries.map(([k, v]) => `${k}=${v}`).join('; '))
     }
 
-    if (this.request.jsonBody) {
-      init.body = JSON.stringify(this.request.jsonBody)
+    const init: RequestInit = {
+      method,
+      headers,
     }
-    else if (this.request.formBody) {
-      const formData = new FormData()
-      Object.entries(this.request.formBody).forEach(([key, value]) => {
-        formData.append(key, value as string)
-      })
-      init.body = formData
+
+    // Fetch API forbids request body on GET and HEAD
+    if (method !== 'GET' && method !== 'HEAD') {
+      if (this.request.jsonBody !== undefined) {
+        init.body = JSON.stringify(this.request.jsonBody)
+      }
+      else if (this.request.formBody) {
+        const ct = headers.get('content-type') || ''
+        if (ct.includes('application/x-www-form-urlencoded')) {
+          const params = new URLSearchParams()
+          Object.entries(this.request.formBody).forEach(([key, value]) => {
+            params.append(key, String(value))
+          })
+          init.body = params.toString()
+        }
+        else {
+          const formData = new FormData()
+          Object.entries(this.request.formBody).forEach(([key, value]) => {
+            formData.append(key, String(value))
+          })
+          // Let Fetch set the multipart boundary header automatically
+          headers.delete('content-type')
+          init.body = formData
+        }
+      }
     }
 
     const baseRequest = new Request(this.url.toString(), init)
 
-    // Create enhanced request by copying properties to a new object
-    // We can't use Proxy due to Request immutability constraints in Bun
+    // Create enhanced request by attaching properties directly onto the Request instance
     const enhancedRequest = Object.assign(baseRequest, {
       params: this.request.params || {},
       query: this.request.query || {},
@@ -254,7 +291,8 @@ export class TestRequestBuilder {
       requestId: this.request.requestId,
       ip: this.request.ip,
       userAgent: this.request.userAgent,
-      cookies: this.request.cookies || {},
+      cookies: this.request.cookies || createInMemoryCookieAccessor({}),
+      csrfToken: this.request.csrfToken,
       startTime: this.request.startTime,
       traceId: this.request.traceId,
       spanId: this.request.spanId,

@@ -1,6 +1,6 @@
 import type { EnhancedRequest, MiddlewareHandler, NextFunction } from '../types'
 import type { MiddlewareTestContext } from './types'
-import { mock, spyOn } from 'bun:test'
+import { mock } from 'bun:test'
 import { createMockRequest } from './test-request'
 
 /**
@@ -203,6 +203,7 @@ export class MiddlewareChainTester {
   private middlewares: MiddlewareHandler[]
   private request: EnhancedRequest
   private finalHandler: () => Promise<Response>
+  private executedOrder: number[] = []
 
   constructor(middlewares: MiddlewareHandler[]) {
     this.middlewares = middlewares
@@ -227,14 +228,17 @@ export class MiddlewareChainTester {
   }
 
   /**
-   * Execute the middleware chain
+   * Execute the middleware chain and record actual executed middleware indices
    */
   async execute(): Promise<Response | null> {
+    this.executedOrder = []
     let index = 0
 
     const next = async (): Promise<Response | null> => {
       if (index < this.middlewares.length) {
-        const middleware = this.middlewares[index++]
+        const currentIndex = index++
+        this.executedOrder.push(currentIndex)
+        const middleware = this.middlewares[currentIndex]
         return await middleware(this.request, next)
       }
       else {
@@ -246,10 +250,10 @@ export class MiddlewareChainTester {
   }
 
   /**
-   * Get execution order of middlewares
+   * Get actual execution order of middlewares recorded during execute()
    */
   getExecutionOrder(): number[] {
-    return this.middlewares.map((_, index) => index)
+    return [...this.executedOrder]
   }
 }
 
@@ -261,10 +265,10 @@ export function testMiddlewareChain(middlewares: MiddlewareHandler[]): Middlewar
 }
 
 /**
- * Spy on middleware execution
+ * Wrap a middleware in a callable spy that tracks invocations and forwards execution
  */
-export function spyOnMiddleware(middleware: MiddlewareHandler): ReturnType<typeof spyOn> {
-  return spyOn(middleware as any, 'call')
+export function spyOnMiddleware(middleware: MiddlewareHandler): ReturnType<typeof mock<MiddlewareHandler>> {
+  return mock((req: EnhancedRequest, next: NextFunction) => middleware(req, next))
 }
 
 /**

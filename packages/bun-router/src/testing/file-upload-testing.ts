@@ -19,18 +19,29 @@ export class FileUploadTester {
    * Add a test file to the request
    */
   addFile(testFile: TestFile): FileUploadTester {
+    let arrayBuffer: ArrayBuffer
+    if (testFile.content instanceof ArrayBuffer) {
+      arrayBuffer = testFile.content
+    }
+    else if (ArrayBuffer.isView(testFile.content)) {
+      arrayBuffer = testFile.content.buffer.slice(
+        testFile.content.byteOffset,
+        testFile.content.byteOffset + testFile.content.byteLength,
+      ) as ArrayBuffer
+    }
+    else {
+      const encoded = new TextEncoder().encode(String(testFile.content))
+      arrayBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer
+    }
+
     const uploadedFile: UploadedFile = {
       fieldName: testFile.fieldName,
       originalName: testFile.filename,
       filename: `test-${Date.now()}-${testFile.filename}`,
       path: `/tmp/test-uploads/${testFile.filename}`,
-      size: testFile.content instanceof ArrayBuffer
-        ? testFile.content.byteLength
-        : new TextEncoder().encode(testFile.content.toString()).length,
+      size: arrayBuffer.byteLength,
       mimetype: testFile.mimetype || this.detectMimeType(testFile.filename),
-      buffer: testFile.content instanceof ArrayBuffer
-        ? testFile.content
-        : new TextEncoder().encode(testFile.content.toString()).buffer as ArrayBuffer,
+      buffer: arrayBuffer,
     }
 
     this.files.push(uploadedFile)
@@ -141,12 +152,16 @@ export class FileUploadTester {
   }
 
   private detectMimeType(filename: string): string {
-    const ext = filename.split('.').pop()?.toLowerCase()
+    const dotIndex = filename.lastIndexOf('.')
+    if (dotIndex <= 0 || dotIndex === filename.length - 1)
+      return 'application/octet-stream'
+    const ext = filename.slice(dotIndex + 1).toLowerCase()
     const mimeTypes: Record<string, string> = {
       jpg: 'image/jpeg',
       jpeg: 'image/jpeg',
       png: 'image/png',
       gif: 'image/gif',
+      webp: 'image/webp',
       pdf: 'application/pdf',
       txt: 'text/plain',
       csv: 'text/csv',
@@ -156,7 +171,7 @@ export class FileUploadTester {
       doc: 'application/msword',
       docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     }
-    return mimeTypes[ext || ''] || 'application/octet-stream'
+    return mimeTypes[ext] || 'application/octet-stream'
   }
 }
 
@@ -179,11 +194,14 @@ export class FileValidationTester {
   }
 
   /**
-   * Test file extension validation
+   * Test file extension validation (properly rejects extensionless files)
    */
   static testFileExtension(file: UploadedFile, allowedExtensions: string[]): boolean {
-    const ext = file.originalName.split('.').pop()?.toLowerCase()
-    return ext ? allowedExtensions.includes(ext) : false
+    const dotIndex = file.originalName.lastIndexOf('.')
+    if (dotIndex <= 0 || dotIndex === file.originalName.length - 1)
+      return false
+    const ext = file.originalName.slice(dotIndex + 1).toLowerCase()
+    return allowedExtensions.includes(ext)
   }
 
   /**
@@ -209,10 +227,12 @@ export class FileValidationTester {
   }
 
   /**
-   * Test image file validation
+   * Test image file validation (excludes SVG by default due to XSS risk unless allowSvg is true)
    */
-  static testImageFile(file: UploadedFile): boolean {
-    const imageTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml']
+  static testImageFile(file: UploadedFile, allowSvg = false): boolean {
+    const imageTypes = allowSvg
+      ? ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml']
+      : ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
     return imageTypes.includes(file.mimetype)
   }
 
@@ -446,8 +466,11 @@ export const fileUploadAssertions = {
    */
   hasFiles: (request: EnhancedRequest, count?: number): void => {
     const files = request.files || []
-    if (count !== undefined && files.length !== count) {
-      throw new Error(`Expected ${count} files, but got ${files.length}`)
+    if (count !== undefined) {
+      if (files.length !== count) {
+        throw new Error(`Expected ${count} files, but got ${files.length}`)
+      }
+      return
     }
     if (files.length === 0) {
       throw new Error('Expected request to have files')

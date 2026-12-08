@@ -82,24 +82,53 @@ export class TestClient {
     const headers = { ...this.defaultHeaders, ...options.headers }
     const requestOptions = { ...options, headers }
 
-    // Build the test request
-    const request = new TestRequestBuilder(method, path, requestOptions).build()
+    // Build the test request with configured baseUrl
+    const request = new TestRequestBuilder(method, path, requestOptions, this.config.baseUrl || 'http://localhost:3000').build()
 
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
     try {
-      // Handle the request through the router
-      const response = await this.handleRequest(request)
+      const timeoutMs = this.config.timeout
+      const responsePromise = this.handleRequest(request)
+      const response = timeoutMs && timeoutMs > 0
+        ? await Promise.race([
+            responsePromise,
+            new Promise<never>((_resolve, reject) => {
+              timeoutId = setTimeout(() => reject(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs)
+            }),
+          ])
+        : await responsePromise
+
       return await createTestResponse(response)
     }
     catch (error) {
       throw new Error(`Test request failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
     }
+    finally {
+      if (timeoutId !== undefined)
+        clearTimeout(timeoutId)
+    }
   }
 
   /**
-   * Handle request through the router
+   * Handle request through the real router when available (supporting {param}, :param, groups, string middleware, etc.)
    */
   private async handleRequest(request: EnhancedRequest): Promise<Response> {
-    // Find matching route
+    if (typeof (this.router as any).handleRequest === 'function') {
+      const response = await (this.router as any).handleRequest(request)
+      if (response.status !== 404) {
+        return response
+      }
+      // Fall back to :param matching if router registered Express-style :param routes
+      const url = new URL(request.url)
+      const colonMatch = this.findMatchingRoute(request.method, url.pathname)
+      if (!colonMatch) {
+        return response
+      }
+      request.params = { ...request.params, ...colonMatch.params }
+      return await this.executeMiddlewareChain(request, colonMatch.route)
+    }
+
+    // Fallback for lightweight mock routers without handleRequest()
     const url = new URL(request.url)
     const matchResult = this.findMatchingRoute(request.method, url.pathname)
 
@@ -108,12 +137,9 @@ export class TestClient {
     }
 
     const { route, params } = matchResult
-
-    // Update request with route params
     request.params = { ...request.params, ...params }
 
     try {
-      // Execute middleware chain
       const response = await this.executeMiddlewareChain(request, route)
       return response || new Response('No response', { status: 500 })
     }
@@ -137,7 +163,6 @@ export class TestClient {
         continue
       }
 
-      // Simple pattern matching for testing
       const params = this.matchPath(route.path, pathname)
       if (params !== null) {
         return { route, params }
@@ -147,7 +172,7 @@ export class TestClient {
   }
 
   /**
-   * Simple path matching with parameter extraction
+   * Path matching supporting both :param and {param} syntax
    */
   private matchPath(pattern: string, pathname: string): Record<string, string> | null {
     const patternParts = pattern.split('/')
@@ -164,12 +189,13 @@ export class TestClient {
       const pathPart = pathParts[i]
 
       if (patternPart.startsWith(':')) {
-        // Parameter
-        const paramName = patternPart.slice(1)
-        params[paramName] = pathPart
+        params[patternPart.slice(1)] = pathPart
+      }
+      else if (patternPart.startsWith('{') && patternPart.endsWith('}')) {
+        const raw = patternPart.slice(1, -1).split(':')[0].replace(/\?$/, '')
+        params[raw] = pathPart
       }
       else if (patternPart !== pathPart) {
-        // Literal mismatch
         return null
       }
     }
@@ -181,16 +207,21 @@ export class TestClient {
    * Execute middleware chain and route handler
    */
   private async executeMiddlewareChain(request: EnhancedRequest, route: any): Promise<Response> {
-    const middlewares = [...this.router.globalMiddleware, ...route.middleware]
+    const middlewares = [...this.router.globalMiddleware, ...(route.middleware || [])]
     let index = 0
 
     const next = async (): Promise<Response | null> => {
       if (index < middlewares.length) {
         const middleware = middlewares[index++]
-        return await middleware(request, next)
+        if (typeof middleware === 'function') {
+          return await middleware(request, next)
+        }
+        if (middleware && typeof middleware.handle === 'function') {
+          return await middleware.handle(request, next)
+        }
+        return await next()
       }
       else {
-        // Execute route handler
         return await this.executeHandler(route.handler, request)
       }
     }
@@ -200,20 +231,21 @@ export class TestClient {
   }
 
   /**
-   * Execute route handler
+   * Execute route handler (function, { handle } object, or class constructor)
    */
   private async executeHandler(handler: any, request: EnhancedRequest): Promise<Response> {
     if (typeof handler === 'function') {
+      if (handler.prototype && typeof handler.prototype.handle === 'function') {
+        const instance = new handler()
+        return await instance.handle(request)
+      }
       return await handler(request)
     }
     else if (typeof handler === 'string') {
-      // Handle string-based handlers (would normally load from file)
-      throw new TypeError(`String handlers not supported in test environment: ${handler}`)
+      throw new TypeError(`String handlers not supported in fallback test mode: ${handler}`)
     }
-    else if (typeof handler === 'object' && handler.handle) {
-      // Handle class-based handlers
-      const instance = new (handler as any)()
-      return await instance.handle(request)
+    else if (typeof handler === 'object' && handler !== null && typeof handler.handle === 'function') {
+      return await handler.handle(request)
     }
 
     throw new Error('Invalid handler type')
