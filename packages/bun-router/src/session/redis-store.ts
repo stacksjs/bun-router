@@ -6,12 +6,15 @@ import type { SessionData, SessionStore } from '../types/core'
  */
 export interface RedisClient {
   get(key: string): Promise<string | null>
+  mget?(...keys: any[]): Promise<Array<string | null>>
   set(key: string, value: string, ...args: any[]): Promise<any>
   del(key: string | string[]): Promise<number>
   expire(key: string, seconds: number): Promise<number>
   keys(pattern: string): Promise<string[]>
   scan?(cursor: string | number, ...args: any[]): Promise<[string, string[]] | { cursor: string | number, keys: string[] }>
 }
+
+type RedisSetDialect = 'ex-args' | 'ex-obj' | 'set-expire'
 
 /**
  * Redis-backed session store.
@@ -20,6 +23,7 @@ export interface RedisClient {
  */
 export class RedisSessionStore implements SessionStore<SessionData> {
   private prefix: string
+  private detectedDialect?: RedisSetDialect
 
   constructor(
     private client: RedisClient,
@@ -66,23 +70,42 @@ export class RedisSessionStore implements SessionStore<SessionData> {
     return await this.client.keys(pattern)
   }
 
+  private async executeSetWithDialect(dialect: RedisSetDialect, key: string, payload: string, seconds: number): Promise<void> {
+    if (dialect === 'ex-args') {
+      await this.client.set(key, payload, 'EX', seconds)
+    }
+    else if (dialect === 'ex-obj') {
+      await this.client.set(key, payload, { EX: seconds })
+    }
+    else {
+      await this.client.set(key, payload)
+      await this.client.expire(key, seconds)
+    }
+  }
+
   async set(sid: string, session: SessionData, ttl?: number): Promise<void> {
     const key = this.key(sid)
     const seconds = ttl ?? this.defaultTtl
     const payload = JSON.stringify(session)
-    try {
-      await this.client.set(key, payload, 'EX', seconds)
+
+    if (this.detectedDialect) {
+      await this.executeSetWithDialect(this.detectedDialect, key, payload, seconds)
+      return
     }
-    catch {
-      // Fallback for node-redis v4+ atomic `{ EX }` option, then plain set + expire
+
+    const candidates: RedisSetDialect[] = ['ex-args', 'ex-obj', 'set-expire']
+    let lastError: unknown
+    for (const dialect of candidates) {
       try {
-        await this.client.set(key, payload, { EX: seconds })
+        await this.executeSetWithDialect(dialect, key, payload, seconds)
+        this.detectedDialect = dialect
+        return
       }
-      catch {
-        await this.client.set(key, payload)
-        await this.client.expire(key, seconds)
+      catch (err) {
+        lastError = err
       }
     }
+    throw lastError
   }
 
   async destroy(sid: string): Promise<void> {
@@ -96,15 +119,27 @@ export class RedisSessionStore implements SessionStore<SessionData> {
   async all(): Promise<Record<string, SessionData>> {
     const keys = await this.scanKeys()
     const result: Record<string, SessionData> = {}
+    const batchSize = 100
 
-    for (const key of keys) {
-      const data = await this.client.get(key)
-      if (data) {
-        try {
-          const sid = key.slice(this.prefix.length)
-          result[sid] = JSON.parse(data)
+    for (let i = 0; i < keys.length; i += batchSize) {
+      const batch = keys.slice(i, i + batchSize)
+      let values: Array<string | null>
+      if (typeof this.client.mget === 'function') {
+        values = await this.client.mget(batch)
+      }
+      else {
+        values = await Promise.all(batch.map(k => this.client.get(k)))
+      }
+
+      for (let j = 0; j < batch.length; j++) {
+        const data = values[j]
+        if (data) {
+          try {
+            const sid = batch[j]!.slice(this.prefix.length)
+            result[sid] = JSON.parse(data)
+          }
+          catch { /* skip invalid data */ }
         }
-        catch { /* skip invalid data */ }
       }
     }
 
@@ -118,8 +153,12 @@ export class RedisSessionStore implements SessionStore<SessionData> {
 
   async clear(): Promise<void> {
     const keys = await this.scanKeys()
-    if (keys.length > 0) {
-      await this.client.del(keys)
+    const batchSize = 500
+    for (let i = 0; i < keys.length; i += batchSize) {
+      const batch = keys.slice(i, i + batchSize)
+      if (batch.length > 0) {
+        await this.client.del(batch)
+      }
     }
   }
 }

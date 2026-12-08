@@ -4,6 +4,7 @@ import type {
   NextFunction,
 } from '../types'
 import type { Router } from './router'
+import { ModelNotFoundError } from '../model-binding'
 import { ModelRegistry } from '../model-binding/model-registry'
 
 const routerRegistries = new WeakMap<Router, ModelRegistry>()
@@ -135,7 +136,7 @@ export function registerModelBinding(RouterClass: typeof Router): void {
                   // Never overwrite reserved Request properties or an already-authenticated req.user
                   const isProtectedAuthUser = paramName === 'user' && (req as any).user !== undefined
                   if (!HARD_RESERVED_REQUEST_PROPS.has(paramName) && !isProtectedAuthUser) {
-                    ;(req as any)[paramName] = result.model
+                    Reflect.set(req, paramName, result.model)
                   }
                 }
               }
@@ -160,7 +161,9 @@ export function registerModelBinding(RouterClass: typeof Router): void {
     },
 
     /**
-     * Laravel-style missing() method for customizing 404 responses
+     * Laravel-style missing() method for customizing 404 / model-not-found responses.
+     * Triggers on null responses, HTTP 404 responses, or ModelNotFoundError / 404 exceptions;
+     * rethrows all non-404 errors (e.g. 500, 401, 422) instead of masking them as 404.
      */
     missing: {
       value(
@@ -170,11 +173,18 @@ export function registerModelBinding(RouterClass: typeof Router): void {
         return async (req: EnhancedRequest, next: NextFunction): Promise<Response> => {
           try {
             const result = await next()
-            return result || callback(req)
+            if (!result || result.status === 404) {
+              return callback(req)
+            }
+            return result
           }
           catch (error) {
-            console.error(error)
-            return callback(req)
+            const isNotFound = error instanceof ModelNotFoundError
+              || (error !== null && typeof error === 'object' && (error as { statusCode?: number }).statusCode === 404)
+            if (isNotFound) {
+              return callback(req)
+            }
+            throw error
           }
         }
       },
@@ -185,6 +195,7 @@ export function registerModelBinding(RouterClass: typeof Router): void {
     /**
      * Laravel-style scoped bindings
      * Verifies that resolved child models belong to their resolved parent model.
+     * Supports ORM prototype getters and fails closed (404) if the declared parent FK is missing.
      */
     scopedBindings: {
       value(this: Router, bindings: Record<string, string>): MiddlewareHandler {
@@ -192,6 +203,10 @@ export function registerModelBinding(RouterClass: typeof Router): void {
           if (!req.params) {
             const result = await next()
             return result || new Response('Not Found', { status: 404 })
+          }
+
+          const hasPropertyOnObject = (obj: object, prop: string): boolean => {
+            return prop in obj && !Object.hasOwn(Object.prototype, prop)
           }
 
           for (const [childParam, parentParam] of Object.entries(bindings)) {
@@ -203,29 +218,41 @@ export function registerModelBinding(RouterClass: typeof Router): void {
             const parent = req.models?.[parentParam] ?? (req as any)[parentParam]
 
             if (!child || !parent || typeof child !== 'object' || typeof parent !== 'object') {
-              continue
+              return new Response(JSON.stringify({
+                error: 'Not Found',
+                message: `${childParam} or ${parentParam} could not be resolved`,
+              }), {
+                status: 404,
+                headers: { 'Content-Type': 'application/json' },
+              })
             }
 
             const parentId = parent.id
             if (parentId === undefined || parentId === null) {
-              continue
+              return new Response(JSON.stringify({
+                error: 'Not Found',
+                message: `${parentParam} is missing an identifier`,
+              }), {
+                status: 404,
+                headers: { 'Content-Type': 'application/json' },
+              })
             }
 
             const camelFk = `${parentParam}Id`
             const snakeFk = `${parentParam}_id`
-            const hasCamel = Object.hasOwn(child, camelFk)
-            const hasSnake = Object.hasOwn(child, snakeFk)
-            if (hasCamel || hasSnake) {
-              const childFk = hasCamel ? child[camelFk] : child[snakeFk]
-              if (childFk === undefined || childFk === null || String(childFk) !== String(parentId)) {
-                return new Response(JSON.stringify({
-                  error: 'Not Found',
-                  message: `${childParam} does not belong to ${parentParam}`,
-                }), {
-                  status: 404,
-                  headers: { 'Content-Type': 'application/json' },
-                })
-              }
+            const hasCamel = hasPropertyOnObject(child, camelFk)
+            const hasSnake = hasPropertyOnObject(child, snakeFk)
+
+            // Fail closed: declared parent relationship MUST have a matching FK on child
+            const childFk = hasCamel ? child[camelFk] : (hasSnake ? child[snakeFk] : undefined)
+            if (childFk === undefined || childFk === null || String(childFk) !== String(parentId)) {
+              return new Response(JSON.stringify({
+                error: 'Not Found',
+                message: `${childParam} does not belong to ${parentParam}`,
+              }), {
+                status: 404,
+                headers: { 'Content-Type': 'application/json' },
+              })
             }
           }
 

@@ -169,6 +169,7 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
   private deferredProviders = new Map<string, DeferredServiceProvider>()
   private loadedProviders = new Set<string>()
   private bootedProviders = new Set<string>()
+  private bootOrder: ServiceProvider[] = []
   private pendingConditionalRegistrations: Promise<void>[] = []
   private container: Container
 
@@ -262,13 +263,13 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
   }
 
   /**
-   * Shutdown all providers
+   * Shutdown only loaded/booted providers in exact reverse boot order
+   * (never shuts down unloaded deferred providers).
    */
   async shutdown(): Promise<void> {
-    const providers = Array.from(this.providers.values())
-      .reverse() // Shutdown in reverse order
+    const toShutdown = [...this.bootOrder].reverse()
 
-    for (const provider of providers) {
+    for (const provider of toShutdown) {
       if (provider.shutdown) {
         try {
           await provider.shutdown(this.container)
@@ -283,6 +284,7 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
     this.deferredProviders.clear()
     this.loadedProviders.clear()
     this.bootedProviders.clear()
+    this.bootOrder = []
   }
 
   /**
@@ -349,6 +351,7 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
       try {
         await provider.boot(this.container)
         this.bootedProviders.add(provider.name)
+        this.bootOrder.push(provider)
       }
       catch (error) {
         throw new Error(`Failed to boot provider ${provider.name}: ${error}`)
@@ -356,6 +359,7 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
     }
     else {
       this.bootedProviders.add(provider.name)
+      this.bootOrder.push(provider)
     }
   }
 
@@ -379,10 +383,12 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
   }
 
   /**
-   * Check if provider is deferred
+   * Check if provider is actually deferred (evaluates `provider.isDeferred()`)
    */
   private isDeferredProvider(provider: ServiceProvider): provider is DeferredServiceProvider {
-    return 'provides' in provider && 'isDeferred' in provider
+    return typeof (provider as Partial<DeferredServiceProvider>).provides === 'function'
+      && typeof (provider as Partial<DeferredServiceProvider>).isDeferred === 'function'
+      && (provider as DeferredServiceProvider).isDeferred() === true
   }
 
   /**
@@ -457,9 +463,17 @@ export class DatabaseServiceProvider extends BaseServiceProvider {
     // Register database connection
     container.singleton('database', DatabaseConnection)
 
-    // Register repositories
-    container.transient('userRepository', UserRepository)
-    container.transient('postRepository', PostRepository)
+    // Register repositories with explicit 'database' dependency
+    container.bind('userRepository')
+      .to(UserRepository)
+      .inTransientScope()
+      .withDependencies('database')
+      .build()
+    container.bind('postRepository')
+      .to(PostRepository)
+      .inTransientScope()
+      .withDependencies('database')
+      .build()
   }
 
   async boot(container: Container): Promise<void> {
@@ -483,21 +497,21 @@ export class CacheServiceProvider extends BaseServiceProvider {
   readonly dependencies = ['config'] as const
 
   register(container: Container): void {
-    // Register cache manager
-    container.singleton('cache', CacheManager)
-
-    // Environment-specific cache implementations
-    this.forEnvironment(container, 'development')
-      .bind('cache.store')
-      .toFactory(() => new MemoryCache())
+    // Environment-aware cache store (uses RedisCache when configured, MemoryCache otherwise)
+    container.bind('cache.store')
+      .toFactory((config: ConfigService) => {
+        const redisConfig = config.get('cache.redis')
+        return redisConfig ? new RedisCache(redisConfig) : new MemoryCache()
+      })
+      .inSingletonScope()
+      .withDependencies('config')
       .build()
 
-    this.forEnvironment(container, 'production')
-      .bind('cache.store')
-      .toFactory((config: ConfigService) =>
-        new RedisCache(config.get('cache.redis')),
-      )
-      .withDependencies('config')
+    // Register cache manager with explicit 'cache.store' dependency
+    container.bind('cache')
+      .to(CacheManager)
+      .inSingletonScope()
+      .withDependencies('cache.store')
       .build()
   }
 }
@@ -510,10 +524,22 @@ export class AuthServiceProvider extends BaseServiceProvider {
   readonly dependencies = ['config', 'database'] as const
 
   register(container: Container): void {
-    // Register auth services
-    container.singleton('authService', AuthService)
-    container.singleton('jwtService', JwtService)
-    container.transient('authGuard', AuthGuard)
+    // Register auth services with explicit constructor dependencies
+    container.bind('jwtService')
+      .to(JwtService)
+      .inSingletonScope()
+      .withDependencies('config')
+      .build()
+    container.bind('authService')
+      .to(AuthService)
+      .inSingletonScope()
+      .withDependencies('jwtService', 'userRepository')
+      .build()
+    container.bind('authGuard')
+      .to(AuthGuard)
+      .inTransientScope()
+      .withDependencies('authService')
+      .build()
   }
 }
 
@@ -545,7 +571,11 @@ export class EventServiceProvider extends BaseDeferredServiceProvider {
 
   register(container: Container): void {
     container.singleton('eventBus', EventBus)
-    container.singleton('eventDispatcher', EventDispatcher)
+    container.bind('eventDispatcher')
+      .to(EventDispatcher)
+      .inSingletonScope()
+      .withDependencies('eventBus')
+      .build()
   }
 }
 

@@ -695,6 +695,11 @@ export class Container {
     }
 
     if (binding.implementation) {
+      if (binding.metadata.dependencies && binding.metadata.dependencies.length > 0) {
+        const dependencies = this.resolveDependencies(binding.metadata.dependencies, context)
+        const Constructor = binding.implementation
+        return new Constructor(...dependencies)
+      }
       return this.createInstanceFromConstructor<T>(binding.implementation, context)
     }
 

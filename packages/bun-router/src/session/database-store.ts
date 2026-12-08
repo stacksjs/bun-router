@@ -49,20 +49,25 @@ export class DatabaseSessionStore implements SessionStore<SessionData> {
     const record = await this.adapter.findSession(sid)
     if (!record) return null
 
-    // Check default expiration
-    const maxAge = Date.now() - this.defaultTtl * 1000
-    if (record.last_activity < maxAge) {
-      await this.adapter.deleteSession(sid)
-      return null
-    }
-
+    const now = Date.now()
     try {
       const parsed = JSON.parse(record.payload) as SessionData & { __expiresAt?: number }
-      if (typeof parsed.__expiresAt === 'number' && Date.now() > parsed.__expiresAt) {
+      // Honor explicit per-session `__expiresAt` BEFORE `defaultTtl` so long-lived sessions
+      // (e.g. remember-me sessions with ttl > defaultTtl) are not prematurely deleted.
+      if (typeof parsed.__expiresAt === 'number') {
+        if (now > parsed.__expiresAt) {
+          await this.adapter.deleteSession(sid)
+          return null
+        }
+        delete parsed.__expiresAt
+        return parsed
+      }
+
+      const maxAge = now - this.defaultTtl * 1000
+      if (record.last_activity < maxAge) {
         await this.adapter.deleteSession(sid)
         return null
       }
-      delete parsed.__expiresAt
       return parsed
     }
     catch {
@@ -92,17 +97,21 @@ export class DatabaseSessionStore implements SessionStore<SessionData> {
     const maxAge = now - this.defaultTtl * 1000
 
     for (const record of records) {
-      if (record.last_activity >= maxAge) {
-        try {
-          const parsed = JSON.parse(record.payload) as SessionData & { __expiresAt?: number }
-          if (typeof parsed.__expiresAt === 'number' && now > parsed.__expiresAt) {
+      try {
+        const parsed = JSON.parse(record.payload) as SessionData & { __expiresAt?: number }
+        if (typeof parsed.__expiresAt === 'number') {
+          if (now > parsed.__expiresAt) {
             continue
           }
           delete parsed.__expiresAt
           result[record.id] = parsed
+          continue
         }
-        catch { /* skip invalid data */ }
+        if (record.last_activity >= maxAge) {
+          result[record.id] = parsed
+        }
       }
+      catch { /* skip invalid data */ }
     }
 
     return result

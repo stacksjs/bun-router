@@ -1,37 +1,47 @@
 import type { Model, QueryBuilderModelResolver } from './model-binding'
+import { ModelNotFoundError } from './model-binding'
+import { assertSafeSqlIdentifier, buildSelectFromQuery } from './model-resolver-factory'
+
+export interface ExtendedModelResolver<TModel extends Model = Model> extends QueryBuilderModelResolver<TModel> {
+  transform?: (row: any) => TModel
+  allowedSearchKeys?: string[]
+}
 
 /**
  * Integration layer for bun-query-builder with model binding
  */
 export class QueryBuilderIntegration {
   private queryBuilder: any
-  private resolvers = new Map<string, QueryBuilderModelResolver>()
+  private resolvers = new Map<string, ExtendedModelResolver>()
 
   constructor(queryBuilder: any) {
     this.queryBuilder = queryBuilder
   }
 
   /**
-   * Register a model resolver and inject the query builder
+   * Register a model resolver bound to this integration's query builder
+   * WITHOUT mutating the caller's resolver object (safe across multi-tenant instances).
    */
   registerResolver<TModel extends Model>(
     name: string,
-    resolver: QueryBuilderModelResolver<TModel>,
+    resolver: ExtendedModelResolver<TModel>,
   ): void {
-    // Inject the query builder instance
-    resolver.queryBuilder = this.queryBuilder
-    this.resolvers.set(name, resolver)
+    const boundResolver: ExtendedModelResolver<TModel> = {
+      ...resolver,
+      queryBuilder: this.queryBuilder,
+    }
+    this.resolvers.set(name, boundResolver)
   }
 
   /**
    * Get a registered resolver
    */
-  getResolver<TModel extends Model>(name: string): QueryBuilderModelResolver<TModel> | undefined {
-    return this.resolvers.get(name) as QueryBuilderModelResolver<TModel> | undefined
+  getResolver<TModel extends Model>(name: string): ExtendedModelResolver<TModel> | undefined {
+    return this.resolvers.get(name) as ExtendedModelResolver<TModel> | undefined
   }
 
   /**
-   * Resolve a model by name and ID
+   * Resolve a model by name and ID (awaits async constraints and runs `transform`)
    */
   async resolveModel<TModel extends Model>(
     name: string,
@@ -44,23 +54,28 @@ export class QueryBuilderIntegration {
       throw new Error(`No resolver registered for model: ${name}`)
     }
 
-    // Apply constraints if available
-    if (resolver.applyConstraints) {
-      const query = this.queryBuilder
-        .select()
-        .from(resolver.table)
-        .where(keyName || resolver.getRouteKeyName?.() || 'id', '=', id)
-
-      const constrainedQuery = resolver.applyConstraints(query, context)
-      return await constrainedQuery.first() || null
+    const searchKey = keyName || resolver.getRouteKeyName?.() || 'id'
+    assertSafeSqlIdentifier(searchKey, 'search key')
+    if (resolver.allowedSearchKeys
+      && searchKey !== (resolver.getRouteKeyName?.() || 'id')
+      && !resolver.allowedSearchKeys.includes(searchKey)) {
+      throw new Error(`Search key "${searchKey}" is not allowed for model "${name}"`)
     }
 
-    // Use the resolver's find method
-    return await resolver.find(id, keyName)
+    if (resolver.applyConstraints) {
+      const baseQuery = buildSelectFromQuery(this.queryBuilder, resolver.table).where(searchKey, '=', id)
+      const constrainedQuery = await resolver.applyConstraints(baseQuery, context)
+      const row = await constrainedQuery.first()
+      if (!row)
+        return null
+      return resolver.transform ? resolver.transform(row) : row as TModel
+    }
+
+    return await resolver.find(id, searchKey)
   }
 
   /**
-   * Resolve a model or throw an error
+   * Resolve a model or throw HTTP-404 `ModelNotFoundError`
    */
   async resolveModelOrFail<TModel extends Model>(
     name: string,
@@ -70,7 +85,7 @@ export class QueryBuilderIntegration {
   ): Promise<TModel> {
     const model = await this.resolveModel<TModel>(name, id, keyName, context)
     if (!model) {
-      throw new Error(`${name} not found with ${keyName || 'id'}: ${id}`)
+      throw new ModelNotFoundError(name, String(id), keyName || 'id')
     }
     return model
   }
@@ -90,26 +105,43 @@ export function createBasicResolver<TModel extends Model>(
   tableName: string,
   options: {
     keyName?: string
+    allowedSearchKeys?: string[]
     transform?: (row: any) => TModel
+    applyConstraints?: (query: any, context: Record<string, Model>) => any | Promise<any>
   } = {},
-): QueryBuilderModelResolver<TModel> {
-  const { keyName = 'id', transform } = options
+): ExtendedModelResolver<TModel> {
+  const { keyName = 'id', allowedSearchKeys, transform, applyConstraints } = options
+  assertSafeSqlIdentifier(tableName, 'table name')
+  assertSafeSqlIdentifier(keyName, 'key name')
+  if (allowedSearchKeys) {
+    for (const k of allowedSearchKeys) {
+      assertSafeSqlIdentifier(k, 'search key')
+    }
+  }
 
   return {
     table: tableName,
-    queryBuilder: undefined, // Will be injected
+    queryBuilder: undefined,
+    transform,
+    allowedSearchKeys,
+    applyConstraints,
 
     async find(id: string | number, searchKey = keyName): Promise<TModel | null> {
       if (!this.queryBuilder) {
         throw new Error(`Query builder not initialized for table: ${tableName}`)
       }
 
-      const result = await this.queryBuilder
-        .select()
-        .from(this.table)
-        .where(searchKey, '=', id)
-        .first()
+      assertSafeSqlIdentifier(searchKey, 'search key')
+      if (allowedSearchKeys && searchKey !== keyName && !allowedSearchKeys.includes(searchKey)) {
+        throw new Error(`Search key "${searchKey}" is not allowed for table "${tableName}"`)
+      }
 
+      let query = buildSelectFromQuery(this.queryBuilder, this.table).where(searchKey, '=', id)
+      if (applyConstraints) {
+        query = await applyConstraints(query, {})
+      }
+
+      const result = await query.first()
       if (!result)
         return null
 
@@ -119,7 +151,7 @@ export function createBasicResolver<TModel extends Model>(
     async findOrFail(id: string | number, searchKey = keyName): Promise<TModel> {
       const model = await this.find(id, searchKey)
       if (!model) {
-        throw new Error(`${tableName} not found with ${searchKey}: ${id}`)
+        throw new ModelNotFoundError(tableName, String(id), searchKey)
       }
       return model
     },

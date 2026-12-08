@@ -29,6 +29,10 @@ export class MemorySessionStore implements SessionStore<SessionData> {
       return null
     }
 
+    // Refresh LRU ordering on access
+    this.sessions.delete(sid)
+    this.sessions.set(sid, stored)
+
     return structuredClone(stored.data)
   }
 
@@ -75,6 +79,7 @@ export class MemorySessionStore implements SessionStore<SessionData> {
   }
 
   async length(): Promise<number> {
+    this.cleanup()
     return this.sessions.size
   }
 
