@@ -2,9 +2,52 @@ import { pathToFileURL } from 'node:url'
 import process from 'node:process'
 import { chalk } from './colors'
 
-function escapeGlobToRegExp(glob: string): RegExp {
-  const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-  return new RegExp(`^${escaped}$`)
+/**
+ * Linear-time glob matcher supporting `*` and `?` without catastrophic regex backtracking.
+ */
+export function matchGlob(pattern: string, input: string): boolean {
+  let p = 0
+  let s = 0
+  let starIdx = -1
+  let matchIdx = 0
+
+  while (s < input.length) {
+    if (p < pattern.length && (pattern[p] === '?' || pattern[p] === input[s])) {
+      p++
+      s++
+    }
+    else if (p < pattern.length && pattern[p] === '*') {
+      starIdx = p++
+      matchIdx = s
+    }
+    else if (starIdx !== -1) {
+      p = starIdx + 1
+      s = ++matchIdx
+    }
+    else {
+      return false
+    }
+  }
+
+  while (p < pattern.length && pattern[p] === '*') {
+    p++
+  }
+
+  return p === pattern.length
+}
+
+function collectAllRoutes(router: any): any[] {
+  const routes: any[] = [...(router.routes || [])]
+  if (router.domains && typeof router.domains === 'object') {
+    for (const [domain, domainRoutes] of Object.entries(router.domains)) {
+      if (Array.isArray(domainRoutes)) {
+        for (const r of domainRoutes) {
+          routes.push({ ...r, domain: r.domain ?? domain })
+        }
+      }
+    }
+  }
+  return routes
 }
 
 /**
@@ -61,13 +104,30 @@ export async function loadRouter(bustCache = false): Promise<any> {
 }
 
 /**
- * Setup a debounced file watcher
+ * Create a working debounced trigger/cancel controller for CLI file watchers
  */
 export function setupDebouncedWatcher(
-  _callback: () => Promise<void>,
-  _debounceTime = 500,
-): { timeoutId: NodeJS.Timeout | null } {
-  const state = { timeoutId: null as NodeJS.Timeout | null }
+  callback: () => Promise<void>,
+  debounceTime = 500,
+): { timeoutId: NodeJS.Timeout | null, trigger: () => void, cancel: () => void } {
+  const state = {
+    timeoutId: null as NodeJS.Timeout | null,
+    trigger() {
+      if (state.timeoutId) {
+        clearTimeout(state.timeoutId)
+      }
+      state.timeoutId = setTimeout(() => {
+        state.timeoutId = null
+        void callback()
+      }, debounceTime)
+    },
+    cancel() {
+      if (state.timeoutId) {
+        clearTimeout(state.timeoutId)
+        state.timeoutId = null
+      }
+    },
+  }
 
   return state
 }
@@ -109,7 +169,7 @@ export async function checkRouterHealth(options: { verbose?: boolean }): Promise
 
   try {
     const router = await loadRouter()
-    const routes = router.routes || []
+    const routes = collectAllRoutes(router)
     const globalMiddleware = router.globalMiddleware || []
     const namedRoutes = router.namedRoutes || new Map()
 
@@ -119,16 +179,16 @@ export async function checkRouterHealth(options: { verbose?: boolean }): Promise
       namedRoutes: namedRoutes.size,
       globalMiddleware: globalMiddleware.length,
       routesByMethod: {} as Record<string, number>,
-      duplicateRoutes: [] as Array<{ path: string, method: string }>,
+      duplicateRoutes: [] as Array<{ path: string, method: string, domain?: string }>,
       routesWithMiddleware: 0,
       staticRoutes: 0,
       dynamicRoutes: 0,
     }
 
-    // Analyze routes
+    // Analyze routes (domain-scoped duplicate key so different domains don't collide)
     const routeMap = new Map<string, string[]>()
     for (const route of routes) {
-      const key = `${route.method}:${route.path}`
+      const key = `${route.domain || '*'}:${route.method}:${route.path}`
 
       // Count by method
       health.routesByMethod[route.method] = (health.routesByMethod[route.method] || 0) + 1
@@ -140,7 +200,7 @@ export async function checkRouterHealth(options: { verbose?: boolean }): Promise
       routeMap.get(key)!.push(route.path)
 
       if (routeMap.get(key)!.length > 1) {
-        health.duplicateRoutes.push({ path: route.path, method: route.method })
+        health.duplicateRoutes.push({ path: route.path, method: route.method, domain: route.domain })
       }
 
       // Count middleware usage
@@ -224,19 +284,18 @@ export async function testRoutes(options: {
 
   try {
     const router = await loadRouter()
-    const routes = router.routes || []
+    const routes = collectAllRoutes(router)
 
     let filteredRoutes = routes
 
-    // Filter by path pattern (safely escape regex metacharacters)
+    // Filter by path pattern using linear-time glob matcher
     if (options.filter) {
-      const pattern = escapeGlobToRegExp(options.filter)
-      filteredRoutes = routes.filter((route: any) => pattern.test(route.path))
+      filteredRoutes = routes.filter((route: any) => matchGlob(options.filter!, String(route.path || '')))
     }
 
     // Filter by method
     if (allowedMethods) {
-      filteredRoutes = filteredRoutes.filter((route: any) => allowedMethods.includes(route.method))
+      filteredRoutes = filteredRoutes.filter((route: any) => allowedMethods.includes(String(route.method || '').toUpperCase()))
     }
 
     if (filteredRoutes.length === 0) {
@@ -257,17 +316,19 @@ export async function testRoutes(options: {
     for (const route of filteredRoutes) {
       results.total++
 
-      // Skip routes with parameters for now (would need parameter generation)
-      if (route.path.includes('{') || /:[a-zA-Z_]/.test(route.path)) {
+      // Skip parameterized and wildcard routes
+      if (route.path.includes('{') || route.path.includes('*') || /(?:^|\/):[a-zA-Z_]/.test(route.path)) {
         results.skipped++
         logger.debug(`Skipping parameterized route: ${route.method} ${route.path}`)
         continue
       }
 
       try {
-        const url = `${baseUrl}${route.path}`
+        const url = new URL(route.path, baseUrl).toString()
+        const rawMethod = String(route.method || 'GET').toUpperCase()
+        const fetchMethod = (rawMethod === 'ANY' || rawMethod === 'ALL') ? 'GET' : rawMethod
         const response = await fetch(url, {
-          method: route.method,
+          method: fetchMethod,
           signal: AbortSignal.timeout(timeout),
         })
 
@@ -452,14 +513,13 @@ export async function validateRoutes(options: {
 
   try {
     const router = await loadRouter()
-    const routes = router.routes || []
+    const routes = collectAllRoutes(router)
 
     const issues = []
     const warnings = []
 
     // Check each route
     for (const route of routes) {
-      // Check for required properties
       if (!route.method) {
         issues.push(`Route missing method: ${route.path}`)
       }
@@ -472,39 +532,59 @@ export async function validateRoutes(options: {
         issues.push(`Route missing handler: ${route.method} ${route.path}`)
       }
 
-      // Validate path format
       if (route.path && !route.path.startsWith('/')) {
         issues.push(`Route path should start with '/': ${route.method} ${route.path}`)
       }
 
-      // Check for parameter syntax issues
-      if (route.path && route.path.includes('{')) {
-        const params = route.path.match(/\{[^}]+\}/g) || []
-        for (const param of params) {
-          if (!param.match(/^\{[a-z_]\w*(\?|:[^}]+)?\}$/i)) {
-            issues.push(`Invalid parameter syntax in ${route.method} ${route.path}: ${param}`)
+      // Check for balanced braces and valid parameter syntax (supporting regex quantifiers like `{id:[0-9]{1,5}}`)
+      if (route.path && (route.path.includes('{') || route.path.includes('}'))) {
+        let depth = 0
+        let start = -1
+        for (let i = 0; i < route.path.length; i++) {
+          const ch = route.path[i]
+          if (ch === '{') {
+            if (depth === 0)
+              start = i
+            depth++
           }
+          else if (ch === '}') {
+            depth--
+            if (depth < 0) {
+              issues.push(`Unmatched '}' in ${route.method} ${route.path}`)
+              break
+            }
+            if (depth === 0 && start !== -1) {
+              const token = route.path.slice(start + 1, i)
+              const colonIdx = token.indexOf(':')
+              const namePart = (colonIdx !== -1 ? token.slice(0, colonIdx) : token).replace(/\?$/, '')
+              if (!/^\*?[a-z_]\w*$/i.test(namePart)) {
+                issues.push(`Invalid parameter syntax in ${route.method} ${route.path}: {${token}}`)
+              }
+              start = -1
+            }
+          }
+        }
+        if (depth > 0) {
+          issues.push(`Unclosed '{' in ${route.method} ${route.path}`)
         }
       }
 
       // Strict mode validations
       if (options.strict) {
-        // Check for missing route names on important routes
         if (!route.name && !route.path.includes('{') && route.path !== '/') {
           warnings.push(`Consider adding a name to route: ${route.method} ${route.path}`)
         }
 
-        // Check for missing middleware on sensitive routes
         if (route.path.includes('/admin') && (!route.middleware || route.middleware.length === 0)) {
           warnings.push(`Admin route missing middleware: ${route.method} ${route.path}`)
         }
       }
     }
 
-    // Check for duplicate routes
+    // Check for duplicate routes (domain-scoped)
     const routeMap = new Map<string, number>()
     for (const route of routes) {
-      const key = `${route.method}:${route.path}`
+      const key = `${route.domain || '*'}:${route.method}:${route.path}`
       routeMap.set(key, (routeMap.get(key) || 0) + 1)
     }
 
@@ -514,7 +594,6 @@ export async function validateRoutes(options: {
       }
     }
 
-    // Display results
     if (issues.length === 0 && warnings.length === 0) {
       logger.success('✅ All route definitions are valid')
       return
@@ -538,7 +617,7 @@ export async function validateRoutes(options: {
       logger.info('🔧 Auto-fixing is not yet implemented')
     }
 
-    if (issues.length > 0) {
+    if (issues.length > 0 || (options.strict && warnings.length > 0)) {
       process.exit(1)
     }
   }

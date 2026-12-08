@@ -69,17 +69,11 @@ export async function displayRoutes(options: RouteListOptions): Promise<void> {
       filteredRoutes = filteredRoutes.filter((route: any) => isVendorRoute(route))
     }
 
-    // Display route table
-    console.log(chalk.bold('\nRoutes:'))
-    console.log(chalk.dim('+-----------------+-------------------------+------------------+----------------+'))
-    console.log(chalk.dim('| ') + chalk.bold('Method') + chalk.dim('          | ') + chalk.bold('URI') + chalk.dim('                     | ') + chalk.bold('Name') + chalk.dim('             | ') + chalk.bold('Handler') + chalk.dim('         |'))
-    console.log(chalk.dim('+-----------------+-------------------------+------------------+----------------+'))
+    const formatConstraints = (constraints: unknown): string => {
+      return JSON.stringify(constraints, (_k, v) => (v instanceof RegExp ? v.toString() : v))
+    }
 
-    filteredRoutes.forEach((route: any) => {
-      const method = padString(route.method, 15)
-      const path = padString(route.path, 23)
-      const name = padString(route.name || '', 16)
-
+    const rows = filteredRoutes.map((route: any) => {
       let handler: string
       if (typeof route.handler === 'string') {
         handler = route.handler
@@ -90,35 +84,65 @@ export async function displayRoutes(options: RouteListOptions): Promise<void> {
       else {
         handler = 'Class Handler'
       }
+      return {
+        route,
+        method: String(route.method || ''),
+        path: String(route.path || ''),
+        name: String(route.name || ''),
+        handler,
+      }
+    })
 
-      handler = padString(handler, 14)
+    // Dynamic column widths based on actual content (no hard 23-char URI truncation!)
+    const methodW = Math.max(8, ...rows.map((r: any) => r.method.length))
+    const pathW = Math.min(80, Math.max(12, ...rows.map((r: any) => r.path.length)))
+    const nameW = Math.min(40, Math.max(8, ...rows.map((r: any) => r.name.length)))
+    const handlerW = Math.min(40, Math.max(10, ...rows.map((r: any) => r.handler.length)))
 
-      console.log(chalk.dim('| ')
-        + getMethodColor(route.method)(method) + chalk.dim(' | ')
-        + chalk.green(path) + chalk.dim(' | ')
-        + chalk.yellow(name) + chalk.dim(' | ')
-        + chalk.blue(handler) + chalk.dim(' |'))
+    const sep = `+${'-'.repeat(methodW + 2)}+${'-'.repeat(pathW + 2)}+${'-'.repeat(nameW + 2)}+${'-'.repeat(handlerW + 2)}+`
 
-      // Show middleware if verbose/extraVerbose flag is set
+    console.log(chalk.bold('\nRoutes:'))
+    console.log(chalk.dim(sep))
+    console.log(
+      chalk.dim('| ') + chalk.bold(padString('Method', methodW))
+      + chalk.dim(' | ') + chalk.bold(padString('URI', pathW))
+      + chalk.dim(' | ') + chalk.bold(padString('Name', nameW))
+      + chalk.dim(' | ') + chalk.bold(padString('Handler', handlerW))
+      + chalk.dim(' |'),
+    )
+    console.log(chalk.dim(sep))
+
+    rows.forEach((row: any) => {
+      const { route, method, name, handler } = row
+      const uri = row.path
+      console.log(
+        chalk.dim('| ') + getMethodColor(method)(padString(method, methodW))
+        + chalk.dim(' | ') + chalk.green(padString(uri, pathW))
+        + chalk.dim(' | ') + chalk.yellow(padString(name, nameW))
+        + chalk.dim(' | ') + chalk.blue(padString(handler, handlerW))
+        + chalk.dim(' |'),
+      )
+
       if ((options.verbose || options.extraVerbose) && route.middleware && route.middleware.length > 0) {
-        console.log(chalk.dim('|                 | ') + chalk.dim('Middleware: ')
-          + route.middleware.map((m: any) => typeof m === 'string' ? m : m.name || 'Anonymous').join(', ')
-          + chalk.dim('                                           |'))
+        const mwNames = route.middleware
+          .map((m: any) => typeof m === 'string' ? m : (m?.name || m?.constructor?.name || 'Anonymous'))
+          .join(', ')
+        console.log(chalk.dim(`| ${' '.repeat(methodW)} | Middleware: ${mwNames}`))
       }
 
       if (options.extraVerbose) {
         const meta = [
           route.domain ? `Domain: ${route.domain}` : null,
           route.type ? `Type: ${route.type}` : null,
-          route.constraints ? `Constraints: ${JSON.stringify(route.constraints)}` : null,
+          route.constraints ? `Constraints: ${formatConstraints(route.constraints)}` : null,
         ].filter(Boolean)
         if (meta.length > 0) {
-          console.log(chalk.dim(`|                 | ${meta.join(' | ')}`))
+          console.log(chalk.dim(`| ${' '.repeat(methodW)} | ${meta.join(' | ')}`))
         }
       }
     })
 
-    console.log(chalk.dim('+-----------------+-------------------------+------------------+----------------+'))
+    console.log(chalk.dim(sep))
     console.log(`\nShowing ${filteredRoutes.length} routes`)
   }
   catch (error: any) {
@@ -180,7 +204,7 @@ export async function generateRouteTypes(outputPath: string): Promise<void> {
  */
 export type RouteName = ${uniqueRouteNames.length > 0
   ? uniqueRouteNames.map(name => JSON.stringify(name)).join(' | ')
-  : 'string'}
+  : 'never'}
 
 /**
  * Object type with route names as keys and string (for path generation) as values
@@ -222,10 +246,10 @@ export function isValidRouteName(name: string): name is RouteName {
 /**
  * Watch for changes in the routes directory and regenerate types
  */
-export async function watchRoutesDirectory(outputPath: string): Promise<void> {
+export async function watchRoutesDirectory(outputPath: string, signal?: AbortSignal): Promise<void> {
   const routesPath = path.join(process.cwd(), 'routes')
+  const resolvedOutput = path.resolve(outputPath)
 
-  // Check if routes directory exists
   try {
     await fs.access(routesPath)
   }
@@ -234,32 +258,39 @@ export async function watchRoutesDirectory(outputPath: string): Promise<void> {
     process.exit(1)
   }
 
-  // Initial generation
   await generateRouteTypes(outputPath)
-  console.log(chalk.green(`✨ Route types generated at ${outputPath}`))
   console.log(chalk.blue(`Watching for changes in ${routesPath}...`))
 
-  // Setup file watcher
   let timeoutId: ReturnType<typeof setTimeout> | null = null
-  const watcher = fs.watch(routesPath, { recursive: true })
+  try {
+    const watcher = fs.watch(routesPath, { recursive: true, signal })
+    for await (const event of watcher) {
+      if (event.filename && path.resolve(routesPath, event.filename) === resolvedOutput) {
+        continue
+      }
+      if (timeoutId) {
+        clearTimeout(timeoutId)
+      }
 
-  for await (const _event of watcher) {
-    // Debounce to avoid multiple regenerations when multiple files change
-    if (timeoutId) {
-      clearTimeout(timeoutId)
+      timeoutId = setTimeout(async () => {
+        console.log(chalk.yellow(`Changes detected in routes directory. Regenerating types...`))
+        try {
+          await generateRouteTypes(outputPath)
+        }
+        catch (error: any) {
+          console.error(chalk.red(`Error regenerating types: ${error.message}`))
+        }
+        timeoutId = null
+      }, 500)
     }
-
-    timeoutId = setTimeout(async () => {
-      console.log(chalk.yellow(`Changes detected in routes directory. Regenerating types...`))
-      try {
-        await generateRouteTypes(outputPath)
-        console.log(chalk.green(`✨ Route types regenerated at ${outputPath}`))
-      }
-      catch (error: any) {
-        console.error(chalk.red(`Error regenerating types: ${error.message}`))
-      }
-      timeoutId = null
-    }, 500)
+  }
+  catch (err: any) {
+    if (err?.name !== 'AbortError')
+      throw err
+  }
+  finally {
+    if (timeoutId)
+      clearTimeout(timeoutId)
   }
 }
 

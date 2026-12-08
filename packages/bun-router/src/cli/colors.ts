@@ -1,5 +1,8 @@
+import process from 'node:process'
+
 /**
- * Simple color utility for CLI output without external dependencies
+ * Simple color utility for CLI output without external dependencies.
+ * Respects `NO_COLOR`, `FORCE_COLOR`, and `process.stdout.isTTY`.
  */
 
 const colors = {
@@ -15,17 +18,34 @@ const colors = {
   gray: '\x1B[90m',
 }
 
+export function supportsColor(): boolean {
+  const env = process.env
+  if (env.NO_COLOR !== undefined && env.NO_COLOR !== '') {
+    return false
+  }
+  if (env.FORCE_COLOR !== undefined) {
+    return env.FORCE_COLOR !== '0' && env.FORCE_COLOR.toLowerCase() !== 'false'
+  }
+  return Boolean(process.stdout?.isTTY)
+}
+
+function wrap(code: string, text: string): string {
+  return supportsColor() ? `${code}${text}${colors.reset}` : text
+}
+
 export const chalk = {
-  red: (text: string) => `${colors.red}${text}${colors.reset}`,
-  green: (text: string) => `${colors.green}${text}${colors.reset}`,
-  yellow: (text: string) => `${colors.yellow}${text}${colors.reset}`,
-  blue: (text: string) => `${colors.blue}${text}${colors.reset}`,
-  cyan: (text: string) => `${colors.cyan}${text}${colors.reset}`,
-  white: (text: string) => `${colors.white}${text}${colors.reset}`,
-  gray: (text: string) => `${colors.gray}${text}${colors.reset}`,
-  bold: (text: string) => `${colors.bold}${text}${colors.reset}`,
-  dim: (text: string) => `${colors.dim}${text}${colors.reset}`,
+  red: (text: string): string => wrap(colors.red, text),
+  green: (text: string): string => wrap(colors.green, text),
+  yellow: (text: string): string => wrap(colors.yellow, text),
+  blue: (text: string): string => wrap(colors.blue, text),
+  cyan: (text: string): string => wrap(colors.cyan, text),
+  white: (text: string): string => wrap(colors.white, text),
+  gray: (text: string): string => wrap(colors.gray, text),
+  bold: (text: string): string => wrap(colors.bold, text),
+  dim: (text: string): string => wrap(colors.dim, text),
   hex: (color: string) => (text: string): string => {
+    if (!supportsColor())
+      return text
     const clean = color.replace(/^#/, '')
     const full = clean.length === 3
       ? clean.split('').map(c => c + c).join('')

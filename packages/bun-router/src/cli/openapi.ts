@@ -8,12 +8,39 @@ const VALID_OPENAPI_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 
 const ALL_OPENAPI_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head']
 
 /**
- * Normalize Bun Router path syntax (:id, {id:[0-9]+}, {id?}) to valid OpenAPI 3.0 `{id}` templates
+ * Normalize Bun Router path syntax (:id, {id:[0-9]{1,5}}, {id?}) to valid OpenAPI 3.0 `{id}` templates.
+ * Handles nested quantifier braces like `{id:[0-9]{1,5}}` and preserves Google-style RPC verbs like `/users:export`.
  */
 export function normalizeOpenAPIPath(routePath: string): string {
-  return routePath
-    .replace(/\{([^}:?]+)(?:\?)?(?::[^}]+)?\}/g, '{$1}')
-    .replace(/:([a-zA-Z_]\w*)(?:\?)?/g, '{$1}')
+  // 1. Balanced-brace pass for `{name}`, `{name?}`, `{name:[0-9]{1,5}}`
+  let result = ''
+  let i = 0
+  while (i < routePath.length) {
+    if (routePath[i] === '{') {
+      let depth = 1
+      let j = i + 1
+      while (j < routePath.length && depth > 0) {
+        if (routePath[j] === '{')
+          depth++
+        else if (routePath[j] === '}')
+          depth--
+        j++
+      }
+      if (depth === 0) {
+        const inner = routePath.slice(i + 1, j - 1)
+        const colonIdx = inner.indexOf(':')
+        const rawName = (colonIdx !== -1 ? inner.slice(0, colonIdx) : inner).replace(/\?$/, '').trim()
+        result += rawName ? `{${rawName}}` : routePath.slice(i, j)
+        i = j
+        continue
+      }
+    }
+    result += routePath[i]
+    i++
+  }
+
+  // 2. Only convert `:param` when preceded by start-of-string or `/` (preserves `/users:export`)
+  return result.replace(/(^|\/):([a-zA-Z_]\w*)(?:\?)?(?=\/|$)/g, '$1{$2}')
 }
 
 const KNOWN_SECURITY_SCHEMES: Record<string, any> = {
@@ -40,6 +67,7 @@ export interface OpenAPIOptions {
   output?: string
   title?: string
   version?: string
+  apiVersion?: string
   description?: string
   basePath?: string
   servers?: string
@@ -59,7 +87,7 @@ export function buildOpenAPIDocument(routes: any[], options: OpenAPIOptions = {}
     openapi: '3.0.3',
     info: {
       title: options.title || 'API Documentation',
-      version: options.version || '1.0.0',
+      version: options.apiVersion || (typeof options.version === 'string' ? options.version : '1.0.0'),
       description: options.description || 'Generated API documentation',
     },
     servers: generateServers(options),
@@ -109,12 +137,16 @@ export function buildOpenAPIDocument(routes: any[], options: OpenAPIOptions = {}
         ? route.name
         : generateOperationId(method, normalizedPath)
 
+      const securityItems = (options.security !== false && route.middleware)
+        ? extractSecurityFromMiddleware(route.middleware)
+        : []
+
       const operation: any = {
         summary: route.summary || `${method.toUpperCase()} ${normalizedPath}`,
         description: route.description || '',
         operationId: makeUniqueOperationId(baseOpId),
         parameters: generateParameters({ ...route, path: normalizedPath, originalPath: route.path }),
-        responses: generateResponses(route),
+        responses: generateResponses(route, securityItems.length > 0),
       }
 
       if (tag) {
@@ -125,17 +157,14 @@ export function buildOpenAPIDocument(routes: any[], options: OpenAPIOptions = {}
         operation.requestBody = generateRequestBody(route)
       }
 
-      if (options.security !== false && route.middleware) {
-        const securityItems = extractSecurityFromMiddleware(route.middleware)
-        if (securityItems.length > 0) {
-          operation.security = securityItems
-          for (const item of securityItems) {
-            for (const schemeName of Object.keys(item)) {
-              if (!openapi.components.securitySchemes[schemeName]) {
-                openapi.components.securitySchemes[schemeName] = KNOWN_SECURITY_SCHEMES[schemeName] || {
-                  type: 'http',
-                  scheme: 'bearer',
-                }
+      if (securityItems.length > 0) {
+        operation.security = securityItems
+        for (const item of securityItems) {
+          for (const schemeName of Object.keys(item)) {
+            if (!openapi.components.securitySchemes[schemeName]) {
+              openapi.components.securitySchemes[schemeName] = KNOWN_SECURITY_SCHEMES[schemeName] || {
+                type: 'http',
+                scheme: 'bearer',
               }
             }
           }
@@ -205,9 +234,9 @@ export async function generateOpenAPISpec(options: OpenAPIOptions): Promise<void
 function generateServers(options: OpenAPIOptions): any[] {
   const servers = []
 
-  // Add servers from options
+  // Add servers from options (filter out empty segments from trailing commas)
   if (options.servers) {
-    const serverUrls = options.servers.split(',').map((url: string) => url.trim())
+    const serverUrls = options.servers.split(',').map((url: string) => url.trim()).filter(Boolean)
     for (const url of serverUrls) {
       servers.push({
         url,
@@ -334,7 +363,7 @@ function mapSchemaType(schema: any): any {
 /**
  * Generate responses object for OpenAPI
  */
-function generateResponses(route: any): any {
+function generateResponses(route: any, hasSecurity: boolean = false): any {
   const responses: any = {
     200: {
       description: 'Successful response',
@@ -346,7 +375,6 @@ function generateResponses(route: any): any {
     },
   }
 
-  // Add common error responses
   responses['400'] = {
     description: 'Bad request',
     content: {
@@ -361,18 +389,21 @@ function generateResponses(route: any): any {
     },
   }
 
-  responses['401'] = {
-    description: 'Unauthorized',
-    content: {
-      'application/json': {
-        schema: {
-          type: 'object',
-          properties: {
-            error: { type: 'string' },
+  // Only emit 401 Unauthorized on routes that actually require authentication
+  if (hasSecurity) {
+    responses['401'] = {
+      description: 'Unauthorized',
+      content: {
+        'application/json': {
+          schema: {
+            type: 'object',
+            properties: {
+              error: { type: 'string' },
+            },
           },
         },
       },
-    },
+    }
   }
 
   responses['404'] = {
@@ -448,25 +479,36 @@ function generateRequestBody(route: any): any {
  * Extract security requirements from middleware
  */
 function extractSecurityFromMiddleware(middleware: any[]): any[] {
-  const securityItems = []
+  const securityItems: any[] = []
+  const seen = new Set<string>()
 
-  // Check for common auth middleware like jwt, oauth, apiKey, etc.
+  const addScheme = (schemeName: string): void => {
+    if (!seen.has(schemeName)) {
+      seen.add(schemeName)
+      securityItems.push({ [schemeName]: [] })
+    }
+  }
+
   for (const mw of middleware) {
-    const name = typeof mw === 'string' ? mw : mw.name
+    const rawName = typeof mw === 'string'
+      ? mw
+      : (typeof mw === 'function' ? mw.name : mw?.constructor?.name)
+    if (!rawName)
+      continue
 
-    if (name && name.toLowerCase().includes('auth')) {
-      // Add security scheme based on middleware type
-      if (name.toLowerCase().includes('jwt')) {
-        securityItems.push({ BearerAuth: [] })
+    const lower = rawName.toLowerCase()
+    if (lower.includes('auth') || lower.includes('jwt') || lower.includes('bearer') || lower.includes('apikey')) {
+      if (lower.includes('jwt') || lower.includes('bearer')) {
+        addScheme('BearerAuth')
       }
-      else if (name.toLowerCase().includes('apikey')) {
-        securityItems.push({ ApiKeyAuth: [] })
+      else if (lower.includes('apikey') || lower.includes('api_key')) {
+        addScheme('ApiKeyAuth')
       }
-      else if (name.toLowerCase().includes('basic')) {
-        securityItems.push({ BasicAuth: [] })
+      else if (lower.includes('basic')) {
+        addScheme('BasicAuth')
       }
       else {
-        securityItems.push({ [name]: [] })
+        addScheme(rawName === 'Auth' ? 'BearerAuth' : rawName)
       }
     }
   }

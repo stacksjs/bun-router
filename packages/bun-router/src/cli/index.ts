@@ -5,6 +5,7 @@ import type { GenerateRouteTypesOptions, RouteListOptions } from './routes'
 import process from 'node:process'
 import { CLI } from '@stacksjs/clapp'
 import { version } from '../../package.json'
+import { generateApiDocs } from '../docs'
 import { generateMiddlewareMap, generateMiddlewareTypes, watchDirectoryForMiddleware, watchMiddlewareDirectory } from './middleware'
 import { generateOpenAPISpec } from './openapi'
 import { generateRouterTypes, watchRouterFiles } from './router'
@@ -39,13 +40,14 @@ export function createCLI(): CLI {
 function registerRouteCommands(cli: CLI): void {
   cli
     .command('route:list', 'List all registered routes')
-    .option('-v, --verbose', 'Show detailed information including middleware')
-    .option('-vv, --extra-verbose', 'Show very detailed information')
+    .option('--verbose', 'Show detailed information including middleware')
+    .option('-V, --extra-verbose', 'Show very detailed information')
     .option('--path <path>', 'Filter routes by path prefix')
     .option('--except-vendor', 'Exclude vendor routes')
     .option('--only-vendor', 'Show only vendor routes')
     .example('router route:list')
-    .example('router route:list -v')
+    .example('router route:list --verbose')
+    .example('router route:list -V')
     .example('router route:list --path=/api')
     .action(async (options: RouteListOptions) => {
       try {
@@ -172,7 +174,7 @@ function registerOpenAPICommands(cli: CLI): void {
     .command('openapi', 'Generate OpenAPI specification for API routes')
     .option('--output <file>', 'Output file path', { default: 'openapi.json' })
     .option('--title <title>', 'API title', { default: 'API Documentation' })
-    .option('--version <version>', 'API version', { default: '1.0.0' })
+    .option('--api-version <version>', 'API specification version', { default: '1.0.0' })
     .option('--description <description>', 'API description')
     .option('--base-path <path>', 'Base API path', { default: '/' })
     .option('--servers <urls>', 'Comma-separated list of server URLs')
@@ -180,7 +182,7 @@ function registerOpenAPICommands(cli: CLI): void {
     .option('--security', 'Include security schemes if available', { default: true })
     .example('router openapi')
     .example('router openapi --output api-spec.json')
-    .example('router openapi --title "My API" --version 2.0')
+    .example('router openapi --title "My API" --api-version 2.0')
     .example('router openapi --servers http://localhost:3000,https://api.example.com')
     .action(async (options: OpenAPIOptions) => {
       try {
@@ -188,6 +190,24 @@ function registerOpenAPICommands(cli: CLI): void {
       }
       catch (error: any) {
         console.error(`Failed to generate OpenAPI specification: ${error.message}`)
+        process.exit(1)
+      }
+    })
+
+  cli
+    .command('docs', 'Generate Markdown API reference documentation')
+    .option('--output <file>', 'Output Markdown file path', { default: 'api-reference.md' })
+    .option('--group-by <mode>', 'Group routes by path, method, or tag', { default: 'path' })
+    .option('--include-examples', 'Include request/response examples', { default: true })
+    .option('--verbose', 'Enable verbose logging')
+    .example('router docs')
+    .example('router docs --output docs/api.md --group-by tag')
+    .action(async (options: { output?: string, groupBy?: 'path' | 'method' | 'tag', includeExamples?: boolean, verbose?: boolean }) => {
+      try {
+        await generateApiDocs(options)
+      }
+      catch (error: any) {
+        console.error(`Failed to generate API docs: ${error.message}`)
         process.exit(1)
       }
     })

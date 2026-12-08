@@ -1,9 +1,15 @@
+#!/usr/bin/env bun
 /**
- * This file is a simple entry point to the CLI implementation.
- * The actual CLI code is now modularized in src/cli/ directory.
+ * CLI entrypoint for `@stacksjs/bun-router`.
+ * Delegates to the modular CLI implementation in `src/cli/`.
  */
+import process from 'node:process'
 import { createCLI } from '../src/cli/index'
 
-// Create and run the CLI
-const cli = createCLI()
-cli.parse()
+if (import.meta.main) {
+  const cli = createCLI()
+  Promise.resolve(cli.parse()).catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exit(1)
+  })
+}

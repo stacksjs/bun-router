@@ -1,15 +1,16 @@
-import { dirname, join, resolve, sep } from 'node:path'
 import fs from 'node:fs/promises'
+import { dirname, join, resolve, sep } from 'node:path'
 import process from 'node:process'
+import { pathToFileURL } from 'node:url'
 
-interface DocsOptions {
+export interface DocsOptions {
   verbose?: boolean
   output?: string
   groupBy?: 'path' | 'method' | 'tag'
   includeExamples?: boolean
 }
 
-interface RouteDoc {
+export interface RouteDoc {
   path: string
   method: string
   description?: string
@@ -31,25 +32,68 @@ function escapeMarkdownCell(value: string): string {
   return String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
 }
 
-/**
- * Extracts route parameters from a path
- * @example "/users/{id}" -> { id: "string" }
- * @example "/users/:id" -> { id: "string" }
- */
-export function extractRouteParams(path: string): { [key: string]: string } {
-  const params: { [key: string]: string } = {}
-  const braceMatches = path.match(/\{([^}]+)\}/g)
+function slugifyAnchor(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '') || 'section'
+}
 
-  if (braceMatches) {
-    braceMatches.forEach((match) => {
-      const param = match.slice(1, -1)
-      const [rawName, type] = param.split(':')
-      const name = rawName.replace(/\?$/, '')
-      params[name] = type || 'string'
-    })
+function makeCodeFence(content: string): string {
+  let maxRun = 0
+  let current = 0
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === '`') {
+      current++
+      if (current > maxRun)
+        maxRun = current
+    }
+    else {
+      current = 0
+    }
+  }
+  return '`'.repeat(Math.max(3, maxRun + 1))
+}
+
+/**
+ * Extracts route parameters from a path (supporting nested braces like `{id:[0-9]{1,5}}` and `:id`)
+ */
+export function extractRouteParams(routePath: string): { [key: string]: string } {
+  const params: { [key: string]: string } = {}
+
+  let withoutBraces = ''
+  let i = 0
+  while (i < routePath.length) {
+    if (routePath[i] === '{') {
+      let depth = 1
+      let j = i + 1
+      while (j < routePath.length && depth > 0) {
+        if (routePath[j] === '{')
+          depth++
+        else if (routePath[j] === '}')
+          depth--
+        j++
+      }
+      if (depth === 0) {
+        const inner = routePath.slice(i + 1, j - 1)
+        const colonIdx = inner.indexOf(':')
+        const rawName = colonIdx !== -1 ? inner.slice(0, colonIdx) : inner
+        const type = colonIdx !== -1 ? inner.slice(colonIdx + 1) : 'string'
+        const name = rawName.replace(/^\*/, '').replace(/\?$/, '').trim()
+        if (name) {
+          params[name] = type || 'string'
+        }
+        i = j
+        continue
+      }
+    }
+    withoutBraces += routePath[i]
+    i++
   }
 
-  const withoutBraces = path.replace(/\{[^}]+\}/g, '')
   const colonMatches = withoutBraces.matchAll(/(?:^|\/):([a-zA-Z_]\w*)/g)
   for (const match of colonMatches) {
     const name = match[1]
@@ -62,21 +106,54 @@ export function extractRouteParams(path: string): { [key: string]: string } {
 }
 
 /**
+ * Pick the JSDoc block most relevant to the exported action handler (skipping file headers/licenses).
+ */
+function selectHandlerJSDocBlock(source: string): string | null {
+  const blocks: Array<{ start: number, end: number, content: string }> = []
+  let searchFrom = 0
+  while (searchFrom < source.length) {
+    const startIdx = source.indexOf('/**', searchFrom)
+    if (startIdx === -1)
+      break
+    const endIdx = source.indexOf('*/', startIdx + 3)
+    if (endIdx === -1)
+      break
+    blocks.push({ start: startIdx, end: endIdx + 2, content: source.slice(startIdx + 3, endIdx) })
+    searchFrom = endIdx + 2
+  }
+
+  if (blocks.length === 0)
+    return null
+
+  // Prefer the JSDoc block immediately preceding an `export` declaration
+  for (const block of blocks) {
+    const after = source.slice(block.end).trimStart()
+    if (/^export\s+(?:default|async\s+function|function|const|class)\b/.test(after)) {
+      return block.content
+    }
+  }
+
+  // Fallback to first block containing `@` API tags, or the very first block
+  const withTags = blocks.find(b => /@(?:description|param|response|example|tags?|security|deprecated)\b/.test(b.content))
+  return (withTags ?? blocks[0])!.content
+}
+
+/**
  * Linear-time JSDoc block parser (no super-linear regex backtracking).
- * Strips leading `*` markers, supports multi-line tags, and flushes standalone request examples.
+ * Skips file-header license comments when a handler JSDoc exists, preserves untagged leading
+ * descriptions, strips leading `*` markers, supports multi-line tags, and flushes examples.
  */
 export function parseActionJSDoc(source: string): Partial<RouteDoc> {
-  const startIdx = source.indexOf('/**')
-  if (startIdx === -1)
-    return {}
-  const endIdx = source.indexOf('*/', startIdx + 3)
-  if (endIdx === -1)
+  const blockContent = selectHandlerJSDocBlock(source)
+  if (blockContent === null)
     return {}
 
-  const rawLines = source.slice(startIdx + 3, endIdx).split(/\r?\n/)
+  const rawLines = blockContent.split(/\r?\n/)
   const lines = rawLines.map(line => line.replace(/^\s*\*\s?/, ''))
 
   let description = ''
+  const leadingDescription: string[] = []
+  let seenTag = false
   const params: { [key: string]: string } = {}
   const query: { [key: string]: string } = {}
   const body: { [key: string]: string } = {}
@@ -107,8 +184,14 @@ export function parseActionJSDoc(source: string): Partial<RouteDoc> {
 
   for (; i < lines.length; i++) {
     const trimmed = lines[i].trim()
-    if (!trimmed.startsWith('@'))
+    if (!trimmed.startsWith('@')) {
+      if (!seenTag && trimmed) {
+        leadingDescription.push(trimmed)
+      }
       continue
+    }
+
+    seenTag = true
 
     if (trimmed.startsWith('@deprecated')) {
       deprecated = true
@@ -160,7 +243,6 @@ export function parseActionJSDoc(source: string): Partial<RouteDoc> {
     const exMatch = /^@example\s+(request|response)\b/.exec(trimmed)
     if (exMatch) {
       const exType = exMatch[1]
-      // Advance to opening ``` fence
       let j = i + 1
       while (j < lines.length && lines[j].trim() === '') j++
       if (j < lines.length && lines[j].trim().startsWith('```')) {
@@ -188,8 +270,10 @@ export function parseActionJSDoc(source: string): Partial<RouteDoc> {
 
   flushExample()
 
+  const finalDescription = description || leadingDescription.join(' ').trim()
+
   return {
-    ...(description ? { description } : {}),
+    ...(finalDescription ? { description: finalDescription } : {}),
     ...(Object.keys(params).length > 0 ? { params } : {}),
     ...(Object.keys(query).length > 0 ? { query } : {}),
     ...(Object.keys(body).length > 0 ? { body } : {}),
@@ -202,26 +286,41 @@ export function parseActionJSDoc(source: string): Partial<RouteDoc> {
 }
 
 /**
- * Attempts to load JSDoc comments from an action handler file (with canonical path containment)
+ * Attempts to load JSDoc comments from an action handler file (with realpath symlink containment)
  */
 async function loadActionDocs(handlerPath: string): Promise<Partial<RouteDoc>> {
   try {
     const actionsRoot = resolve(process.cwd(), 'src/actions')
+    let rootReal: string
+    try {
+      rootReal = await fs.realpath(actionsRoot)
+    }
+    catch {
+      return {}
+    }
+
     const normalized = handlerPath.replace(/\.ts$/, '')
     const candidates = [
-      resolve(actionsRoot, `${normalized}.ts`),
-      resolve(actionsRoot, `${normalized.replace(/\//g, '_').toLowerCase()}.ts`),
+      resolve(rootReal, `${normalized}.ts`),
+      resolve(rootReal, `${normalized.replace(/\//g, '_').toLowerCase()}.ts`),
     ]
 
     for (const candidate of candidates) {
-      if (!candidate.startsWith(actionsRoot + sep)) {
+      if (!candidate.startsWith(rootReal + sep)) {
         continue
       }
-      const file = Bun.file(candidate)
-      if (await file.exists()) {
-        const source = await file.text()
-        return parseActionJSDoc(source)
+      let candidateReal: string
+      try {
+        candidateReal = await fs.realpath(candidate)
       }
+      catch {
+        continue
+      }
+      if (!candidateReal.startsWith(rootReal + sep)) {
+        continue
+      }
+      const source = await fs.readFile(candidateReal, 'utf-8')
+      return parseActionJSDoc(source)
     }
 
     return {}
@@ -235,15 +334,12 @@ async function loadActionDocs(handlerPath: string): Promise<Partial<RouteDoc>> {
 }
 
 /**
- * Generates markdown documentation for routes
+ * Generates valid Markdown documentation for routes (valid JSON fences, dynamic fence length, slugified ToC)
  */
-function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
+export function generateMarkdown(routes: RouteDoc[], options: DocsOptions = {}): string {
   let markdown = '# API Reference\n\n'
-
-  // Add table of contents
   markdown += '## Table of Contents\n\n'
 
-  // Group routes based on option
   const groupedRoutes = routes.reduce((groups: { [key: string]: RouteDoc[] }, route) => {
     let key: string
     switch (options.groupBy) {
@@ -270,17 +366,19 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
     return groups
   }, {})
 
-  // Add ToC entries
-  for (const group of Object.keys(groupedRoutes).sort()) {
-    markdown += `- [${group.charAt(0).toUpperCase() + group.slice(1)}](#${group.toLowerCase()})\n`
+  const sortedGroups = Object.entries(groupedRoutes).sort(([a], [b]) => a.localeCompare(b))
+
+  for (const [group] of sortedGroups) {
+    const label = group.charAt(0).toUpperCase() + group.slice(1)
+    markdown += `- [${label}](#${slugifyAnchor(label)})\n`
   }
   markdown += '\n'
 
-  // Generate markdown for each group
-  for (const [group, routes] of Object.entries(groupedRoutes).sort()) {
-    markdown += `## ${group.charAt(0).toUpperCase() + group.slice(1)}\n\n`
+  for (const [group, groupRoutes] of sortedGroups) {
+    const label = group.charAt(0).toUpperCase() + group.slice(1)
+    markdown += `## ${label}\n\n`
 
-    for (const route of routes) {
+    for (const route of groupRoutes) {
       const methodBadge = `![${route.method}](https://img.shields.io/badge/-${route.method}-${getMethodColor(route.method)})`
       markdown += `### ${methodBadge} ${route.path}\n\n`
 
@@ -354,10 +452,12 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
           if (index > 0)
             markdown += '\n'
           if (example.request) {
-            markdown += `\`\`\`json\n# Request\n${example.request}\n\`\`\`\n\n`
+            const fence = makeCodeFence(example.request)
+            markdown += `Request:\n\n${fence}json\n${example.request}\n${fence}\n\n`
           }
           if (example.response) {
-            markdown += `\`\`\`json\n# Response\n${example.response}\n\`\`\`\n\n`
+            const fence = makeCodeFence(example.response)
+            markdown += `Response:\n\n${fence}json\n${example.response}\n${fence}\n\n`
           }
         })
       }
@@ -369,24 +469,65 @@ function generateMarkdown(routes: RouteDoc[], options: DocsOptions): string {
   return markdown
 }
 
-/**
- * Get badge color for HTTP method
- */
 function getMethodColor(method: string): string {
   const colors: Record<string, string> = {
-    GET: '32CD32', // green
-    POST: '4169E1', // blue
-    PUT: 'FF8C00', // orange
-    PATCH: 'BA55D3', // purple
-    DELETE: 'DC143C', // red
-    OPTIONS: '808080', // gray
-    HEAD: '808080', // gray
+    GET: '32CD32',
+    POST: '4169E1',
+    PUT: 'FF8C00',
+    PATCH: 'BA55D3',
+    DELETE: 'DC143C',
+    OPTIONS: '808080',
+    HEAD: '808080',
   }
   return colors[method] || '808080'
 }
 
+function extractRouteDefinitionsFromModule(mod: any): any[] {
+  const candidate = mod?.router ?? mod?.default
+  if (!candidate)
+    return []
+  if (Array.isArray(candidate))
+    return candidate
+  // Standard `Router` instance with `.routes` array (and optional `.domains`)
+  if (Array.isArray(candidate.routes)) {
+    const list = [...candidate.routes]
+    if (candidate.domains && typeof candidate.domains === 'object') {
+      for (const domainRoutes of Object.values(candidate.domains)) {
+        if (Array.isArray(domainRoutes)) {
+          list.push(...domainRoutes)
+        }
+      }
+    }
+    return list
+  }
+  if (typeof candidate.path === 'string' && typeof candidate.method === 'string') {
+    return [candidate]
+  }
+  return []
+}
+
+async function importRouteFileIfExists(filePath: string, verbose: boolean): Promise<any[]> {
+  try {
+    await fs.access(filePath)
+  }
+  catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      if (verbose) {
+        console.warn(`Route file not found: ${filePath}`)
+      }
+      return []
+    }
+    throw err
+  }
+
+  // Rethrow real syntax/runtime errors from existing route files instead of silently swallowing them
+  const mod = await import(`${pathToFileURL(filePath).href}?t=${Date.now()}`)
+  return extractRouteDefinitionsFromModule(mod)
+}
+
 /**
- * Generates API documentation from route definitions
+ * Generates API documentation from route definitions (`routes/index.ts`, `routes/api.ts`, `routes/web.ts`).
+ * Supports both `Router` instances and plain route definition arrays.
  */
 export async function generateApiDocs(options: DocsOptions = {}): Promise<void> {
   const {
@@ -397,79 +538,47 @@ export async function generateApiDocs(options: DocsOptions = {}): Promise<void> 
   } = options
 
   try {
-    // Load API routes
-    const apiPath = join(process.cwd(), 'routes/api.ts')
-    const webPath = join(process.cwd(), 'routes/web.ts')
+    const candidateFiles = [
+      join(process.cwd(), 'routes/index.ts'),
+      join(process.cwd(), 'routes/api.ts'),
+      join(process.cwd(), 'routes/web.ts'),
+    ]
 
     const routes: RouteDoc[] = []
+    const seenKeys = new Set<string>()
 
-    // Process API routes
-    try {
-      const apiRoutes = await import(apiPath)
-      if (apiRoutes.default) {
-        const routeDefs = Array.isArray(apiRoutes.default) ? apiRoutes.default : [apiRoutes.default]
-        for (const route of routeDefs) {
-          const routeDoc: RouteDoc = {
-            path: route.path,
-            method: route.method,
-            middleware: Array.isArray(route.middleware)
-              ? route.middleware.map((m: string | ((_request: Request) => Promise<Request | Response>)) =>
-                  typeof m === 'string' ? m : 'function',
-                )
-              : undefined,
-            params: extractRouteParams(route.path),
-          }
+    for (const filePath of candidateFiles) {
+      const routeDefs = await importRouteFileIfExists(filePath, verbose)
+      for (const route of routeDefs) {
+        if (!route || typeof route.path !== 'string' || typeof route.method !== 'string')
+          continue
 
-          if (typeof route.handler === 'string') {
-            const actionDocs = await loadActionDocs(route.handler)
-            const mergedParams = { ...routeDoc.params, ...actionDocs.params }
-            Object.assign(routeDoc, actionDocs, { params: mergedParams })
-          }
+        const dedupKey = `${route.method}:${route.path}`
+        if (seenKeys.has(dedupKey))
+          continue
+        seenKeys.add(dedupKey)
 
-          routes.push(routeDoc)
+        const routeDoc: RouteDoc = {
+          path: route.path,
+          method: route.method,
+          middleware: Array.isArray(route.middleware)
+            ? route.middleware.map((m: any) =>
+                typeof m === 'string' ? m : (m?.name || m?.constructor?.name || 'function'),
+              )
+            : undefined,
+          params: extractRouteParams(route.path),
         }
-      }
-    }
-    catch {
-      if (verbose) {
-        console.warn('No API routes found')
-      }
-    }
 
-    // Process web routes
-    try {
-      const webRoutes = await import(webPath)
-      if (webRoutes.default) {
-        const routeDefs = Array.isArray(webRoutes.default) ? webRoutes.default : [webRoutes.default]
-        for (const route of routeDefs) {
-          const routeDoc: RouteDoc = {
-            path: route.path,
-            method: route.method,
-            middleware: Array.isArray(route.middleware)
-              ? route.middleware.map((m: string | ((_request: Request) => Promise<Request | Response>)) =>
-                  typeof m === 'string' ? m : 'function',
-                )
-              : undefined,
-            params: extractRouteParams(route.path),
-          }
-
-          if (typeof route.handler === 'string') {
-            const actionDocs = await loadActionDocs(route.handler)
-            const mergedParams = { ...routeDoc.params, ...actionDocs.params }
-            Object.assign(routeDoc, actionDocs, { params: mergedParams })
-          }
-
-          routes.push(routeDoc)
+        if (typeof route.handler === 'string') {
+          const actionDocs = await loadActionDocs(route.handler)
+          const mergedParams = { ...routeDoc.params, ...actionDocs.params }
+          Object.assign(routeDoc, actionDocs, { params: mergedParams })
         }
-      }
-    }
-    catch {
-      if (verbose) {
-        console.warn('No web routes found')
+
+        routes.push(routeDoc)
       }
     }
 
-    // Generate and write markdown (ensure parent directory exists)
     const markdown = generateMarkdown(routes, { groupBy, includeExamples })
     await fs.mkdir(dirname(resolve(output)), { recursive: true })
     await Bun.write(output, markdown)
