@@ -83,8 +83,12 @@ describe('Pass 2.1: Live config, bounded bodies, JWT/Auth/CSRF/Signing/Pipeline 
   it('JWT blocks PEM public-key HMAC algorithm confusion, non-numeric exp/nbf/iat, and non-object payloads', () => {
     const fakePubKey = '-----BEGIN PUBLIC KEY-----\nMFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBA\n-----END PUBLIC KEY-----'
     const jwtWithPem = new JWT(fakePubKey)
-    const forgedHmac = jwtWithPem.sign({ sub: 'admin' }, { algorithm: 'HS256' })
-    expect(jwtWithPem.verify(forgedHmac)).toBeNull()
+    expect(() => jwtWithPem.sign({ sub: 'admin' }, { algorithm: 'HS256' })).toThrow()
+    // Even if an attacker crafts an HS256 token signed with the PEM public key bytes directly, verify() rejects it
+    const hdrPem = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+    const payPem = Buffer.from(JSON.stringify({ sub: 'admin' })).toString('base64url')
+    const sigPem = new Bun.CryptoHasher('sha256', fakePubKey).update(`${hdrPem}.${payPem}`).digest('base64url')
+    expect(jwtWithPem.verify(`${hdrPem}.${payPem}.${sigPem}`)).toBeNull()
 
     const jwt = new JWT('super-secret-symmetric-key-32bytes!')
     const badExp = jwt.sign({ sub: 'u1', exp: 'never' as any })
