@@ -102,9 +102,10 @@ describe('Bun Optimizations', () => {
 
       const optimized = optimizer.optimizeFunction(testFunction, {
         warmup: true,
+        warmupArgs: [],
       })
 
-      // Function should have been called during warmup
+      // Function should have been called during warmup when explicit warmupArgs are provided
       expect(testFunction).toHaveBeenCalled()
 
       // Reset mock and test normal call
@@ -169,20 +170,23 @@ describe('Bun Optimizations', () => {
       const testObject = { key: 'value', number: 42 }
       const testString = '{"key":"value","number":42}'
 
-      // Test stringify with caching
+      // Test stringify reflects object mutations (no stale WeakMap cache for mutable objects)
       const stringified1 = jsonOptimizer.stringify(testObject)
       const stringified2 = jsonOptimizer.stringify(testObject)
       expect(stringified1).toBe(stringified2)
+      testObject.number = 99
+      expect(jsonOptimizer.stringify(testObject)).toBe('{"key":"value","number":99}')
 
-      // Test parse with caching
+      // Test parse with caching (returns fresh clone so mutations don't poison cache)
       const parsed1 = jsonOptimizer.parse(testString)
       const parsed2 = jsonOptimizer.parse(testString)
       expect(parsed1).toEqual(parsed2)
+      expect(parsed1).not.toBe(parsed2)
 
       // Get stats
       const stats = jsonOptimizer.getStats()
       expect(stats.parseCache).toBeGreaterThan(0)
-      expect(stats.stringifyCache).toBeGreaterThan(0)
+      expect(stats.stringifyCache).toBeGreaterThanOrEqual(0)
 
       // Clear caches
       jsonOptimizer.clearCaches()

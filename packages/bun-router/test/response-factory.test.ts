@@ -117,14 +117,24 @@ describe('Response Factory', () => {
   })
 
   describe('back()', () => {
-    it('should redirect to referer', () => {
+    it('should redirect to same-origin referer', () => {
+      const request = new Request('http://localhost/test', {
+        headers: { Referer: 'http://localhost/previous' },
+      })
+      const res = response.back(request, '/fallback')
+
+      expect(res.status).toBe(302)
+      expect(res.headers.get('Location')).toBe('/previous')
+    })
+
+    it('should reject cross-origin referer and use fallback (prevents open redirect)', () => {
       const request = new Request('http://localhost/test', {
         headers: { Referer: 'http://example.com/previous' },
       })
       const res = response.back(request, '/fallback')
 
       expect(res.status).toBe(302)
-      expect(res.headers.get('Location')).toBe('http://example.com/previous')
+      expect(res.headers.get('Location')).toBe('/fallback')
     })
 
     it('should use fallback when no referer', () => {
@@ -319,7 +329,9 @@ describe('Response Factory', () => {
 
       expect(res.status).toBe(200)
       expect(res.headers.get('Content-Disposition')).toContain('test.txt')
-      expect(res.headers.get('Transfer-Encoding')).toBe('chunked')
+      // HTTP/2 forbids manually setting Transfer-Encoding: chunked
+      expect(res.headers.get('Transfer-Encoding')).toBeNull()
+      expect(await res.text()).toBe('chunk1chunk2')
     })
   })
 })

@@ -304,6 +304,7 @@ export class BunOptimizer {
     memoize?: boolean
     maxCacheSize?: number
     warmup?: boolean
+    warmupArgs?: Parameters<T>
     profile?: boolean
   } = {}): T {
     let memoCache: Map<string, any> | undefined
@@ -314,7 +315,12 @@ export class BunOptimizer {
       memoCache = new Map()
     }
 
-    // Never invoke fn() with 0 arbitrary args during warmup (can trigger side effects or throw)
+    // Only run warmup when explicit warmupArgs are provided (never blindly invoke fn() with 0 args)
+    if (options.warmup && options.warmupArgs !== undefined) {
+      for (let i = 0; i < 10; i++) {
+        fn(...options.warmupArgs)
+      }
+    }
 
     const optimizedFn = ((...args: any[]) => {
       callCount++
