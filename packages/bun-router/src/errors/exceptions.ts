@@ -29,13 +29,25 @@ export interface ErrorDetails {
   category?: 'validation' | 'authentication' | 'authorization' | 'network' | 'database' | 'external' | 'system' | 'business'
 }
 
+export interface ProblemDetails {
+  type: string
+  title: string
+  status: number
+  detail: string
+  instance?: string
+  code: string
+  timestamp: string
+  requestId?: string
+  [extension: string]: unknown
+}
+
 /**
  * Base exception class for all router errors
  */
 export abstract class RouterException extends Error {
   public readonly code: string
   public readonly statusCode: number
-  public readonly context: ErrorContext
+  public context: ErrorContext
   public readonly retryable: boolean
   public readonly severity: 'low' | 'medium' | 'high' | 'critical'
   public readonly category: string
@@ -43,7 +55,7 @@ export abstract class RouterException extends Error {
   public readonly cause?: Error
 
   constructor(details: ErrorDetails) {
-    super(details.message)
+    super(details.message, details.cause ? { cause: details.cause } : undefined)
     this.name = this.constructor.name
     this.code = details.code
     this.statusCode = details.statusCode || 500
@@ -108,10 +120,73 @@ export abstract class RouterException extends Error {
       },
     })
   }
+
+  /**
+   * Create an RFC 9457 Problem Details (`application/problem+json`) HTTP response.
+   */
+  toProblemDetails(options: { typeBase?: string, instance?: string } = {}): Response {
+    const slug = this.code.toLowerCase().replace(/_/g, '-')
+    const type = options.typeBase
+      ? `${options.typeBase.replace(/\/+$/, '')}/${slug}`
+      : `about:blank`
+
+    const problem: ProblemDetails = {
+      type,
+      title: this.name.replace(/Exception$/, '').replace(/([a-z])([A-Z])/g, '$1 $2'),
+      status: this.statusCode,
+      detail: this.message,
+      ...(options.instance || this.context.url ? { instance: options.instance || this.context.url } : {}),
+      code: this.code,
+      timestamp: this.timestamp.toISOString(),
+      ...(this.context.requestId ? { requestId: this.context.requestId } : {}),
+    }
+
+    const headers = new Headers({
+      'Content-Type': 'application/problem+json; charset=utf-8',
+      'X-Error-Code': this.code,
+    })
+    if (this.context.requestId) {
+      headers.set('X-Request-ID', this.context.requestId)
+    }
+
+    if ('fields' in this) {
+      problem.errors = (this as any).fields
+    }
+    if ('allowedMethods' in this && Array.isArray((this as any).allowedMethods)) {
+      problem.allowedMethods = (this as any).allowedMethods
+      headers.set('Allow', (this as any).allowedMethods.join(', '))
+    }
+    if ('retryAfter' in this && (this as any).retryAfter !== undefined) {
+      problem.retryAfter = (this as any).retryAfter
+      headers.set('Retry-After', String((this as any).retryAfter))
+    }
+
+    return new Response(JSON.stringify(problem), {
+      status: this.statusCode,
+      headers,
+    })
+  }
 }
 
 /**
- * Validation errors (400)
+ * Bad request errors (400)
+ */
+export class BadRequestException extends RouterException {
+  constructor(message: string = 'Bad request', context?: ErrorContext) {
+    super({
+      code: 'BAD_REQUEST',
+      message,
+      statusCode: 400,
+      context,
+      retryable: false,
+      severity: 'low',
+      category: 'validation',
+    })
+  }
+}
+
+/**
+ * Validation errors (422 Unprocessable Content)
  */
 export class ValidationException extends RouterException {
   public readonly fields: Record<string, string[]>
@@ -120,7 +195,7 @@ export class ValidationException extends RouterException {
     super({
       code: 'VALIDATION_ERROR',
       message,
-      statusCode: 400,
+      statusCode: 422,
       context,
       retryable: false,
       severity: 'low',
@@ -480,11 +555,159 @@ export class FileSystemException extends RouterException {
 }
 
 /**
+ * Conflict errors (409)
+ */
+export class ConflictException extends RouterException {
+  constructor(message: string = 'Resource conflict', context?: ErrorContext) {
+    super({
+      code: 'CONFLICT',
+      message,
+      statusCode: 409,
+      context,
+      retryable: false,
+      severity: 'low',
+      category: 'business',
+    })
+  }
+}
+
+/**
+ * Gone errors (410)
+ */
+export class GoneException extends RouterException {
+  constructor(message: string = 'Resource no longer available', context?: ErrorContext) {
+    super({
+      code: 'GONE',
+      message,
+      statusCode: 410,
+      context,
+      retryable: false,
+      severity: 'low',
+      category: 'business',
+    })
+  }
+}
+
+/**
+ * Payload too large errors (413)
+ */
+export class PayloadTooLargeException extends RouterException {
+  public readonly maxBytes?: number
+
+  constructor(message: string = 'Payload too large', maxBytes?: number, context?: ErrorContext) {
+    super({
+      code: 'PAYLOAD_TOO_LARGE',
+      message,
+      statusCode: 413,
+      context,
+      retryable: false,
+      severity: 'low',
+      category: 'validation',
+    })
+    this.maxBytes = maxBytes
+  }
+}
+
+/**
+ * Unsupported media type errors (415)
+ */
+export class UnsupportedMediaTypeException extends RouterException {
+  constructor(message: string = 'Unsupported media type', context?: ErrorContext) {
+    super({
+      code: 'UNSUPPORTED_MEDIA_TYPE',
+      message,
+      statusCode: 415,
+      context,
+      retryable: false,
+      severity: 'low',
+      category: 'validation',
+    })
+  }
+}
+
+/**
+ * Unprocessable entity errors (422)
+ */
+export class UnprocessableEntityException extends RouterException {
+  constructor(message: string = 'Unprocessable entity', context?: ErrorContext) {
+    super({
+      code: 'UNPROCESSABLE_ENTITY',
+      message,
+      statusCode: 422,
+      context,
+      retryable: false,
+      severity: 'low',
+      category: 'validation',
+    })
+  }
+}
+
+/**
+ * Bad gateway errors (502)
+ */
+export class BadGatewayException extends RouterException {
+  constructor(message: string = 'Bad gateway', cause?: Error, context?: ErrorContext) {
+    super({
+      code: 'BAD_GATEWAY',
+      message,
+      statusCode: 502,
+      context,
+      cause,
+      retryable: true,
+      severity: 'high',
+      category: 'external',
+    })
+  }
+}
+
+/**
+ * Gateway timeout errors (504)
+ */
+export class GatewayTimeoutException extends RouterException {
+  constructor(message: string = 'Gateway timeout', cause?: Error, context?: ErrorContext) {
+    super({
+      code: 'GATEWAY_TIMEOUT',
+      message,
+      statusCode: 504,
+      context,
+      cause,
+      retryable: true,
+      severity: 'high',
+      category: 'network',
+    })
+  }
+}
+
+/**
  * Factory functions for common errors
  */
 export const ErrorFactory = {
+  badRequest: (message?: string, context?: ErrorContext): BadRequestException =>
+    new BadRequestException(message, context),
+
   validation: (message: string, fields?: Record<string, string[]>, context?: ErrorContext): ValidationException =>
     new ValidationException(message, fields, context),
+
+  conflict: (message?: string, context?: ErrorContext): ConflictException =>
+    new ConflictException(message, context),
+
+  gone: (message?: string, context?: ErrorContext): GoneException =>
+    new GoneException(message, context),
+
+  payloadTooLarge: (message?: string, maxBytes?: number, context?: ErrorContext): PayloadTooLargeException =>
+    new PayloadTooLargeException(message, maxBytes, context),
+
+  unsupportedMediaType: (message?: string, context?: ErrorContext): UnsupportedMediaTypeException =>
+    new UnsupportedMediaTypeException(message, context),
+
+  unprocessableEntity: (message?: string, context?: ErrorContext): UnprocessableEntityException =>
+    new UnprocessableEntityException(message, context),
+
+  badGateway: (message?: string, cause?: Error, context?: ErrorContext): BadGatewayException =>
+    new BadGatewayException(message, cause, context),
+
+  gatewayTimeout: (message?: string, cause?: Error, context?: ErrorContext): GatewayTimeoutException =>
+    new GatewayTimeoutException(message, cause, context),
 
   authentication: (message?: string, context?: ErrorContext): AuthenticationException =>
     new AuthenticationException(message, context),

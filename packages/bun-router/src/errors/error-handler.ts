@@ -70,39 +70,47 @@ export class AdvancedErrorHandler {
    */
   middleware() {
     return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-      try {
-        // Add error context to request
-        const errorContext: ErrorContext = {
-          requestId: req.requestId,
-          userId: req.user?.id,
-          traceId: req.traceId,
-          spanId: req.spanId,
-          route: req.params?.route || req.url,
-          method: req.method,
-          url: req.url,
-          userAgent: (req as any).userAgent?.() || undefined,
-          ip: (req as any).ip?.() || undefined,
-          timestamp: new Date(),
-        }
-
-        req.context = { ...req.context, errorContext }
-
-        // Execute request with circuit breaker protection if configured
-        if (this.circuitBreakerRegistry && req.context?.serviceName) {
-          const breaker = this.circuitBreakerRegistry.get(req.context.serviceName as string)
-          if (breaker) {
-            return await breaker.execute({
-              execute: next,
-              context: errorContext,
-            })
+      const executeRequest = async (): Promise<Response> => {
+        try {
+          // Add error context to request
+          const errorContext: ErrorContext = {
+            requestId: req.requestId,
+            userId: req.user?.id,
+            traceId: req.traceId,
+            spanId: req.spanId,
+            route: req.params?.route || req.url,
+            method: req.method,
+            url: req.url,
+            userAgent: (req as any).userAgent?.() || undefined,
+            ip: (req as any).ip?.() || undefined,
+            timestamp: new Date(),
           }
-        }
 
-        return await next()
+          req.context = { ...req.context, errorContext }
+
+          // Execute request with circuit breaker protection if configured
+          if (this.circuitBreakerRegistry && req.context?.serviceName) {
+            const breaker = this.circuitBreakerRegistry.get(req.context.serviceName as string)
+            if (breaker) {
+              return await breaker.execute({
+                execute: next,
+                context: errorContext,
+              })
+            }
+          }
+
+          return await next()
+        }
+        catch (error) {
+          return this.handleError(error, req)
+        }
       }
-      catch (error) {
-        return this.handleError(error, req)
+
+      // Isolate per-request error reporting scope (breadcrumbs/tags/user) via AsyncLocalStorage
+      if (this.errorReporting) {
+        return this.errorReporting.runWithScope(executeRequest)
       }
+      return executeRequest()
     }
   }
 
@@ -209,8 +217,16 @@ export class AdvancedErrorHandler {
       metadata: req.context,
     }
 
-    // Already a RouterException
+    // Already a RouterException — merge request ErrorContext without overwriting explicit error context fields
     if (error instanceof RouterException) {
+      error.context = {
+        ...errorContext,
+        ...error.context,
+        metadata: {
+          ...errorContext.metadata,
+          ...error.context?.metadata,
+        },
+      }
       return error
     }
 
@@ -433,6 +449,10 @@ export class AdvancedErrorHandler {
 
     if (this.gracefulDegradation) {
       this.gracefulDegradation.stop()
+    }
+
+    if (this.circuitBreakerRegistry) {
+      this.circuitBreakerRegistry.destroyAll()
     }
   }
 }

@@ -65,10 +65,11 @@ export interface ErrorReporter {
 export class SentryReporter implements ErrorReporter {
   private config: ErrorReportingConfig
   private sentry: any
+  private initPromise: Promise<void>
 
   constructor(config: ErrorReportingConfig) {
     this.config = config
-    this.initializeSentry()
+    this.initPromise = this.initializeSentry()
   }
 
   private async initializeSentry(): Promise<void> {
@@ -110,7 +111,11 @@ export class SentryReporter implements ErrorReporter {
   }
 
   async report(error: RouterException, context?: ErrorContext): Promise<string | null> {
-    if (!this.sentry || !this.config.enabled) {
+    if (!this.config.enabled) {
+      return null
+    }
+    await this.initPromise
+    if (!this.sentry) {
       return null
     }
 
@@ -151,6 +156,27 @@ export class SentryReporter implements ErrorReporter {
         scope.setExtra('retryable', error.retryable)
         scope.setExtra('timestamp', error.timestamp)
         scope.setExtra('context', mergedContext)
+
+        // Forward per-request scoped user, tags, extras, and contexts if present
+        const meta = mergedContext.metadata as Record<string, any> | undefined
+        if (meta?.user && typeof meta.user === 'object') {
+          scope.setUser(meta.user)
+        }
+        if (meta?.tags && typeof meta.tags === 'object') {
+          for (const [k, v] of Object.entries(meta.tags)) {
+            scope.setTag(k, String(v))
+          }
+        }
+        if (meta?.extras && typeof meta.extras === 'object') {
+          for (const [k, v] of Object.entries(meta.extras)) {
+            scope.setExtra(k, v)
+          }
+        }
+        if (meta?.contexts && typeof meta.contexts === 'object') {
+          for (const [k, v] of Object.entries(meta.contexts)) {
+            scope.setContext(k, v)
+          }
+        }
 
         // Set fingerprint for grouping
         const fingerprint = this.generateFingerprint(error)
@@ -206,6 +232,7 @@ export class SentryReporter implements ErrorReporter {
   }
 
   async close(timeout = 2000): Promise<boolean> {
+    await this.initPromise
     if (!this.sentry)
       return true
     return this.sentry.close(timeout)
@@ -266,10 +293,11 @@ export class SentryReporter implements ErrorReporter {
 export class BugsnagReporter implements ErrorReporter {
   private config: ErrorReportingConfig
   private bugsnag: any
+  private initPromise: Promise<void>
 
   constructor(config: ErrorReportingConfig) {
     this.config = config
-    this.initializeBugsnag()
+    this.initPromise = this.initializeBugsnag()
   }
 
   private async initializeBugsnag(): Promise<void> {
@@ -302,7 +330,11 @@ export class BugsnagReporter implements ErrorReporter {
   }
 
   async report(error: RouterException, context?: ErrorContext): Promise<string | null> {
-    if (!this.bugsnag || !this.config.enabled) {
+    if (!this.config.enabled) {
+      return null
+    }
+    await this.initPromise
+    if (!this.bugsnag) {
       return null
     }
 
@@ -341,6 +373,19 @@ export class BugsnagReporter implements ErrorReporter {
           userAgent: mergedContext.userAgent,
           ip: mergedContext.ip,
         })
+
+        const meta = mergedContext.metadata as Record<string, any> | undefined
+        if (meta?.tags && typeof meta.tags === 'object') {
+          event.addMetadata('tags', meta.tags)
+        }
+        if (meta?.extras && typeof meta.extras === 'object') {
+          event.addMetadata('extras', meta.extras)
+        }
+        if (meta?.contexts && typeof meta.contexts === 'object') {
+          for (const [k, v] of Object.entries(meta.contexts)) {
+            event.addMetadata(k, v)
+          }
+        }
 
         // Set grouping hash
         event.groupingHash = this.generateGroupingHash(error)
@@ -585,6 +630,7 @@ export class ErrorReportingManager {
             ...(scope.user ? { user: scope.user } : {}),
             ...(Object.keys(scope.tags).length > 0 ? { tags: scope.tags } : {}),
             ...(Object.keys(scope.extras).length > 0 ? { extras: scope.extras } : {}),
+            ...(Object.keys(scope.contexts).length > 0 ? { contexts: scope.contexts } : {}),
             breadcrumbs: [...scope.breadcrumbs],
           },
         }

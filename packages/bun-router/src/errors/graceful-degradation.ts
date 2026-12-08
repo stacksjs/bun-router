@@ -241,7 +241,8 @@ export class ServiceHealthMonitor {
 export class GracefulDegradationManager {
   private config: DegradationConfig
   private healthMonitor: ServiceHealthMonitor
-  private cache = new LRUCache<{ data: any, expires: Date }>({ maxSize: 1000 })
+  // allowStale: true lets staleWhileRevalidate serve expired fallback snapshots cleanly
+  private cache = new LRUCache<{ data: any, expires: Date }>({ maxSize: 1000, allowStale: true })
   private metrics = new Map<string, { requests: number, errors: number, totalTime: number }>()
 
   constructor(config: DegradationConfig) {
@@ -346,18 +347,19 @@ export class GracefulDegradationManager {
     const cacheKey = this.generateCacheKey(strategy.cacheConfig.key, context)
     const cached = this.cache.get(cacheKey)
 
-    if (cached && (cached.expires > new Date() || strategy.cacheConfig.staleWhileRevalidate)) {
-      // Return cached response
+    if (cached) {
+      const isFresh = cached.expires > new Date()
+      if (!isFresh && !strategy.cacheConfig.staleWhileRevalidate) {
+        this.cache.delete(cacheKey)
+        throw context.error
+      }
+
       const headers = new Headers({
         'Content-Type': 'application/json',
-        'X-Cache': 'HIT',
+        'X-Cache': isFresh ? 'HIT' : 'STALE',
         'X-Degraded': 'true',
         'X-Service-Status': this.healthMonitor.getServiceHealth(context.serviceName)?.status || 'unknown',
       })
-
-      if (strategy.cacheConfig.staleWhileRevalidate && cached.expires <= new Date()) {
-        headers.set('X-Cache', 'STALE')
-      }
 
       return new Response(JSON.stringify(cached.data), {
         status: 200,
@@ -556,7 +558,7 @@ export function createGracefulDegradationMiddleware(config: DegradationConfig) {
         if (strategy?.type === 'cache' && strategy.cacheConfig) {
           try {
             const data = await response.clone().json()
-            manager.cacheResponse(serviceName, strategy.cacheConfig.key, data, strategy.cacheConfig.ttl)
+            manager.cacheResponse(serviceName, strategy.cacheConfig.key, data, strategy.cacheConfig.ttl, req)
           }
           catch {
             // Ignore cache errors

@@ -287,6 +287,18 @@ export class CircuitBreaker {
   }
 
   private onFailure(error: Error, responseTime: number): void {
+    const isTrippableError = !this.config.shouldTripOnError || this.config.shouldTripOnError(error)
+
+    // In HALF_OPEN state, a non-trippable error (e.g. 4xx client/validation error) must NOT
+    // consume a probe slot or reset consecutiveSuccesses, otherwise the breaker deadlocks in HALF_OPEN.
+    if (this.state === 'HALF_OPEN' && !isTrippableError) {
+      this.halfOpenCallCount = Math.max(0, this.halfOpenCallCount - 1)
+      if (this.config.onFailure) {
+        this.config.onFailure(error, this.config.name)
+      }
+      return
+    }
+
     this.metrics.totalRequests++
     this.metrics.failedRequests++
     this.metrics.consecutiveFailures++
@@ -307,11 +319,9 @@ export class CircuitBreaker {
       responseTime,
     })
 
-    // In HALF_OPEN state, ANY probe failure immediately re-opens the circuit
+    // In HALF_OPEN state, ANY trippable probe failure immediately re-opens the circuit
     if (this.state === 'HALF_OPEN') {
-      if (!this.config.shouldTripOnError || this.config.shouldTripOnError(error)) {
-        this.transitionToOpen()
-      }
+      this.transitionToOpen()
     }
     else if (this.state === 'CLOSED' && this.shouldTrip(error)) {
       this.transitionToOpen()
@@ -486,11 +496,26 @@ export class CircuitBreakerRegistry {
   }
 
   /**
-   * Remove circuit breaker
+   * Remove circuit breaker and release its background timers
    */
   remove(name: string): boolean {
+    const existing = this.breakers.get(name)
+    if (existing) {
+      existing.destroy()
+    }
     this.configs.delete(name)
     return this.breakers.delete(name)
+  }
+
+  /**
+   * Destroy all registered circuit breakers and release their timers
+   */
+  destroyAll(): void {
+    for (const breaker of this.breakers.values()) {
+      breaker.destroy()
+    }
+    this.breakers.clear()
+    this.configs.clear()
   }
 
   /**

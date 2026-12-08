@@ -6,7 +6,12 @@
 export * from './circuit-breaker'
 
 // Main error handler middleware
-export { createAdvancedErrorHandler } from './error-handler'
+export {
+  AdvancedErrorHandler,
+  createAdvancedErrorHandler,
+  ErrorHandlerPresets,
+  type AdvancedErrorHandlerConfig,
+} from './error-handler'
 
 // Error reporting
 export * from './error-reporting'
