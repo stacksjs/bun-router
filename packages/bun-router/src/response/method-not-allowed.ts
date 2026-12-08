@@ -12,7 +12,7 @@ export function methodNotAllowedResponse(
   pathname: string,
   method: string,
   allowedMethods: string[],
-  headers: Record<string, string>,
+  headers: Record<string, string> = {},
 ): Response {
   const body = JSON.stringify({
     success: false,
@@ -21,12 +21,15 @@ export function methodNotAllowedResponse(
     method,
     allowed: allowedMethods,
   })
-  return new Response(body, {
+  const outHeaders = new Headers(headers)
+  if (!outHeaders.has('content-type')) {
+    outHeaders.set('Content-Type', 'application/json')
+  }
+  outHeaders.set('Allow', allowedMethods.join(', '))
+  outHeaders.set('Content-Length', String(Buffer.byteLength(body)))
+  const isHead = method.toUpperCase() === 'HEAD'
+  return new Response(isHead ? null : body, {
     status: 405,
-    headers: {
-      ...headers,
-      'Allow': allowedMethods.join(', '),
-      'Content-Length': String(Buffer.byteLength(body)),
-    },
+    headers: outHeaders,
   })
 }

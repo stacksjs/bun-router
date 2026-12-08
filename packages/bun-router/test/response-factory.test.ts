@@ -493,7 +493,7 @@ describe('a serialized body states its length', () => {
     expect(response.view('<p>ok</p>').headers.get('Content-Length')).toBe('9')
     expect(response.xml('<a/>').headers.get('Content-Length')).toBe('4')
     expect(response.tooManyRequests('slow down').headers.get('Content-Length'))
-      .toBe(String(Buffer.byteLength(JSON.stringify({ message: 'slow down' }))))
+      .toBe(String(Buffer.byteLength(JSON.stringify({ success: false, message: 'slow down' }))))
   })
 
   it('lets a caller state its own', () => {

@@ -6,9 +6,11 @@
 
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
-import { buildContentDisposition } from './response-factory'
+import { buildContentDisposition, buildPaginatedUrl } from './response-factory'
 
 const nativeResponseError = Response.error?.bind(Response)
+const RESERVED_MACRO_NAMES = new Set(['__proto__', 'prototype', 'constructor'])
+const originalResponseDescriptors = new Map<string, PropertyDescriptor | undefined>()
 
 export interface ResponseMacro {
   name: string
@@ -103,10 +105,49 @@ export class ResponseWithMacros extends Response {
    * Register a response macro
    */
   static macro(name: string, handler: (...args: any[]) => Response): void {
+    if (RESERVED_MACRO_NAMES.has(name)) {
+      throw new Error(`Invalid response macro name: "${name}"`)
+    }
+    if (!originalResponseDescriptors.has(name)) {
+      originalResponseDescriptors.set(name, Object.getOwnPropertyDescriptor(Response, name))
+    }
     responseMacroRegistry.register(name, handler)
 
-    // Add method to Response prototype
-    ;(Response as any)[name] = handler
+    // Add method to Response constructor
+    Reflect.set(Response, name, handler)
+  }
+
+  /**
+   * Remove a response macro and restore any original native `Response` property
+   */
+  static removeMacro(name: string): boolean {
+    const removed = responseMacroRegistry.remove(name)
+    if (originalResponseDescriptors.has(name)) {
+      const original = originalResponseDescriptors.get(name)
+      originalResponseDescriptors.delete(name)
+      if (original) {
+        Object.defineProperty(Response, name, original)
+      }
+      else {
+        delete (Response as any)[name]
+      }
+    }
+    return removed
+  }
+
+  /**
+   * Restore all native `Response` static descriptors modified by `ResponseWithMacros.macro()`
+   */
+  static restoreNative(): void {
+    for (const [name, original] of originalResponseDescriptors) {
+      if (original) {
+        Object.defineProperty(Response, name, original)
+      }
+      else {
+        delete (Response as any)[name]
+      }
+    }
+    originalResponseDescriptors.clear()
   }
 
   /**
@@ -172,10 +213,11 @@ function sizedTextResponse(
   headers: Headers,
   statusText?: string,
 ): Response {
-  if (!headers.has('content-length')) {
+  const isNullBodyStatus = status === 204 || status === 205 || status === 304
+  if (!isNullBodyStatus && !headers.has('content-length')) {
     headers.set('Content-Length', String(Buffer.byteLength(body)))
   }
-  return new Response(body, statusText !== undefined ? { status, statusText, headers } : { status, headers })
+  return new Response(isNullBodyStatus ? null : body, statusText !== undefined ? { status, statusText, headers } : { status, headers })
 }
 
 /**
@@ -311,9 +353,9 @@ export const BuiltInResponseMacros = {
     const total = Math.max(0, Math.trunc(pagination.total) || 0)
     const currentPage = Math.max(1, Math.trunc(pagination.current_page) || 1)
     const lastPage = Math.max(1, Math.ceil(total / perPage))
-    const from = total === 0 ? 0 : (currentPage - 1) * perPage + 1
-    const to = total === 0 ? 0 : Math.min(from + perPage - 1, total)
-    const sep = pagination.path.includes('?') ? '&' : '?'
+    const emptyRange = total === 0 || currentPage > lastPage
+    const from = emptyRange ? 0 : (currentPage - 1) * perPage + 1
+    const to = emptyRange ? 0 : Math.min(from + perPage - 1, total)
 
     const response: PaginatedResponse<T> = {
       data,
@@ -326,13 +368,13 @@ export const BuiltInResponseMacros = {
         from,
         to,
         path: pagination.path,
-        first_page_url: `${pagination.path}${sep}page=1`,
-        last_page_url: `${pagination.path}${sep}page=${lastPage}`,
+        first_page_url: buildPaginatedUrl(pagination.path, 1),
+        last_page_url: buildPaginatedUrl(pagination.path, lastPage),
         next_page_url: currentPage < lastPage
-          ? `${pagination.path}${sep}page=${currentPage + 1}`
+          ? buildPaginatedUrl(pagination.path, currentPage + 1)
           : undefined,
         prev_page_url: currentPage > 1
-          ? `${pagination.path}${sep}page=${currentPage - 1}`
+          ? buildPaginatedUrl(pagination.path, currentPage - 1)
           : undefined,
       },
     }
@@ -414,11 +456,13 @@ export const BuiltInResponseMacros = {
     filename: string,
     contentType = 'application/octet-stream',
   ): Response => {
+    const byteLength = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength
     return new Response(data as any, {
       status: 200,
       headers: {
         'Content-Type': contentType,
         'Content-Disposition': buildContentDisposition(filename, 'attachment'),
+        'Content-Length': String(byteLength),
       },
     })
   },
@@ -431,12 +475,13 @@ export const BuiltInResponseMacros = {
     contentType = 'application/octet-stream',
     headers: Record<string, string> = {},
   ): Response => {
+    const outHeaders = new Headers(headers)
+    if (!outHeaders.has('content-type')) {
+      outHeaders.set('Content-Type', contentType)
+    }
     return new Response(stream, {
       status: 200,
-      headers: {
-        'Content-Type': contentType,
-        ...headers,
-      },
+      headers: outHeaders,
     })
   },
 
@@ -449,7 +494,8 @@ export const BuiltInResponseMacros = {
     isPublic = true,
     etag?: string,
   ): Response => {
-    const cacheControl = isPublic ? `public, max-age=${maxAge}` : `private, max-age=${maxAge}`
+    const safeMaxAge = Number.isFinite(maxAge) ? Math.max(0, Math.trunc(maxAge)) : 0
+    const cacheControl = isPublic ? `public, max-age=${safeMaxAge}` : `private, max-age=${safeMaxAge}`
     const serialized = JSON.stringify(data) ?? 'null'
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -513,7 +559,6 @@ export const BuiltInResponseMacros = {
       headers: {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
       },
     })
   },
@@ -685,11 +730,9 @@ export const ResponseHelpers = {
    * Clone response with new status
    */
   withStatus: (response: Response, status: number, statusText?: string): Response => {
-    return new Response(response.body, {
-      status,
-      statusText: statusText || response.statusText,
-      headers: response.headers,
-    })
+    return new Response(response.body, statusText !== undefined
+      ? { status, statusText, headers: response.headers }
+      : { status, headers: response.headers })
   },
 }
 

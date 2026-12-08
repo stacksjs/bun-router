@@ -30,6 +30,8 @@
  * is not waiting for a number.
  */
 
+import { deflateSync } from 'node:zlib'
+
 /** zlib's own range, so a level Bun would reject is a type error rather than a throw. */
 export type CompressionLevel = -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
 
@@ -164,13 +166,13 @@ function negotiateResponseEncoding(header: string | null): EncodingNegotiation {
       quality = weight ? Number(weight[1]) : 0
     }
     if (name === 'gzip')
-      gzip = quality
+      gzip = gzip === undefined ? quality : Math.max(gzip, quality)
     else if (name === 'deflate')
-      deflate = quality
+      deflate = deflate === undefined ? quality : Math.max(deflate, quality)
     else if (name === 'identity')
-      identity = quality
+      identity = identity === undefined ? quality : Math.max(identity, quality)
     else
-      wildcard = quality
+      wildcard = wildcard === undefined ? quality : Math.max(wildcard, quality)
   }
 
   gzip ??= wildcard ?? 0
@@ -273,6 +275,32 @@ export function applyResponseCompression(
   const threshold = options?.threshold ?? DEFAULT_COMPRESSION.threshold
   const level = options?.level ?? DEFAULT_COMPRESSION.level
   const acceptEncoding = request.headers.get('accept-encoding')
+  const compressible = isCompressible(headers.get('content-type')) && response.status !== 206
+
+  // Uncompressible representations (images, video, SSE, 206 ranges, etc.) never
+  // vary by Accept-Encoding and never need body inspection.
+  if (!compressible) {
+    if (acceptEncoding && /identity|\*/i.test(acceptEncoding)) {
+      const { identityAllowed } = negotiateResponseEncoding(acceptEncoding)
+      if (!identityAllowed && response.status !== 304 && response.body) {
+        return notAcceptableResponse(response)
+      }
+    }
+    return response
+  }
+
+  // HEAD carries no response body on the wire — skip compressing/peeking its
+  // stream while still negotiating Vary / 406 accurately.
+  if (request.method === 'HEAD') {
+    if (acceptEncoding && /identity|\*/i.test(acceptEncoding)) {
+      const { encoding, identityAllowed } = negotiateResponseEncoding(acceptEncoding)
+      if (!identityAllowed && !encoding && response.status !== 304) {
+        return notAcceptableResponse(response)
+      }
+    }
+    return withVaryAcceptEncoding(response)
+  }
+
   const length = acceptEncoding ? parseContentLength(headers.get('content-length')) : Number.NaN
   const belowThreshold = Number.isFinite(length) && !(length >= threshold)
   // Only a weighted identity or wildcard offer can refuse identity. Other
@@ -280,15 +308,13 @@ export function applyResponseCompression(
   // This deliberately broad match can parse extra tokens, but never skips a
   // possible identity refusal; the parser below validates their boundaries.
   if (!acceptEncoding || (belowThreshold && (!acceptEncoding.includes(';') || !/identity|\*/i.test(acceptEncoding)))) {
-    appendVary(headers, 'Accept-Encoding')
-    return response
+    return withVaryAcceptEncoding(response)
   }
 
   const { encoding, identityAllowed } = negotiateResponseEncoding(acceptEncoding)
-  const compressible = isCompressible(headers.get('content-type')) && response.status !== 206
 
   if (!identityAllowed && response.status !== 304 && response.body) {
-    if (!encoding || !compressible)
+    if (!encoding)
       return notAcceptableResponse(response)
     // Size is only a heuristic. When identity is excluded, even a small body
     // must use an acceptable coding. Piping directly also avoids a needless
@@ -296,7 +322,7 @@ export function applyResponseCompression(
     return createCompressedResponse(response, response.body, encoding)
   }
 
-  if (!encoding || belowThreshold || !compressible || response.status === 304 || !response.body) {
+  if (!encoding || belowThreshold || response.status === 304 || !response.body) {
     /*
      * `Vary` even when nothing was compressed.
      *
@@ -305,9 +331,7 @@ export function applyResponseCompression(
      * Adding it only on the compressed branch is the classic way to poison a
      * shared cache.
      */
-    appendVary(headers, 'Accept-Encoding')
-
-    return response
+    return withVaryAcceptEncoding(response)
   }
 
   /*
@@ -360,12 +384,34 @@ export async function compressResponse(
   return applyResponseCompression(response, request, options)
 }
 
+function withVaryAcceptEncoding(response: Response): Response {
+  try {
+    appendVary(response.headers, 'Accept-Encoding')
+    return response
+  }
+  catch {
+    // Immutable headers (e.g. Response.redirect) — clone headers safely
+    const cloned = new Headers(response.headers)
+    appendVary(cloned, 'Accept-Encoding')
+    const body = response.status === 204 || response.status === 205 || response.status === 304 ? null : response.body
+    return new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: cloned,
+    })
+  }
+}
+
 async function compressUnknownLengthResponse(
   response: Response,
   encoding: 'gzip' | 'deflate',
   threshold: number,
   level: CompressionLevel,
 ): Promise<Response> {
+  if (threshold <= 0) {
+    return createCompressedResponse(response, response.body as ReadableStream<Uint8Array>, encoding)
+  }
+
   const peeked = await peekBody(response.body as ReadableStream<Uint8Array>, threshold)
 
   if (peeked.ended && peeked.size < threshold) {
@@ -379,8 +425,10 @@ async function compressUnknownLengthResponse(
   }
 
   // When the entire body already ended during the peek, compress synchronously
-  // via Bun.gzipSync / Bun.deflateSync with exact Content-Length — avoids
-  // spinning up a ReadableStream + CompressionStream pair.
+  // with exact Content-Length — avoids spinning up a ReadableStream +
+  // CompressionStream pair. Note: HTTP `deflate` (RFC 9110 §8.4.2) is
+  // zlib-wrapped (RFC 1950), so we use `node:zlib` `deflateSync` rather than
+  // `Bun.deflateSync` (which emits raw RFC 1951 deflate).
   if (peeked.ended && peeked.body instanceof Uint8Array) {
     const headers = new Headers(response.headers)
     headers.set('Content-Encoding', encoding)
@@ -390,9 +438,11 @@ async function compressUnknownLengthResponse(
       headers.set('ETag', `W/${etag}`)
     }
     headers.delete('Accept-Ranges')
+    headers.delete('Content-Digest')
+    headers.delete('Content-MD5')
     const compressed = encoding === 'gzip'
       ? Bun.gzipSync(peeked.body as Uint8Array<ArrayBuffer>, { level })
-      : Bun.deflateSync(peeked.body as Uint8Array<ArrayBuffer>, { level })
+      : deflateSync(peeked.body, { level })
     headers.set('Content-Length', String(compressed.byteLength))
     return new Response(compressed, { status: response.status, statusText: response.statusText, headers })
   }
@@ -416,8 +466,11 @@ function createCompressedResponse(
     headers.set('ETag', `W/${etag}`)
   }
 
-  // Compressed responses are not byte-range addressable
+  // Compressed responses are not byte-range addressable and their encoded byte
+  // digests differ from the original representation
   headers.delete('Accept-Ranges')
+  headers.delete('Content-Digest')
+  headers.delete('Content-MD5')
 
   // The compressed length is not known until the body ends, and a wrong
   // `Content-Length` is a truncated page rather than a slow one.

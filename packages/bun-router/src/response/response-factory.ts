@@ -47,6 +47,8 @@ export interface ResponseCookieOptions {
   path?: string
   domain?: string
   sameSite?: 'strict' | 'lax' | 'none'
+  priority?: 'low' | 'medium' | 'high'
+  partitioned?: boolean
 }
 
 // ============================================================================
@@ -101,7 +103,8 @@ const sharedTextEncoder = new TextEncoder()
 const EPOCH_DATE = new Date(0)
 
 function sanitizeCookieAttr(val: string): string {
-  return val.replace(/[;\r\n\0]/g, '')
+  // eslint-disable-next-line no-control-regex
+  return val.replace(/[;\x00-\x1F\x7F]/g, '')
 }
 
 export function buildContentDisposition(filename: string, disposition: 'attachment' | 'inline' = 'attachment'): string {
@@ -131,7 +134,7 @@ export function serializeCookie(name: string, value: string, options: ResponseCo
     cookie += '; HttpOnly'
   }
   const sameSiteLower = options.sameSite?.toLowerCase()
-  if (options.secure || sameSiteLower === 'none') {
+  if (options.secure || options.partitioned || sameSiteLower === 'none') {
     cookie += '; Secure'
   }
   if (options.path) {
@@ -142,6 +145,13 @@ export function serializeCookie(name: string, value: string, options: ResponseCo
   }
   if (sameSiteLower === 'strict' || sameSiteLower === 'lax' || sameSiteLower === 'none') {
     cookie += `; SameSite=${sameSiteLower.charAt(0).toUpperCase() + sameSiteLower.slice(1)}`
+  }
+  const priorityLower = options.priority?.toLowerCase()
+  if (priorityLower === 'low' || priorityLower === 'medium' || priorityLower === 'high') {
+    cookie += `; Priority=${priorityLower.charAt(0).toUpperCase() + priorityLower.slice(1)}`
+  }
+  if (options.partitioned) {
+    cookie += '; Partitioned'
   }
 
   return cookie
@@ -154,14 +164,31 @@ function sanitizeRedirectLocation(url: string): string {
   return url
 }
 
-function serialized(body: string, contentType: string, status: ResponseStatus, headers: Record<string, string>): Response {
-  return new Response(body, {
+export function buildPaginatedUrl(path: string, page: number): string {
+  const hashIdx = path.indexOf('#')
+  const baseAndQuery = hashIdx === -1 ? path : path.slice(0, hashIdx)
+  const hash = hashIdx === -1 ? '' : path.slice(hashIdx)
+  const queryIdx = baseAndQuery.indexOf('?')
+  const basePath = queryIdx === -1 ? baseAndQuery : baseAndQuery.slice(0, queryIdx)
+  const params = new URLSearchParams(queryIdx === -1 ? '' : baseAndQuery.slice(queryIdx + 1))
+  params.set('page', String(page))
+  return `${basePath}?${params.toString()}${hash}`
+}
+
+function serialized(body: string, contentType: string, status: ResponseStatus, headers: Record<string, string> | Headers): Response {
+  const outHeaders = new Headers(headers)
+  const isNullBodyStatus = status === 204 || status === 205 || status === 304
+  if (!isNullBodyStatus) {
+    if (!outHeaders.has('content-type')) {
+      outHeaders.set('Content-Type', contentType)
+    }
+    if (!outHeaders.has('content-length')) {
+      outHeaders.set('Content-Length', String(Buffer.byteLength(body)))
+    }
+  }
+  return new Response(isNullBodyStatus ? null : body, {
     status,
-    headers: {
-      'Content-Type': contentType,
-      'Content-Length': String(Buffer.byteLength(body)),
-      ...headers,
-    },
+    headers: outHeaders,
   })
 }
 
@@ -205,14 +232,20 @@ export const response: ResponseFactory = {
     const downloadFilename = filename || filePath.split('/').pop() || 'download'
     const contentType = file.type || 'application/octet-stream'
 
+    const outHeaders = new Headers(headers)
+    if (!outHeaders.has('content-type')) {
+      outHeaders.set('Content-Type', contentType)
+    }
+    if (!outHeaders.has('content-disposition')) {
+      outHeaders.set('Content-Disposition', buildContentDisposition(downloadFilename, 'attachment'))
+    }
+    if (!outHeaders.has('content-length')) {
+      outHeaders.set('Content-Length', String(file.size))
+    }
+
     return new Response(file, {
       status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Disposition': buildContentDisposition(downloadFilename, 'attachment'),
-        'Content-Length': String(file.size),
-        ...headers,
-      },
+      headers: outHeaders,
     })
   },
 
@@ -232,13 +265,17 @@ export const response: ResponseFactory = {
 
     const contentType = file.type || 'application/octet-stream'
 
+    const outHeaders = new Headers(headers)
+    if (!outHeaders.has('content-type')) {
+      outHeaders.set('Content-Type', contentType)
+    }
+    if (!outHeaders.has('content-length')) {
+      outHeaders.set('Content-Length', String(file.size))
+    }
+
     return new Response(file, {
       status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Length': String(file.size),
-        ...headers,
-      },
+      headers: outHeaders,
     })
   },
 
@@ -274,13 +311,17 @@ export const response: ResponseFactory = {
       },
     })
 
+    const outHeaders = new Headers(headers)
+    if (!outHeaders.has('content-type')) {
+      outHeaders.set('Content-Type', contentType)
+    }
+    if (!outHeaders.has('content-disposition')) {
+      outHeaders.set('Content-Disposition', buildContentDisposition(filename, disposition))
+    }
+
     return new Response(stream, {
       status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Disposition': buildContentDisposition(filename, disposition),
-        ...headers,
-      },
+      headers: outHeaders,
     })
   },
 
@@ -319,7 +360,10 @@ export const response: ResponseFactory = {
       try {
         const reqUrl = new URL(request.url)
         const refUrl = new URL(referer, reqUrl.origin)
-        if ((refUrl.protocol === 'http:' || refUrl.protocol === 'https:') && refUrl.origin === reqUrl.origin) {
+        // Reject scheme-relative pathnames (`//evil.com` or `/\evil.com`) which
+        // browsers resolve as cross-origin redirects despite matching origin.
+        const safePath = !refUrl.pathname.startsWith('//') && !refUrl.pathname.startsWith('/\\')
+        if ((refUrl.protocol === 'http:' || refUrl.protocol === 'https:') && refUrl.origin === reqUrl.origin && safePath) {
           return response.redirect(`${refUrl.pathname}${refUrl.search}${refUrl.hash}`)
         }
       }
@@ -390,9 +434,9 @@ export const response: ResponseFactory = {
     const safePage = Math.max(1, Math.trunc(options.page) || 1)
     const { path } = options
     const lastPage = Math.max(1, Math.ceil(safeTotal / safePerPage))
-    const from = safeTotal === 0 ? 0 : (safePage - 1) * safePerPage + 1
-    const to = safeTotal === 0 ? 0 : Math.min(safePage * safePerPage, safeTotal)
-    const sep = path.includes('?') ? '&' : '?'
+    const emptyRange = safeTotal === 0 || safePage > lastPage
+    const from = emptyRange ? 0 : (safePage - 1) * safePerPage + 1
+    const to = emptyRange ? 0 : Math.min(safePage * safePerPage, safeTotal)
 
     return response.json({
       data,
@@ -404,10 +448,10 @@ export const response: ResponseFactory = {
         from,
         to,
         path,
-        first_page_url: `${path}${sep}page=1`,
-        last_page_url: `${path}${sep}page=${lastPage}`,
-        next_page_url: safePage < lastPage ? `${path}${sep}page=${safePage + 1}` : null,
-        prev_page_url: safePage > 1 ? `${path}${sep}page=${safePage - 1}` : null,
+        first_page_url: buildPaginatedUrl(path, 1),
+        last_page_url: buildPaginatedUrl(path, lastPage),
+        next_page_url: safePage < lastPage ? buildPaginatedUrl(path, safePage + 1) : null,
+        prev_page_url: safePage > 1 ? buildPaginatedUrl(path, safePage - 1) : null,
       },
     })
   },
@@ -418,7 +462,7 @@ export const response: ResponseFactory = {
   created: <T>(data?: T, location?: string): Response => {
     const headers: Record<string, string> = {}
     if (location) {
-      headers.Location = location
+      headers.Location = sanitizeRedirectLocation(location)
     }
     const body: Record<string, unknown> = { success: true }
     if (data !== undefined)
@@ -490,10 +534,10 @@ export const response: ResponseFactory = {
    */
   tooManyRequests: (message: string = 'Too many requests', retryAfter?: number): Response => {
     const headers: Record<string, string> = {}
-    if (retryAfter) {
-      headers['Retry-After'] = String(retryAfter)
+    if (retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter >= 0) {
+      headers['Retry-After'] = String(Math.ceil(retryAfter))
     }
-    return serialized(JSON.stringify({ message }), 'application/json', 429, headers)
+    return serialized(JSON.stringify({ success: false, message }), 'application/json', 429, headers)
   },
 }
 
@@ -506,9 +550,9 @@ export const response: ResponseFactory = {
  */
 export class ResponseBuilder {
   private _status: ResponseStatus = 200
-  private _headers: Record<string, string> = {}
+  private _headers: Headers = new Headers()
   private _cookies: Array<{ name: string, value: string, options: ResponseCookieOptions }> = []
-  private _deleteCookies: Array<{ name: string, options: Pick<ResponseCookieOptions, 'path' | 'domain'> }> = []
+  private _deleteCookies: Array<{ name: string, options: Pick<ResponseCookieOptions, 'path' | 'domain' | 'secure' | 'partitioned' | 'sameSite'> }> = []
 
   /**
    * Set response status
@@ -519,18 +563,20 @@ export class ResponseBuilder {
   }
 
   /**
-   * Add a header
+   * Add a header (case-insensitive replacement)
    */
   header(name: string, value: string): this {
-    this._headers[name] = value
+    this._headers.set(name, value)
     return this
   }
 
   /**
-   * Add multiple headers
+   * Add multiple headers (case-insensitive replacement)
    */
   withHeaders(headers: Record<string, string>): this {
-    this._headers = { ...this._headers, ...headers }
+    for (const [k, v] of Object.entries(headers)) {
+      this._headers.set(k, v)
+    }
     return this
   }
 
@@ -545,9 +591,17 @@ export class ResponseBuilder {
   /**
    * Remove a cookie
    */
-  withoutCookie(name: string, options: Pick<ResponseCookieOptions, 'path' | 'domain'> = {}): this {
+  withoutCookie(name: string, options: Pick<ResponseCookieOptions, 'path' | 'domain' | 'secure' | 'partitioned' | 'sameSite'> = {}): this {
     this._deleteCookies.push({ name, options })
     return this
+  }
+
+  private headersRecord(): Record<string, string> {
+    const out: Record<string, string> = {}
+    this._headers.forEach((value, key) => {
+      out[key] = value
+    })
+    return out
   }
 
   /**
@@ -556,7 +610,7 @@ export class ResponseBuilder {
   json<T>(data: T): Response {
     const res = response.json(data, {
       status: this._status,
-      headers: this._headers,
+      headers: this.headersRecord(),
     })
     return this.applyCookies(res)
   }
@@ -565,7 +619,7 @@ export class ResponseBuilder {
    * Build text response
    */
   text(content: string): Response {
-    const res = response.text(content, this._status, this._headers)
+    const res = response.text(content, this._status, this.headersRecord())
     return this.applyCookies(res)
   }
 
@@ -573,7 +627,7 @@ export class ResponseBuilder {
    * Build HTML response
    */
   html(content: string): Response {
-    const res = response.view(content, this._status, this._headers)
+    const res = response.view(content, this._status, this.headersRecord())
     return this.applyCookies(res)
   }
 
@@ -581,7 +635,7 @@ export class ResponseBuilder {
    * Build no content response
    */
   noContent(): Response {
-    const res = response.noContent(this._headers)
+    const res = response.noContent(this.headersRecord())
     return this.applyCookies(res)
   }
 
