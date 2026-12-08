@@ -23,6 +23,19 @@ export type BindingScope = 'singleton' | 'transient' | 'scoped' | 'request'
 // eslint-disable-next-line ts/no-unsafe-function-type
 export type Token = string | symbol | ((...args: any[]) => any) | (new (...args: any[]) => any) | Function
 
+/**
+ * Compile-time typed injection token so `container.resolve(TOKEN)` infers `T`
+ * without manual generic annotations.
+ */
+export type TypedToken<T> = symbol & { readonly __tokenType?: T }
+
+/**
+ * Create a unique typed DI token.
+ */
+export function createToken<T>(description: string): TypedToken<T> {
+  return Symbol(description) as TypedToken<T>
+}
+
 export interface BindingMetadata {
   scope: BindingScope
   tags?: string[]
@@ -31,6 +44,7 @@ export interface BindingMetadata {
   dependencies?: Token[]
   lazy?: boolean
   decorators?: ((..._args: any[]) => any)[]
+  onDestroy?: (instance: any) => void | Promise<void>
 }
 
 export interface Binding<T = any> {
@@ -97,6 +111,7 @@ export class Container {
   private children = new Set<Container>()
   private scopeId?: string
   private options: Required<ContainerOptions>
+  protected activeContext: ResolutionContext | null = null
 
   constructor(options: ContainerOptions = {}) {
     this.options = {
@@ -184,19 +199,34 @@ export class Container {
   /**
    * Resolve a dependency
    */
+  resolve<T>(token: TypedToken<T>, context?: Partial<ResolutionContext>): T
+  resolve<T>(token: abstract new (...args: never[]) => T, context?: Partial<ResolutionContext>): T
+  resolve<T>(token: Token, context?: Partial<ResolutionContext>): T
   resolve<T>(token: Token, context?: Partial<ResolutionContext>): T {
+    const active = this.activeContext
     const resolutionContext: ResolutionContext = {
       container: this,
-      scopeContainer: context?.scopeContainer ?? (this.scopeId ? this : undefined),
+      scopeContainer: context?.scopeContainer ?? active?.scopeContainer ?? (this.scopeId ? this : undefined),
       token,
-      environment: context?.environment || 'development',
-      requestId: context?.requestId ?? this.scopeId ?? this.generateRequestId(),
-      depth: context?.depth || 0,
-      resolving: context?.resolving || new Set(),
-      parent: context?.parent,
+      environment: context?.environment || active?.environment || 'development',
+      requestId: context?.requestId ?? active?.requestId ?? this.scopeId,
+      depth: context?.depth ?? active?.depth ?? 0,
+      resolving: context?.resolving ?? active?.resolving ?? new Set(),
+      parent: context?.parent ?? active ?? undefined,
     }
 
     return this.resolveInternal<T>(token, resolutionContext)
+  }
+
+  /**
+   * Resolve a dependency asynchronously (awaits async factories and async dependencies).
+   */
+  async resolveAsync<T>(token: TypedToken<T>, context?: Partial<ResolutionContext>): Promise<T>
+  async resolveAsync<T>(token: abstract new (...args: never[]) => T, context?: Partial<ResolutionContext>): Promise<T>
+  async resolveAsync<T>(token: Token, context?: Partial<ResolutionContext>): Promise<T>
+  async resolveAsync<T>(token: Token, context?: Partial<ResolutionContext>): Promise<T> {
+    const resolved = this.resolve<T | Promise<T>>(token, context)
+    return await resolved
   }
 
   /**
@@ -248,14 +278,15 @@ export class Container {
   }
 
   /**
-   * Add interceptor for a service
+   * Add interceptor for a service (keyed by exact Token identity, never stringified)
    */
   addInterceptor<T>(token: Token, interceptor: (service: T) => T): void {
-    const key = this.tokenToString(token)
-    if (!this.interceptors.has(key)) {
-      this.interceptors.set(key, [])
+    let list = this.interceptors.get(token)
+    if (!list) {
+      list = []
+      this.interceptors.set(token, list)
     }
-    this.interceptors.get(key)!.push(interceptor as (_service: any) => any)
+    list.push(interceptor as (_service: any) => any)
   }
 
   /**
@@ -316,25 +347,123 @@ export class Container {
   }
 
   /**
-   * Dispose a specific scope (or this container's own scope)
+   * Dispose a specific scope (or this container's own scope), invoking lifecycle
+   * cleanup hooks (`onDestroy`, `dispose`, or `Symbol.dispose`) on scoped instances.
    */
   disposeScope(scopeId?: string): void {
     const id = scopeId ?? this.scopeId
-    if (id) {
+    if (!id)
+      return
+    const scopedMap = this.scopedInstances.get(id)
+    if (scopedMap) {
+      for (const [token, instance] of scopedMap) {
+        this.invokeDestroyHookSync(token, instance)
+      }
       this.scopedInstances.delete(id)
     }
   }
 
   /**
-   * Dispose this container and detach from parent
+   * Dispose this container and detach from parent, invoking destroy hooks on
+   * all managed singleton and scoped instances.
    */
   dispose(): void {
     for (const child of Array.from(this.children)) {
       child.dispose()
     }
     this.children.clear()
+    for (const scopeId of Array.from(this.scopedInstances.keys())) {
+      this.disposeScope(scopeId)
+    }
+    for (const [token, instance] of this.instances) {
+      this.invokeDestroyHookSync(token, instance)
+    }
     this.parent?.children.delete(this)
     this.clear()
+  }
+
+  /**
+   * Asynchronously dispose this container and children (awaits async `onDestroy`,
+   * `dispose`, or `Symbol.asyncDispose` hooks).
+   */
+  async disposeAsync(): Promise<void> {
+    for (const child of Array.from(this.children)) {
+      await child.disposeAsync()
+    }
+    this.children.clear()
+    for (const [scopeId, scopedMap] of Array.from(this.scopedInstances.entries())) {
+      for (const [token, instance] of scopedMap) {
+        await this.invokeDestroyHookAsync(token, instance)
+      }
+      this.scopedInstances.delete(scopeId)
+    }
+    for (const [token, instance] of this.instances) {
+      await this.invokeDestroyHookAsync(token, instance)
+    }
+    this.parent?.children.delete(this)
+    this.clear()
+  }
+
+  /**
+   * Check whether a bound token in this container or an ancestor carries `tag`.
+   */
+  hasTokenTag(token: Token, tag: string): boolean {
+    const binding = this.bindings.get(token)
+    if (binding) {
+      return binding.metadata.tags?.includes(tag) ?? false
+    }
+    return this.parent?.hasTokenTag(token, tag) ?? false
+  }
+
+  private invokeDestroyHookSync(token: Token, instance: any): void {
+    if (!instance || (typeof instance !== 'object' && typeof instance !== 'function'))
+      return
+    try {
+      const binding = this.bindings.get(token)
+      if (binding?.metadata?.onDestroy) {
+        binding.metadata.onDestroy(instance)
+        return
+      }
+      if (typeof instance.onDestroy === 'function') {
+        instance.onDestroy()
+      }
+      else if (typeof instance[Symbol.dispose] === 'function') {
+        instance[Symbol.dispose]()
+      }
+      else if (typeof instance.dispose === 'function') {
+        instance.dispose()
+      }
+    }
+    catch (error) {
+      console.error(`Error disposing instance for ${this.tokenToString(token)}:`, error)
+    }
+  }
+
+  private async invokeDestroyHookAsync(token: Token, instance: any): Promise<void> {
+    if (!instance || (typeof instance !== 'object' && typeof instance !== 'function'))
+      return
+    try {
+      const binding = this.bindings.get(token)
+      if (binding?.metadata?.onDestroy) {
+        await binding.metadata.onDestroy(instance)
+        return
+      }
+      if (typeof instance.onDestroy === 'function') {
+        await instance.onDestroy()
+      }
+      else if (typeof instance[Symbol.asyncDispose] === 'function') {
+        await instance[Symbol.asyncDispose]()
+      }
+      else if (typeof instance[Symbol.dispose] === 'function') {
+        instance[Symbol.dispose]()
+      }
+      else if (typeof instance.dispose === 'function') {
+        await instance.dispose()
+      }
+    }
+    catch (error) {
+      console.error(`Error disposing instance for ${this.tokenToString(token)}:`, error)
+    }
   }
 
   /**
@@ -356,17 +485,18 @@ export class Container {
   }
 
   /**
-   * Add interceptor (unified key with `addInterceptor` via `tokenToString`)
+   * Add interceptor (keyed by exact Token identity)
    */
   intercept<T>(
-    token: string | symbol | ((..._args: any[]) => any),
+    token: Token,
     interceptor: (instance: T, context: ResolutionContext) => T,
   ): this {
-    const key = this.tokenToString(token)
-    if (!this.interceptors.has(key)) {
-      this.interceptors.set(key, [])
+    let list = this.interceptors.get(token)
+    if (!list) {
+      list = []
+      this.interceptors.set(token, list)
     }
-    this.interceptors.get(key)!.push(interceptor)
+    list.push(interceptor)
     return this
   }
 
@@ -394,6 +524,8 @@ export class Container {
 
     context.resolving.add(token)
     context.depth++
+    const previousActive = this.activeContext
+    this.activeContext = context
 
     try {
       // Try to resolve from current container
@@ -443,6 +575,7 @@ export class Container {
       throw new Error(`Cannot resolve: ${this.tokenToString(token)}`)
     }
     finally {
+      this.activeContext = previousActive
       context.resolving.delete(token)
       context.depth--
     }
@@ -459,8 +592,9 @@ export class Container {
     if (scope === 'singleton' && this.instances.has(binding.token)) {
       instance = this.instances.get(binding.token)
     }
-    // Check for scoped or request-scoped instance
-    else if ((scope === 'scoped' || scope === 'request') && (this.scopeId || context.requestId)) {
+    // Check for scoped or request-scoped instance ONLY when an actual scope/requestId exists
+    // (avoids leaking unbounded entries into root.scopedInstances on unscoped resolve())
+    else if ((scope === 'scoped' || scope === 'request') && (context.scopeContainer || this.scopeId || context.requestId)) {
       const scopeOwner = context.scopeContainer ?? this
       const effectiveScopeId = scopeOwner.scopeId || context.requestId!
       let scopedMap = scopeOwner.scopedInstances.get(effectiveScopeId)
@@ -468,7 +602,7 @@ export class Container {
         instance = scopedMap.get(binding.token)
       }
       else {
-        instance = this.createNewInstance<T>(binding, context)
+        instance = this.instantiateBinding<T>(binding, context)
         if (!scopedMap) {
           scopedMap = new Map()
           scopeOwner.scopedInstances.set(effectiveScopeId, scopedMap)
@@ -478,7 +612,7 @@ export class Container {
     }
     // Create new instance
     else {
-      instance = this.createNewInstance<T>(binding, context)
+      instance = this.instantiateBinding<T>(binding, context)
 
       // Store singleton
       if (scope === 'singleton') {
@@ -486,10 +620,9 @@ export class Container {
       }
     }
 
-    // Apply interceptors
-    const tokenKey = this.tokenToString(binding.token)
-    if (this.interceptors.has(tokenKey)) {
-      const interceptors = this.interceptors.get(tokenKey)!
+    // Apply interceptors keyed by exact Token
+    const interceptors = this.interceptors.get(binding.token)
+    if (interceptors) {
       for (const interceptor of interceptors) {
         instance = (interceptor as (inst: T, ctx: ResolutionContext) => T)(instance, context)
       }
@@ -499,11 +632,57 @@ export class Container {
   }
 
   /**
-   * Create new instance from binding
+   * Instantiate a binding eagerly or behind a lazy Proxy when `metadata.lazy` is true.
+   */
+  private instantiateBinding<T>(binding: Binding<T>, context: ResolutionContext): T {
+    if (!binding.metadata.lazy || 'value' in binding || 'instance' in binding) {
+      return this.createNewInstance<T>(binding, context)
+    }
+
+    let initialized = false
+    let realInstance: any
+    const materialize = (): any => {
+      if (!initialized) {
+        realInstance = this.createNewInstance<T>(binding, {
+          ...context,
+          resolving: new Set(),
+          depth: 0,
+        })
+        initialized = true
+      }
+      return realInstance
+    }
+
+    return new Proxy({} as Record<PropertyKey, any>, {
+      get(_target, prop) {
+        const inst = materialize()
+        const value = Reflect.get(inst, prop, inst)
+        return typeof value === 'function' ? value.bind(inst) : value
+      },
+      set(_target, prop, value) {
+        return Reflect.set(materialize(), prop, value)
+      },
+      has(_target, prop) {
+        return Reflect.has(materialize(), prop)
+      },
+      ownKeys() {
+        return Reflect.ownKeys(materialize())
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        return Reflect.getOwnPropertyDescriptor(materialize(), prop)
+      },
+      getPrototypeOf() {
+        return Reflect.getPrototypeOf(materialize())
+      },
+    }) as T
+  }
+
+  /**
+   * Create new instance from binding (supports falsy values like `0`, `false`, `''`, `null`, `undefined`)
    */
   private createNewInstance<T>(binding: Binding<T>, context: ResolutionContext): T {
-    if (binding.value !== undefined) {
-      return binding.value
+    if ('value' in binding) {
+      return binding.value as T
     }
 
     if (binding.factory) {
@@ -511,8 +690,8 @@ export class Container {
       return binding.factory(...dependencies)
     }
 
-    if (binding.instance) {
-      return binding.instance
+    if ('instance' in binding) {
+      return binding.instance as T
     }
 
     if (binding.implementation) {
@@ -624,12 +803,24 @@ export class Container {
       }
     }
 
+    // Merge sparse @Inject metadata with TypeScript design:paramtypes so decorating
+    // only one parameter (e.g. index 1) still resolves other typed parameters.
+    const paramTypes = Reflect.getMetadata?.('design:paramtypes', constructor) as Token[] | undefined
+
     if (injectMetadata) {
-      return injectMetadata.map(meta => meta.token)
+      const mergedLen = Math.max(injectMetadata.length, paramTypes?.length ?? 0)
+      const merged: Token[] = []
+      for (let i = 0; i < mergedLen; i++) {
+        if (injectMetadata[i]?.token !== undefined) {
+          merged[i] = injectMetadata[i]!.token
+        }
+        else if (paramTypes && paramTypes[i] !== undefined) {
+          merged[i] = paramTypes[i]!
+        }
+      }
+      return merged
     }
 
-    // Try to get parameter types from TypeScript metadata
-    const paramTypes = Reflect.getMetadata?.('design:paramtypes', constructor) as Token[]
     if (paramTypes) {
       return paramTypes
     }
@@ -831,10 +1022,26 @@ export class BindingBuilder<T> {
   }
 
   /**
-   * Set as lazy
+   * Set as lazy (returns a Proxy that defers instantiation until first access)
    */
   lazy(): this {
     this.binding.metadata!.lazy = true
+    return this
+  }
+
+  /**
+   * Declare explicit dependencies injected into a factory binding
+   */
+  withDependencies(...dependencies: Token[]): this {
+    this.binding.metadata!.dependencies = dependencies
+    return this
+  }
+
+  /**
+   * Register a destroy lifecycle callback invoked on `dispose()` / `disposeScope()`
+   */
+  onDestroy(callback: (instance: T) => void | Promise<void>): this {
+    this.binding.metadata!.onDestroy = callback
     return this
   }
 

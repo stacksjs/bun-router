@@ -5,7 +5,8 @@
  * conditional service resolution, and dynamic binding based on runtime context
  */
 
-import type { Binding, ResolutionContext, Token } from './container'
+import type { Binding, ContainerOptions, ResolutionContext, Token, TypedToken } from './container'
+import { CircularDependencyException } from '../errors/router-errors'
 import { Container } from './container'
 
 // Contextual binding interfaces
@@ -176,14 +177,15 @@ export class DefaultContextualBindingBuilder<T> implements ContextualBindingBuil
   }
 
   /**
-   * Add tag condition
+   * Add tag condition (checks actual binding tags on parent token, not token name substring)
    */
   whenTag(tag: string): ContextualBindingBuilder<T> {
     const condition: BindingCondition = {
       type: 'tag',
       predicate: (context) => {
-        // Check if the requesting context has the specified tag
-        return context.parent?.token?.toString().includes(tag) ?? false
+        if (!context.parent)
+          return false
+        return context.container.hasTokenTag(context.parent.token, tag)
       },
       description: `Parent has tag: ${tag}`,
     }
@@ -287,10 +289,22 @@ export class ContextualContainer extends Container {
   private contextualBindings = new Map<Token, ContextualBinding[]>()
   private contextualSingletons = new WeakMap<ContextualBinding, unknown>()
   private environmentManager: EnvironmentManager
+  private contextualParent?: ContextualContainer
 
-  constructor(options?: any) {
+  constructor(options?: ContainerOptions, environmentManager?: EnvironmentManager) {
     super(options)
-    this.environmentManager = new EnvironmentManager()
+    this.environmentManager = environmentManager ?? new EnvironmentManager()
+  }
+
+  /**
+   * Create a child ContextualContainer that preserves contextual bindings & environment manager
+   */
+  override createChild(options?: ContainerOptions): ContextualContainer {
+    const child = new ContextualContainer(options, this.environmentManager)
+    ;(child as any).parent = this
+    child.contextualParent = this
+    ;(this as any).children.add(child)
+    return child
   }
 
   /**
@@ -344,49 +358,78 @@ export class ContextualContainer extends Container {
   }
 
   /**
-   * Override resolve to seed current environment
+   * Override resolve to seed current environment (without leaking root scopedInstances)
    */
-  resolve<T>(token: Token, context?: Partial<ResolutionContext>): T {
+  override resolve<T>(token: TypedToken<T>, context?: Partial<ResolutionContext>): T
+  override resolve<T>(token: abstract new (...args: never[]) => T, context?: Partial<ResolutionContext>): T
+  override resolve<T>(token: Token, context?: Partial<ResolutionContext>): T
+  override resolve<T>(token: Token, context?: Partial<ResolutionContext>): T {
+    const active = this.activeContext
     const resolutionContext: ResolutionContext = {
       container: this as Container,
+      scopeContainer: context?.scopeContainer ?? active?.scopeContainer ?? ((this as any).scopeId ? this : undefined),
       token,
-      environment: context?.environment || this.environmentManager.getCurrentEnvironment(),
-      requestId: context?.requestId || this.generateContextualRequestId(),
-      depth: context?.depth || 0,
-      resolving: context?.resolving || new Set(),
-      parent: context?.parent,
+      environment: context?.environment || active?.environment || this.environmentManager.getCurrentEnvironment(),
+      requestId: context?.requestId ?? active?.requestId ?? (this as any).scopeId,
+      depth: context?.depth ?? active?.depth ?? 0,
+      resolving: context?.resolving ?? active?.resolving ?? new Set(),
+      parent: context?.parent ?? active ?? undefined,
     }
 
     return this.resolveInternal<T>(token, resolutionContext)
   }
 
   /**
-   * Override resolveInternal so both top-level and transitive dependencies check contextual bindings
+   * Override resolveInternal so contextual bindings enforce cycle & depth checks
+   * and delegate cleanly to parent ContextualContainers when unbound locally.
    */
   protected override resolveInternal<T>(token: Token, context: ResolutionContext): T {
     const contextualBinding = this.findContextualBinding(token, context)
     if (contextualBinding) {
-      return this.createInstanceFromContextualBinding<T>(contextualBinding, context)
+      if (context.resolving.has(token)) {
+        const chain = Array.from(context.resolving).map(t => (typeof t === 'function' ? t.name || 'anonymous' : String(t)))
+        chain.push(typeof token === 'function' ? token.name || 'anonymous' : String(token))
+        throw new CircularDependencyException(chain)
+      }
+      if (context.depth > ((this as any).options?.maxDepth ?? 50)) {
+        throw new Error(`Maximum resolution depth exceeded for contextual binding: ${String(token)}`)
+      }
+
+      context.resolving.add(token)
+      context.depth++
+      const previousActive = this.activeContext
+      this.activeContext = context
+      try {
+        return this.createInstanceFromContextualBinding<T>(contextualBinding, context)
+      }
+      finally {
+        this.activeContext = previousActive
+        context.resolving.delete(token)
+        context.depth--
+      }
     }
 
     return super.resolveInternal<T>(token, context)
   }
 
   /**
-   * Find matching contextual binding
+   * Find matching contextual binding (walks up parent ContextualContainers if needed)
    */
   private findContextualBinding(
     token: Token,
     context: ResolutionContext,
   ): ContextualBinding | undefined {
     const bindings = this.contextualBindings.get(token)
-    if (!bindings)
-      return undefined
-
-    for (const binding of bindings) {
-      if (this.evaluateConditions(binding.conditions, context)) {
-        return binding
+    if (bindings) {
+      for (const binding of bindings) {
+        if (this.evaluateConditions(binding.conditions, context)) {
+          return binding
+        }
       }
+    }
+
+    if (this.contextualParent) {
+      return this.contextualParent.findContextualBinding(token, context)
     }
 
     return undefined

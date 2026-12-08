@@ -198,20 +198,23 @@ function createRouteDecorator(method: string, path: string, options?: { middlewa
 }
 
 /**
- * UseMiddleware decorator - applies middleware to a class or method
+ * UseMiddleware decorator - applies middleware to a class or method.
+ * Stacking multiple `@UseMiddleware(...)` decorators preserves all middleware in declaration order.
  */
 export function UseMiddleware(...middleware: Function[]): ClassDecorator & MethodDecorator {
   return function (target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor) {
     if (propertyKey && descriptor) {
-      // Method decorator — stored under dedicated symbol so class middleware is never clobbered
+      // Method decorator — merge with existing stacked method middleware (decorators evaluate bottom-up)
       if (!target.constructor[METHOD_MIDDLEWARE_METADATA_KEY]) {
         target.constructor[METHOD_MIDDLEWARE_METADATA_KEY] = new Map()
       }
-      target.constructor[METHOD_MIDDLEWARE_METADATA_KEY].set(propertyKey, middleware)
+      const existing: Function[] = target.constructor[METHOD_MIDDLEWARE_METADATA_KEY].get(propertyKey) ?? []
+      target.constructor[METHOD_MIDDLEWARE_METADATA_KEY].set(propertyKey, [...middleware, ...existing])
     }
     else {
-      // Class decorator
-      target[MIDDLEWARE_METADATA_KEY] = middleware
+      // Class decorator — merge with existing stacked class middleware
+      const existing: Function[] = Array.isArray(target[MIDDLEWARE_METADATA_KEY]) ? target[MIDDLEWARE_METADATA_KEY] : []
+      target[MIDDLEWARE_METADATA_KEY] = [...middleware, ...existing]
     }
     return descriptor || target
   }
@@ -335,32 +338,26 @@ export class DecoratorContainer extends Container {
   }
 
   /**
-   * Enhanced resolve method that handles decorator metadata
+   * Enhanced resolve method that auto-registers `@Injectable` classes BEFORE resolving
+   * (without catching/masking constructor or circular dependency errors).
    */
-  resolve<T>(token: string | symbol | Function, context?: ResolutionContext): T {
-    // Check if token is a class with injectable metadata
-    if (typeof token === 'function') {
+  resolve<T>(token: string | symbol | Function, context?: Partial<ResolutionContext>): T {
+    if (typeof token === 'function' && !this.isBound(token)) {
       const metadata = MetadataReader.getInjectableMetadata(token)
       if (metadata) {
-        // Auto-register if not already registered
-        try {
-          // Try to resolve first to see if it exists
-          return super.resolve<T>(token, context)
-        }
-        catch {
-          // If it doesn't exist, register it
-          const scope = metadata.scope || 'transient'
-          switch (scope) {
-            case 'singleton':
-              this.singleton(token, token as any)
-              break
-            case 'transient':
-              this.transient(token, token as any)
-              break
-            default:
-              this.transient(token, token as any)
-          }
-        }
+        const scope = metadata.scope || 'transient'
+        const builder = this.bind<T>(token).to(token as new (..._args: any[]) => T)
+        if (scope === 'singleton')
+          builder.inSingletonScope()
+        else if (scope === 'scoped')
+          builder.inScopedScope()
+        else if (scope === 'request')
+          builder.inRequestScope()
+        else
+          builder.inTransientScope()
+        if (metadata.tags?.length)
+          builder.withTags(...metadata.tags)
+        builder.build()
       }
     }
 

@@ -242,15 +242,19 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
       visit(p)
     }
 
-    // Register all providers first
+    // Register eager (non-deferred) providers first
     for (const provider of ordered) {
+      if (this.deferredProviders.has(provider.name))
+        continue
       if (!this.loadedProviders.has(provider.name)) {
         await this.loadProvider(provider)
       }
     }
 
-    // Boot all providers
+    // Boot eager (non-deferred) providers
     for (const provider of ordered) {
+      if (this.deferredProviders.has(provider.name))
+        continue
       if (!this.bootedProviders.has(provider.name)) {
         await this.bootProvider(provider)
       }
@@ -419,10 +423,11 @@ export class LoggingServiceProvider extends BaseServiceProvider {
   readonly priority = 90
 
   register(container: Container): void {
-    // Register logger factory
-    container.factory('logger', (config: ConfigService) => {
-      return new Logger(config.get('logging', {}))
-    })
+    // Register logger factory with explicit 'config' dependency
+    container.bind('logger')
+      .toFactory((config: ConfigService) => new Logger(config.get('logging', {})))
+      .withDependencies('config')
+      .build()
 
     // Register console logger for development
     this.forEnvironment(container, 'development')
@@ -436,6 +441,7 @@ export class LoggingServiceProvider extends BaseServiceProvider {
       .toFactory((config: ConfigService) =>
         new FileLogger(config.get('logging.file', './app.log')),
       )
+      .withDependencies('config')
       .build()
   }
 }
@@ -491,6 +497,7 @@ export class CacheServiceProvider extends BaseServiceProvider {
       .toFactory((config: ConfigService) =>
         new RedisCache(config.get('cache.redis')),
       )
+      .withDependencies('config')
       .build()
   }
 }
@@ -519,7 +526,10 @@ export class ValidationServiceProvider extends BaseServiceProvider {
   register(container: Container): void {
     // Register validation services
     container.singleton('validator', Validator)
-    container.factory('validationPipe', (validator: Validator) => new ValidationPipe(validator))
+    container.bind('validationPipe')
+      .toFactory((validator: Validator) => new ValidationPipe(validator))
+      .withDependencies('validator')
+      .build()
   }
 }
 

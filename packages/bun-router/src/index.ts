@@ -24,10 +24,11 @@ export {
   BindingBuilder,
   Container,
   createContainer,
+  createToken,
   getContainer,
   setContainer,
 } from './container/container'
-export type { Binding, BindingScope, ContainerOptions, ResolutionContext, Token } from './container/container'
+export type { Binding, BindingScope, ContainerOptions, ResolutionContext, Token, TypedToken } from './container/container'
 export { ContextualContainer, EnvironmentManager } from './container/contextual-binding'
 export { DefaultServiceProviderManager } from './container/service-provider'
 
