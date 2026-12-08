@@ -98,8 +98,13 @@ export interface ResponseFactory {
  * response itself does. A caller's own `Content-Length` still wins.
  */
 const sharedTextEncoder = new TextEncoder()
+const EPOCH_DATE = new Date(0)
 
-function buildContentDisposition(filename: string, disposition: 'attachment' | 'inline' = 'attachment'): string {
+function sanitizeCookieAttr(val: string): string {
+  return val.replace(/[;\r\n\0]/g, '')
+}
+
+export function buildContentDisposition(filename: string, disposition: 'attachment' | 'inline' = 'attachment'): string {
   const safeName = filename
     .replace(/[/\\]/g, '_')
     .replace(/[\r\n\0"]/g, '')
@@ -111,6 +116,35 @@ function buildContentDisposition(filename: string, disposition: 'attachment' | '
   const encoded = encodeURIComponent(safeName)
     .replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
   return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`
+}
+
+export function serializeCookie(name: string, value: string, options: ResponseCookieOptions): string {
+  let cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}`
+
+  if (options.maxAge !== undefined && Number.isFinite(options.maxAge)) {
+    cookie += `; Max-Age=${Math.trunc(options.maxAge)}`
+  }
+  if (options.expires instanceof Date && !Number.isNaN(options.expires.getTime())) {
+    cookie += `; Expires=${options.expires.toUTCString()}`
+  }
+  if (options.httpOnly) {
+    cookie += '; HttpOnly'
+  }
+  const sameSiteLower = options.sameSite?.toLowerCase()
+  if (options.secure || sameSiteLower === 'none') {
+    cookie += '; Secure'
+  }
+  if (options.path) {
+    cookie += `; Path=${sanitizeCookieAttr(options.path)}`
+  }
+  if (options.domain) {
+    cookie += `; Domain=${sanitizeCookieAttr(options.domain)}`
+  }
+  if (sameSiteLower === 'strict' || sameSiteLower === 'lax' || sameSiteLower === 'none') {
+    cookie += `; SameSite=${sameSiteLower.charAt(0).toUpperCase() + sameSiteLower.slice(1)}`
+  }
+
+  return cookie
 }
 
 function sanitizeRedirectLocation(url: string): string {
@@ -555,61 +589,31 @@ export class ResponseBuilder {
    * Apply cookies to response
    */
   private applyCookies(res: Response): Response {
+    // Zero-cookie fast path: avoid cloning Headers and rebuilding Response
+    if (this._cookies.length === 0 && this._deleteCookies.length === 0) {
+      return res
+    }
+
     const newHeaders = new Headers(res.headers)
 
     // Add cookies
     for (const { name, value, options } of this._cookies) {
-      const cookie = this.serializeCookie(name, value, options)
-      newHeaders.append('Set-Cookie', cookie)
+      newHeaders.append('Set-Cookie', serializeCookie(name, value, options))
     }
 
     // Delete cookies
     for (const { name, options } of this._deleteCookies) {
-      const cookie = this.serializeCookie(name, '', {
+      newHeaders.append('Set-Cookie', serializeCookie(name, '', {
         ...options,
         maxAge: 0,
-        expires: new Date(0),
-      })
-      newHeaders.append('Set-Cookie', cookie)
+        expires: EPOCH_DATE,
+      }))
     }
 
     return new Response(res.body, {
       status: res.status,
       headers: newHeaders,
     })
-  }
-
-  /**
-   * Serialize cookie to string
-   */
-  private serializeCookie(name: string, value: string, options: ResponseCookieOptions): string {
-    const sanitizeAttr = (val: string): string => val.replace(/[;\r\n\0]/g, '')
-    let cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}`
-
-    if (options.maxAge !== undefined && Number.isFinite(options.maxAge)) {
-      cookie += `; Max-Age=${Math.trunc(options.maxAge)}`
-    }
-    if (options.expires instanceof Date && !Number.isNaN(options.expires.getTime())) {
-      cookie += `; Expires=${options.expires.toUTCString()}`
-    }
-    if (options.httpOnly) {
-      cookie += '; HttpOnly'
-    }
-    const sameSiteLower = options.sameSite?.toLowerCase()
-    if (options.secure || sameSiteLower === 'none') {
-      cookie += '; Secure'
-    }
-    if (options.path) {
-      cookie += `; Path=${sanitizeAttr(options.path)}`
-    }
-    if (options.domain) {
-      cookie += `; Domain=${sanitizeAttr(options.domain)}`
-    }
-    if (sameSiteLower === 'strict' || sameSiteLower === 'lax' || sameSiteLower === 'none') {
-      cookie += `; SameSite=${sameSiteLower.charAt(0).toUpperCase() + sameSiteLower.slice(1)}`
-    }
-
-    return cookie
   }
 }
 

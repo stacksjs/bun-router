@@ -64,15 +64,24 @@ export const DEFAULT_COMPRESSION: Required<CompressionOptions> = {
  * wasted CPU cycle and a wasted byte, while failing to compress is only a
  * missed saving.
  */
+const COMPRESSIBLE_EXACT_TYPES = new Set([
+  'application/json',
+  'application/javascript',
+  'application/x-javascript',
+  'application/xml',
+  'application/graphql',
+  'application/x-ndjson',
+])
+
 export function isCompressible(contentType: string | null): boolean {
   if (!contentType)
     return false
 
-  // Bun emits these exact lowercase shapes for the two most common route
+  // Bun emits these exact lowercase shapes for the most common route
   // responses. Keep the normalizing path below for user-supplied casing and
   // whitespace, but do not split and lowercase values that are already in
   // their canonical form.
-  if (contentType === 'application/json')
+  if (contentType === 'application/json' || contentType === 'application/json; charset=utf-8')
     return true
 
   if (contentType.startsWith('text/')) {
@@ -84,7 +93,8 @@ export function isCompressible(contentType: string | null): boolean {
     return boundary > 32 && boundary !== 59
   }
 
-  const type = contentType.split(';')[0]?.trim().toLowerCase() ?? ''
+  const semiIdx = contentType.indexOf(';')
+  const type = (semiIdx === -1 ? contentType : contentType.slice(0, semiIdx)).trim().toLowerCase()
 
   /*
    * Never server-sent events.
@@ -103,14 +113,7 @@ export function isCompressible(contentType: string | null): boolean {
   if (type.endsWith('+json') || type.endsWith('+xml'))
     return true
 
-  return [
-    'application/json',
-    'application/javascript',
-    'application/x-javascript',
-    'application/xml',
-    'application/graphql',
-    'application/x-ndjson',
-  ].includes(type)
+  return COMPRESSIBLE_EXACT_TYPES.has(type)
 }
 
 /**
@@ -130,9 +133,16 @@ interface EncodingNegotiation {
   identityAllowed: boolean
 }
 
+const NEGOTIATION_CACHE = new Map<string, EncodingNegotiation>()
+const NO_ENCODING_RESULT: EncodingNegotiation = { encoding: null, identityAllowed: true }
+
 function negotiateResponseEncoding(header: string | null): EncodingNegotiation {
   if (!header)
-    return { encoding: null, identityAllowed: true }
+    return NO_ENCODING_RESULT
+
+  const cached = NEGOTIATION_CACHE.get(header)
+  if (cached !== undefined)
+    return cached
 
   let gzip: number | undefined
   let deflate: number | undefined
@@ -166,14 +176,23 @@ function negotiateResponseEncoding(header: string | null): EncodingNegotiation {
   gzip ??= wildcard ?? 0
   deflate ??= wildcard ?? 0
   const identityAllowed = identity !== undefined ? identity > 0 : wildcard !== 0
+  let result: EncodingNegotiation
   if (identity !== undefined && identity > Math.max(gzip, deflate))
-    return { encoding: null, identityAllowed }
-  if (gzip > 0 && gzip >= deflate)
-    return { encoding: 'gzip', identityAllowed }
-  if (deflate > 0)
-    return { encoding: 'deflate', identityAllowed }
+    result = { encoding: null, identityAllowed }
+  else if (gzip > 0 && gzip >= deflate)
+    result = { encoding: 'gzip', identityAllowed }
+  else if (deflate > 0)
+    result = { encoding: 'deflate', identityAllowed }
+  else
+    result = { encoding: null, identityAllowed }
 
-  return { encoding: null, identityAllowed }
+  if (NEGOTIATION_CACHE.size >= 64) {
+    const oldest = NEGOTIATION_CACHE.keys().next().value
+    if (oldest !== undefined)
+      NEGOTIATION_CACHE.delete(oldest)
+  }
+  NEGOTIATION_CACHE.set(header, result)
+  return result
 }
 
 /**
@@ -234,9 +253,9 @@ export function shouldCompress(response: Response, encoding: string | null, thre
 export function applyResponseCompression(
   response: Response,
   request: Request,
-  options: CompressionOptions = {},
+  options?: CompressionOptions,
 ): Response | Promise<Response> {
-  const enabled = options.enabled ?? DEFAULT_COMPRESSION.enabled
+  const enabled = options?.enabled ?? DEFAULT_COMPRESSION.enabled
 
   if (!enabled)
     return response
@@ -251,7 +270,8 @@ export function applyResponseCompression(
   if (response.status < 200 || response.status === 204 || response.status === 205)
     return response
 
-  const threshold = options.threshold ?? DEFAULT_COMPRESSION.threshold
+  const threshold = options?.threshold ?? DEFAULT_COMPRESSION.threshold
+  const level = options?.level ?? DEFAULT_COMPRESSION.level
   const acceptEncoding = request.headers.get('accept-encoding')
   const length = acceptEncoding ? parseContentLength(headers.get('content-length')) : Number.NaN
   const belowThreshold = Number.isFinite(length) && !(length >= threshold)
@@ -301,7 +321,7 @@ export function applyResponseCompression(
    * have made bigger. `/api/health` is 356 bytes, and it was being compressed.
    */
   if (!Number.isFinite(length))
-    return compressUnknownLengthResponse(response, encoding as 'gzip' | 'deflate', threshold)
+    return compressUnknownLengthResponse(response, encoding as 'gzip' | 'deflate', threshold, level)
 
   return createCompressedResponse(
     response,
@@ -344,6 +364,7 @@ async function compressUnknownLengthResponse(
   response: Response,
   encoding: 'gzip' | 'deflate',
   threshold: number,
+  level: CompressionLevel,
 ): Promise<Response> {
   const peeked = await peekBody(response.body as ReadableStream<Uint8Array>, threshold)
 
@@ -355,6 +376,25 @@ async function compressUnknownLengthResponse(
     headers.set('Content-Length', String(peeked.size))
 
     return new Response(peeked.body, { status: response.status, statusText: response.statusText, headers })
+  }
+
+  // When the entire body already ended during the peek, compress synchronously
+  // via Bun.gzipSync / Bun.deflateSync with exact Content-Length — avoids
+  // spinning up a ReadableStream + CompressionStream pair.
+  if (peeked.ended && peeked.body instanceof Uint8Array) {
+    const headers = new Headers(response.headers)
+    headers.set('Content-Encoding', encoding)
+    appendVary(headers, 'Accept-Encoding')
+    const etag = headers.get('etag')
+    if (etag && !etag.startsWith('W/')) {
+      headers.set('ETag', `W/${etag}`)
+    }
+    headers.delete('Accept-Ranges')
+    const compressed = encoding === 'gzip'
+      ? Bun.gzipSync(peeked.body as Uint8Array<ArrayBuffer>, { level })
+      : Bun.deflateSync(peeked.body as Uint8Array<ArrayBuffer>, { level })
+    headers.set('Content-Length', String(compressed.byteLength))
+    return new Response(compressed, { status: response.status, statusText: response.statusText, headers })
   }
 
   return createCompressedResponse(response, peekedStream(peeked), encoding)
@@ -501,7 +541,7 @@ export async function peekBody(
   return { body: stream, size, ended }
 }
 
-/** Add to `Vary` without dropping what is already there. */
+/** Add to `Vary` without dropping what is already there (zero-allocation scan). */
 export function appendVary(headers: Headers, value: string): void {
   const existing = headers.get('vary')
 
@@ -510,10 +550,26 @@ export function appendVary(headers: Headers, value: string): void {
     return
   }
 
-  const parts = existing.split(',').map(part => part.trim().toLowerCase())
-
-  if (parts.includes('*') || parts.includes(value.toLowerCase()))
-    return
+  const target = value.toLowerCase()
+  const len = existing.length
+  let pos = 0
+  while (pos < len) {
+    let comma = existing.indexOf(',', pos)
+    if (comma === -1)
+      comma = len
+    let start = pos
+    let end = comma
+    while (start < end && existing.charCodeAt(start) <= 32) start++
+    while (end > start && existing.charCodeAt(end - 1) <= 32) end--
+    const tokenLen = end - start
+    if (tokenLen === 1 && existing.charCodeAt(start) === 42) { // '*'
+      return
+    }
+    if (tokenLen === target.length && existing.slice(start, end).toLowerCase() === target) {
+      return
+    }
+    pos = comma + 1
+  }
 
   headers.set('Vary', `${existing}, ${value}`)
 }

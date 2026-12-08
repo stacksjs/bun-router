@@ -40,11 +40,17 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
     },
 
     /**
-     * Optimized route matching using trie structure
+     * Optimized route matching using O(1) static map fast path + RouteTrie
      */
     matchRoute: {
       value(path: string, method: HTTPMethod, domain?: string, pathIsNormalized = false): MatchResult | undefined {
         this.initializeRouteCompiler()
+
+        // Flush any deferred `.where()` constraint updates in a single rebuild
+        if (this._trieDirty) {
+          this._trieDirty = false
+          this.rebuildRouteCompiler()
+        }
 
         // Try domain-scoped routes first (supports exact, wildcard *.example.com, and {param}.example.com)
         if (domain && this._hasDomainRoutes) {
@@ -54,23 +60,35 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
           }
         }
 
-        // Fall back to global trie & routes
-        const match = this.routeCompiler.match(path, method)
+        // O(1) static route fast path — zero string concat, zero trie walk
+        const normalizedPath = pathIsNormalized ? path : (path.includes('?') || path.includes('#') ? new URL(path, 'http://localhost').pathname : path)
+        const staticMethodMap = this.staticRoutes.get(method)
+        if (staticMethodMap) {
+          const staticRoute = staticMethodMap.get(normalizedPath)
+          if (staticRoute) {
+            return { route: staticRoute, params: {} }
+          }
+        }
 
-        if (match && (!domain || !match.route.domain || match.route.domain === domain)) {
+        // Dynamic/parameterized routes via compiled RouteTrie
+        const match = this.routeCompiler.match(normalizedPath, method)
+        if (match && (!domain || !match.route.domain || match.route.domain.toLowerCase() === domain.toLowerCase())) {
           return match
         }
 
-        // Fallback to linear matching for edge cases
-        const fallback = this.fallbackMatchRoute(path, method, undefined, pathIsNormalized, false)
-        if (fallback) {
-          return fallback
+        // Only fall back to linear scan if routes were pushed directly into `this.routes`
+        // outside `addRoute()` (avoiding O(2N) scans on every normal 404!)
+        if (this.routes.length > this.routeCompiler.routeCount) {
+          const fallback = this.fallbackMatchRoute(normalizedPath, method, undefined, true, false)
+          if (fallback) {
+            return fallback
+          }
         }
 
         // A HEAD request is served by the matching GET route when no
         // explicit HEAD route exists (RFC 9110 §9.3.2)
         if (method === 'HEAD') {
-          return this.matchRoute(path, 'GET', domain, pathIsNormalized)
+          return this.matchRoute(normalizedPath, 'GET', domain, true)
         }
 
         return undefined
@@ -188,6 +206,10 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
     getRouteStats: {
       value() {
         this.initializeRouteCompiler()
+        if (this._trieDirty) {
+          this._trieDirty = false
+          this.rebuildRouteCompiler()
+        }
         return this.routeCompiler.getStats()
       },
       writable: true,
@@ -224,6 +246,10 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
     getRoutesByMethod: {
       value() {
         this.initializeRouteCompiler()
+        if (this._trieDirty) {
+          this._trieDirty = false
+          this.rebuildRouteCompiler()
+        }
         return this.routeCompiler.getRoutesByMethod()
       },
       writable: true,
@@ -236,6 +262,10 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
     getRouteConflicts: {
       value() {
         this.initializeRouteCompiler()
+        if (this._trieDirty) {
+          this._trieDirty = false
+          this.rebuildRouteCompiler()
+        }
         return this.routeCompiler.getRouteConflicts()
       },
       writable: true,

@@ -86,8 +86,8 @@ export interface Collection<T> {
 export class CollectionImpl<T> implements Collection<T> {
   items: T[]
 
-  constructor(items: T[]) {
-    this.items = [...items]
+  constructor(items: T[], copy = true) {
+    this.items = copy ? [...items] : items
   }
 
   count(): number {
@@ -103,11 +103,11 @@ export class CollectionImpl<T> implements Collection<T> {
   }
 
   map<U>(fn: (item: T, index: number) => U): Collection<U> {
-    return new CollectionImpl(this.items.map(fn))
+    return new CollectionImpl(this.items.map(fn), false)
   }
 
   filter(fn: (item: T, index: number) => boolean): Collection<T> {
-    return new CollectionImpl(this.items.filter(fn))
+    return new CollectionImpl(this.items.filter(fn), false)
   }
 
   find(fn: (item: T, index: number) => boolean): T | undefined {
@@ -135,11 +135,11 @@ export class CollectionImpl<T> implements Collection<T> {
   }
 
   pluck<K extends keyof T>(key: K): Collection<T[K]> {
-    return new CollectionImpl(this.items.map(item => item[key]))
+    return new CollectionImpl(this.items.map(item => item[key]), false)
   }
 
   unique(): Collection<T> {
-    return new CollectionImpl([...new Set(this.items)])
+    return new CollectionImpl([...new Set(this.items)], false)
   }
 
   sortBy<K extends keyof T>(key: K, direction: 'asc' | 'desc' = 'asc'): Collection<T> {
@@ -152,7 +152,7 @@ export class CollectionImpl<T> implements Collection<T> {
         return direction === 'asc' ? 1 : -1
       return 0
     })
-    return new CollectionImpl(sorted)
+    return new CollectionImpl(sorted, false)
   }
 
   groupBy<K extends keyof T>(key: K): Map<T[K], Collection<T>> {
@@ -166,7 +166,7 @@ export class CollectionImpl<T> implements Collection<T> {
     }
     const result = new Map<T[K], Collection<T>>()
     for (const [k, v] of groups) {
-      result.set(k, new CollectionImpl(v))
+      result.set(k, new CollectionImpl(v, false))
     }
     return result
   }
@@ -177,21 +177,21 @@ export class CollectionImpl<T> implements Collection<T> {
     }
     const chunks: Collection<T>[] = []
     for (let i = 0; i < this.items.length; i += size) {
-      chunks.push(new CollectionImpl(this.items.slice(i, i + size)))
+      chunks.push(new CollectionImpl(this.items.slice(i, i + size), false))
     }
-    return new CollectionImpl(chunks)
+    return new CollectionImpl(chunks, false)
   }
 
   take(count: number): Collection<T> {
-    return new CollectionImpl(this.items.slice(0, count))
+    return new CollectionImpl(this.items.slice(0, count), false)
   }
 
   skip(count: number): Collection<T> {
-    return new CollectionImpl(this.items.slice(count))
+    return new CollectionImpl(this.items.slice(count), false)
   }
 
   reverse(): Collection<T> {
-    return new CollectionImpl([...this.items].reverse())
+    return new CollectionImpl([...this.items].reverse(), false)
   }
 
   sum(key?: keyof T): number {
@@ -428,82 +428,69 @@ export interface EnhancedRequestMethods {
 }
 
 // ============================================================================
-// Request Enhancement
+// Request Enhancement (shared prototype — zero per-request closure allocation)
 // ============================================================================
 
-/**
- * Enhance request with additional methods
- */
-export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedRequest & EnhancedRequestMethods {
-  const enhanced = request as EnhancedRequest & EnhancedRequestMethods & {
-    _validatedData?: ValidatedData
-    _oldInput?: RequestInput
+type InternalEnhancedRequest = EnhancedRequest & EnhancedRequestMethods & {
+  _validatedData?: ValidatedData
+  _oldInput?: RequestInput
+  _cachedInput?: RequestInput | null
+  _cachedJsonBody?: unknown
+  _cachedFormBody?: unknown
+}
+
+function getMergedRequestInput(req: InternalEnhancedRequest): RequestInput {
+  if (
+    req._cachedInput
+    && req._cachedJsonBody === req.jsonBody
+    && req._cachedFormBody === req.formBody
+  ) {
+    return req._cachedInput
   }
 
-  // Merged input (query + JSON body + form body + route params).
-  // Memoized: many of the helpers below call this several times per
-  // request, and the merge result only changes when a body is parsed
-  // later — so the cache keys off the body object identities.
-  let cachedInput: RequestInput | null = null
-  let cachedJsonBody: unknown
-  let cachedFormBody: unknown
+  const input = Object.create(null) as RequestInput
 
-  const getAllInput = (): RequestInput => {
-    if (cachedInput
-      && cachedJsonBody === request.jsonBody
-      && cachedFormBody === request.formBody) {
-      return cachedInput
+  if (req.query) {
+    for (const [key, value] of Object.entries(req.query)) {
+      if (!UNSAFE_INPUT_KEYS.has(key))
+        input[key] = value as InputValue
     }
-
-    const input = Object.create(null) as RequestInput
-
-    // Query parameters
-    if (request.query) {
-      for (const [key, value] of Object.entries(request.query)) {
-        if (!UNSAFE_INPUT_KEYS.has(key))
-          input[key] = value as InputValue
-      }
-    }
-
-    // JSON body (plain object only)
-    if (request.jsonBody && typeof request.jsonBody === 'object' && !Array.isArray(request.jsonBody)) {
-      for (const [key, value] of Object.entries(request.jsonBody as Record<string, unknown>)) {
-        if (!UNSAFE_INPUT_KEYS.has(key))
-          input[key] = value as InputValue
-      }
-    }
-
-    // Form body
-    if (request.formBody && typeof request.formBody === 'object') {
-      for (const [key, value] of Object.entries(request.formBody)) {
-        if (!UNSAFE_INPUT_KEYS.has(key))
-          input[key] = value as InputValue
-      }
-    }
-
-    // Route params
-    if (request.params) {
-      for (const [key, value] of Object.entries(request.params)) {
-        if (!UNSAFE_INPUT_KEYS.has(key))
-          input[key] = value
-      }
-    }
-
-    cachedInput = input
-    cachedJsonBody = request.jsonBody
-    cachedFormBody = request.formBody
-    return input
   }
 
-  /**
-   * Validate the request and return ONLY validated keys declared in `rules`
-   * (prevents mass assignment of undeclared fields).
-   */
-  enhanced.validate = async <T extends Record<string, unknown>>(
+  if (req.jsonBody && typeof req.jsonBody === 'object' && !Array.isArray(req.jsonBody)) {
+    for (const [key, value] of Object.entries(req.jsonBody as Record<string, unknown>)) {
+      if (!UNSAFE_INPUT_KEYS.has(key))
+        input[key] = value as InputValue
+    }
+  }
+
+  if (req.formBody && typeof req.formBody === 'object') {
+    for (const [key, value] of Object.entries(req.formBody)) {
+      if (!UNSAFE_INPUT_KEYS.has(key))
+        input[key] = value as InputValue
+    }
+  }
+
+  if (req.params) {
+    for (const [key, value] of Object.entries(req.params)) {
+      if (!UNSAFE_INPUT_KEYS.has(key))
+        input[key] = value
+    }
+  }
+
+  req._cachedInput = input
+  req._cachedJsonBody = req.jsonBody
+  req._cachedFormBody = req.formBody
+  return input
+}
+
+const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
+  async validate<T extends Record<string, unknown>>(
+    this: InternalEnhancedRequest,
     rules: ValidationRules,
     messages?: Record<string, string>,
-  ): Promise<T> => {
-    const input = getAllInput()
+  ): Promise<T> {
+    const input = getMergedRequestInput(this)
     const validator = messages && Object.keys(messages).length > 0
       ? new Validator({ customMessages: messages })
       : sharedDefaultValidator
@@ -516,7 +503,6 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
       throw error
     }
 
-    // Extract ONLY fields explicitly declared in `rules`
     const validated: Record<string, unknown> = {}
     for (const ruleKey of Object.keys(rules)) {
       const topKey = ruleKey.split('.')[0]!
@@ -525,50 +511,40 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
       }
     }
 
-    enhanced._validatedData = validated as ValidatedData
+    this._validatedData = validated as ValidatedData
     return validated as T
-  }
+  },
 
-  /**
-   * Get validated data as typed object
-   */
-  enhanced.getValidated = <T extends Record<string, unknown>>(): T => {
-    return (enhanced._validatedData || {}) as T
-  }
+  getValidated<T extends Record<string, unknown>>(this: InternalEnhancedRequest): T {
+    return (this._validatedData || {}) as T
+  },
 
-  /**
-   * Get safe validated data wrapper
-   */
-  enhanced.safe = <T extends Record<string, unknown>>(): SafeData<T> => {
-    return createSafeData(enhanced.getValidated<T>())
-  }
+  safe<T extends Record<string, unknown>>(this: InternalEnhancedRequest): SafeData<T> {
+    return createSafeData(this.getValidated<T>())
+  },
 
-  /**
-   * Execute callback when input has a value
-   */
-  enhanced.whenHas = <T>(
+  whenHas<T>(
+    this: InternalEnhancedRequest,
     key: string,
     callback: (value: T) => void,
     defaultCallback?: () => void,
-  ): void => {
-    const input = getAllInput()
+  ): void {
+    const input = getMergedRequestInput(this)
     if (Object.hasOwn(input, key) && input[key] !== undefined) {
       callback(input[key] as T)
     }
     else if (defaultCallback) {
       defaultCallback()
     }
-  }
+  },
 
-  /**
-   * Execute callback when input is filled
-   */
-  enhanced.whenFilled = <T>(
+  whenFilled<T>(
+    this: InternalEnhancedRequest,
     key: string,
     callback: (value: T) => void,
     defaultCallback?: () => void,
-  ): void => {
-    const input = getAllInput()
+  ): void {
+    const input = getMergedRequestInput(this)
     const value = input[key]
     const isFilled = value !== undefined
       && value !== null
@@ -581,106 +557,73 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
     else if (defaultCallback) {
       defaultCallback()
     }
-  }
+  },
 
-  /**
-   * Parse date input
-   */
-  enhanced.date = (key: string, _format?: string): Date | null => {
-    const input = getAllInput()
+  date(this: InternalEnhancedRequest, key: string, _format?: string): Date | null {
+    const input = getMergedRequestInput(this)
     const value = input[key]
-
     if (!value)
       return null
-
     const date = new Date(String(value))
     return Number.isNaN(date.getTime()) ? null : date
-  }
+  },
 
-  /**
-   * Parse enum input
-   */
-  enhanced.enum = <T extends Record<string, string | number>>(
+  enum<T extends Record<string, string | number>>(
+    this: InternalEnhancedRequest,
     key: string,
     enumType: T,
-  ): T[keyof T] | null => {
-    const input = getAllInput()
+  ): T[keyof T] | null {
+    const input = getMergedRequestInput(this)
     const value = input[key]
-
     if (value === undefined || value === null)
       return null
-
     const enumValues = Object.values(enumType)
     if (enumValues.includes(value as T[keyof T])) {
       return value as T[keyof T]
     }
-
-    // Try to match by key
     const stringValue = String(value)
     if (Object.hasOwn(enumType, stringValue)) {
       return enumType[stringValue as keyof T]
     }
-
     return null
-  }
+  },
 
-  /**
-   * Get input as collection
-   */
-  enhanced.collect = <T = unknown>(key: string): Collection<T> => {
-    const input = getAllInput()
+  collect<T = unknown>(this: InternalEnhancedRequest, key: string): Collection<T> {
+    const input = getMergedRequestInput(this)
     const value = Object.hasOwn(input, key) ? input[key] : undefined
-
     if (Array.isArray(value)) {
       return new CollectionImpl(value as T[])
     }
+    return new CollectionImpl(value !== undefined && value !== null ? [value as T] : [], false)
+  },
 
-    return new CollectionImpl(value !== undefined && value !== null ? [value as T] : [])
-  }
+  keys(this: InternalEnhancedRequest): string[] {
+    return Object.keys(getMergedRequestInput(this))
+  },
 
-  /**
-   * Get all input keys
-   */
-  enhanced.keys = (): string[] => {
-    return Object.keys(getAllInput())
-  }
-
-  /**
-   * Get string input
-   */
-  enhanced.string = (key: string, defaultValue: string = ''): string => {
-    const input = getAllInput()
+  string(this: InternalEnhancedRequest, key: string, defaultValue: string = ''): string {
+    const input = getMergedRequestInput(this)
     const value = input[key]
     return value !== undefined && value !== null ? String(value) : defaultValue
-  }
+  },
 
-  /**
-   * Get integer input
-   */
-  enhanced.integer = (key: string, defaultValue: number = 0): number => {
-    const input = getAllInput()
+  integer(this: InternalEnhancedRequest, key: string, defaultValue: number = 0): number {
+    const input = getMergedRequestInput(this)
     const value = input[key]
     const parsed = Number.parseInt(String(value), 10)
     return Number.isNaN(parsed) ? defaultValue : parsed
-  }
+  },
 
-  /**
-   * Get float input
-   */
-  enhanced.float = (key: string, defaultValue: number = 0): number => {
-    const input = getAllInput()
+  float(this: InternalEnhancedRequest, key: string, defaultValue: number = 0): number {
+    const input = getMergedRequestInput(this)
     const value = input[key]
     const parsed = Number.parseFloat(String(value))
     return Number.isNaN(parsed) ? defaultValue : parsed
-  }
+  },
 
-  /**
-   * Get boolean input
-   */
-  enhanced.boolean = (key: string, defaultValue: boolean = false): boolean => {
-    const input = getAllInput()
+  boolean(this: InternalEnhancedRequest, key: string, defaultValue: boolean = false): boolean {
+    const input = getMergedRequestInput(this)
     const value = input[key]
-
     if (value === undefined || value === null)
       return defaultValue
     if (typeof value === 'boolean')
@@ -689,31 +632,20 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
       return true
     if (value === 'false' || value === '0' || value === 0)
       return false
-
     return defaultValue
-  }
+  },
 
-  /**
-   * Check if input matches a value
-   */
-  enhanced.isValue = (key: string, value: unknown): boolean => {
-    const input = getAllInput()
-    return input[key] === value
-  }
+  isValue(this: InternalEnhancedRequest, key: string, value: unknown): boolean {
+    return getMergedRequestInput(this)[key] === value
+  },
 
-  /**
-   * Get old input
-   */
-  enhanced.old = <T = unknown>(key: string, defaultValue?: T): T => {
-    const oldInput = enhanced._oldInput || {}
+  old<T = unknown>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
+    const oldInput = this._oldInput || {}
     return (oldInput[key] as T) ?? (defaultValue as T)
-  }
+  },
 
-  /**
-   * Flash input to session for form repopulation
-   */
-  enhanced.flashInput = (keys?: string[]): void => {
-    const input = getAllInput()
+  flashInput(this: InternalEnhancedRequest, keys?: string[]): void {
+    const input = getMergedRequestInput(this)
     if (keys) {
       const filtered: RequestInput = {}
       for (const key of keys) {
@@ -721,69 +653,49 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
           filtered[key] = input[key]
         }
       }
-      enhanced._oldInput = filtered
+      this._oldInput = filtered
     }
     else {
-      enhanced._oldInput = { ...input }
+      this._oldInput = { ...input }
     }
-  }
+  },
 
-  /**
-   * Flash only specific keys
-   */
-  enhanced.flashInputOnly = (keys: string[]): void => {
-    enhanced.flashInput(keys)
-  }
+  flashInputOnly(this: InternalEnhancedRequest, keys: string[]): void {
+    this.flashInput(keys)
+  },
 
-  /**
-   * Flash except specific keys
-   */
-  enhanced.flashInputExcept = (keys: string[]): void => {
-    const input = getAllInput()
+  flashInputExcept(this: InternalEnhancedRequest, keys: string[]): void {
+    const input = getMergedRequestInput(this)
     const filtered: RequestInput = {}
     for (const [key, value] of Object.entries(input)) {
       if (!keys.includes(key)) {
         filtered[key] = value
       }
     }
-    enhanced._oldInput = filtered
-  }
+    this._oldInput = filtered
+  },
 
-  /**
-   * Get input as array
-   */
-  enhanced.array = <T = unknown>(key: string): T[] => {
-    const input = getAllInput()
+  array<T = unknown>(this: InternalEnhancedRequest, key: string): T[] {
+    const input = getMergedRequestInput(this)
     const value = input[key]
-
     if (Array.isArray(value)) {
       return value as T[]
     }
-
     return value !== undefined && value !== null ? [value as T] : []
-  }
+  },
 
-  /**
-   * Get input value from any source (query, body, params) - Laravel style
-   */
-  enhanced.get = <T = unknown>(key: string, defaultValue?: T): T => {
-    const input = getAllInput()
+  get<T = unknown>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
+    const input = getMergedRequestInput(this)
     const value = input[key]
     return (value !== undefined ? value : defaultValue) as T
-  }
+  },
 
-  /**
-   * Get all input data
-   */
-  enhanced.all = (): RequestInput => {
-    return getAllInput()
-  }
+  all(this: InternalEnhancedRequest): RequestInput {
+    return getMergedRequestInput(this)
+  },
 
-  /**
-   * Get only specified keys
-   */
-  enhanced.only = <T extends Record<string, unknown> = Record<string, unknown>>(keys: string[]): T => {
-    const input = getAllInput()
+  only<T extends Record<string, unknown> = Record<string, unknown>>(this: InternalEnhancedRequest, keys: string[]): T {
+    const input = getMergedRequestInput(this)
     const result = {} as T
     for (const key of keys) {
       if (!UNSAFE_INPUT_KEYS.has(key) && Object.hasOwn(input, key)) {
@@ -791,44 +703,32 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
       }
     }
     return result
-  }
+  },
 
-  /**
-   * Get all except specified keys
-   */
-  enhanced.except = <T extends Record<string, unknown> = Record<string, unknown>>(keys: string[]): T => {
-    const input = getAllInput()
+  except<T extends Record<string, unknown> = Record<string, unknown>>(this: InternalEnhancedRequest, keys: string[]): T {
+    const input = getMergedRequestInput(this)
     const result = { ...input } as T
     for (const key of keys) {
       delete (result as Record<string, unknown>)[key]
     }
     return result
-  }
+  },
 
-  /**
-   * Check if input has a key (or all keys if array)
-   */
-  enhanced.has = (key: string | string[]): boolean => {
-    const input = getAllInput()
+  has(this: InternalEnhancedRequest, key: string | string[]): boolean {
+    const input = getMergedRequestInput(this)
     if (Array.isArray(key)) {
       return key.every(k => Object.hasOwn(input, k) && input[k] !== undefined)
     }
     return Object.hasOwn(input, key) && input[key] !== undefined
-  }
+  },
 
-  /**
-   * Check if input has any of the keys
-   */
-  enhanced.hasAny = (keys: string[]): boolean => {
-    const input = getAllInput()
+  hasAny(this: InternalEnhancedRequest, keys: string[]): boolean {
+    const input = getMergedRequestInput(this)
     return keys.some(k => Object.hasOwn(input, k) && input[k] !== undefined)
-  }
+  },
 
-  /**
-   * Check if input is filled (not empty)
-   */
-  enhanced.filled = (key: string | string[]): boolean => {
-    const input = getAllInput()
+  filled(this: InternalEnhancedRequest, key: string | string[]): boolean {
+    const input = getMergedRequestInput(this)
     const isFilled = (k: string): boolean => {
       const value = Object.hasOwn(input, k) ? input[k] : undefined
       return value !== undefined
@@ -836,52 +736,62 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
         && value !== ''
         && !(Array.isArray(value) && value.length === 0)
     }
-
     if (Array.isArray(key)) {
       return key.every(isFilled)
     }
     return isFilled(key)
-  }
+  },
 
-  /**
-   * Check if input is missing
-   */
-  enhanced.missing = (key: string | string[]): boolean => {
-    const input = getAllInput()
+  missing(this: InternalEnhancedRequest, key: string | string[]): boolean {
+    const input = getMergedRequestInput(this)
     if (Array.isArray(key)) {
       return key.every(k => !Object.hasOwn(input, k) || input[k] === undefined)
     }
     return !Object.hasOwn(input, key) || input[key] === undefined
-  }
+  },
 
-  /**
-   * Merge additional data into input
-   */
-  enhanced.merge = (data: Record<string, unknown>): void => {
+  merge(this: InternalEnhancedRequest, data: Record<string, unknown>): void {
     const safeData: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(data)) {
       if (!UNSAFE_INPUT_KEYS.has(k))
         safeData[k] = v
     }
-    if (request.jsonBody && typeof request.jsonBody === 'object' && !Array.isArray(request.jsonBody)) {
-      Object.assign(request.jsonBody, safeData)
+    if (this.jsonBody && typeof this.jsonBody === 'object' && !Array.isArray(this.jsonBody)) {
+      Object.assign(this.jsonBody, safeData)
     }
     else {
-      (request as any).jsonBody = safeData
+      (this as any).jsonBody = safeData
     }
-    // In-place mutation doesn't change jsonBody's identity, so drop the
-    // memoized merge explicitly
-    cachedInput = null
-  }
+    this._cachedInput = null
+  },
 
-  /**
-   * Get input value - alias for get() for Laravel compatibility
-   */
-  enhanced.input = <T = unknown>(key: string, defaultValue?: T): T => {
-    return enhanced.get(key, defaultValue)
-  }
+  input<T = unknown>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
+    return this.get(key, defaultValue)
+  },
+}
 
-  return enhanced
+const ENHANCED_PROTO_MARKER = Symbol('bunRouterEnhancedRequestProto')
+const enhancedProtoCache = new WeakMap<object, object>()
+
+/**
+ * Enhance request with additional methods via a cached shared prototype
+ * (single `setPrototypeOf` — zero per-request closure allocation).
+ */
+export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedRequest & EnhancedRequestMethods {
+  const base = (Object.getPrototypeOf(request) ?? Object.prototype) as Record<PropertyKey, unknown>
+  if (base[ENHANCED_PROTO_MARKER]) {
+    return request as EnhancedRequest & EnhancedRequestMethods
+  }
+  let proto = enhancedProtoCache.get(base)
+  if (!proto) {
+    const created = Object.create(base) as object
+    Object.assign(created, SHARED_ENHANCED_METHODS)
+    Object.defineProperty(created, ENHANCED_PROTO_MARKER, { value: true })
+    enhancedProtoCache.set(base, created)
+    proto = created
+  }
+  Object.setPrototypeOf(request, proto)
+  return request as EnhancedRequest & EnhancedRequestMethods
 }
 
 // ============================================================================

@@ -101,43 +101,51 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
           middleware: routeMiddleware,
         }
 
-        // Apply constraints from patterns map
-        const paramNames = extractParamNames(routePath)
-        const constraints: Record<string, string> = {}
+        const isDynamicPath = routePath.includes('{') || routePath.includes('*')
 
-        paramNames.forEach((param: string) => {
-          // Remove optional marker for constraint lookup
-          const baseParam = param.replace('?', '')
-          if (this.patterns.has(baseParam)) {
-            constraints[baseParam] = this.patterns.get(baseParam)!
+        // Apply constraints from patterns map ONLY when path has parameters
+        if (routePath.includes('{')) {
+          const paramNames = extractParamNames(routePath)
+          const constraints: Record<string, string> = {}
+          let hasConstraints = false
+
+          for (let i = 0; i < paramNames.length; i++) {
+            const baseParam = paramNames[i].replace('?', '')
+            const pat = this.patterns.get(baseParam)
+            if (pat !== undefined) {
+              constraints[baseParam] = pat
+              hasConstraints = true
+            }
           }
-        })
 
-        if (Object.keys(constraints).length > 0) {
-          route.constraints = constraints
+          if (hasConstraints) {
+            route.constraints = constraints
+          }
         }
 
-        // Add pattern property for route matching
-        route.pattern = {
-          exec: (url: URL): { pathname: { groups: Record<string, string> } } | null => {
-            const params: Record<string, string> = {}
-            // Pass constraints directly to matchPath for more efficient matching
-            const constraintsRecord = route.constraints && !Array.isArray(route.constraints)
-              ? route.constraints as Record<string, string>
-              : undefined
+        // For domain or wildcard routes not handled by RouteCompiler's compiled regex,
+        // attach matchPath pattern adapter; for global `{param}` routes, let
+        // RouteCompiler.precompileRoutePattern() compile a fast native regex directly.
+        if (isDynamicPath && (domain || routePath.includes('*'))) {
+          route.pattern = {
+            exec: (url: URL): { pathname: { groups: Record<string, string> } } | null => {
+              const params: Record<string, string> = {}
+              const constraintsRecord = route.constraints && !Array.isArray(route.constraints)
+                ? route.constraints as Record<string, string>
+                : undefined
 
-            const isMatch = matchPath(routePath, url.pathname, params, constraintsRecord)
+              const isMatch = matchPath(routePath, url.pathname, params, constraintsRecord)
+              if (!isMatch) {
+                return null
+              }
 
-            if (!isMatch) {
-              return null
-            }
-
-            return {
-              pathname: {
-                groups: params,
-              },
-            }
-          },
+              return {
+                pathname: {
+                  groups: params,
+                },
+              }
+            },
+          }
         }
 
         // O(1) duplicate registration check using Set<string> instead of O(N) .some() scan

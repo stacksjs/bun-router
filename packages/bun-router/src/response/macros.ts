@@ -6,22 +6,9 @@
 
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
+import { buildContentDisposition } from './response-factory'
 
 const nativeResponseError = Response.error?.bind(Response)
-
-function buildMacroContentDisposition(filename: string): string {
-  const safeName = filename
-    .replace(/[/\\]/g, '_')
-    .replace(/[\r\n\0"]/g, '')
-    .trim() || 'download'
-  const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_')
-  if (safeName === asciiFallback && safeName === filename && /^[\w.-]+$/.test(safeName)) {
-    return `attachment; filename="${asciiFallback}"`
-  }
-  const encoded = encodeURIComponent(safeName)
-    .replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
-  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`
-}
 
 export interface ResponseMacro {
   name: string
@@ -431,7 +418,7 @@ export const BuiltInResponseMacros = {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Content-Disposition': buildMacroContentDisposition(filename),
+        'Content-Disposition': buildContentDisposition(filename, 'attachment'),
       },
     })
   },
@@ -581,9 +568,13 @@ export const ResponseMacroFactory = {
       if (defaultMeta !== undefined)
         body.meta = defaultMeta
 
-      return new Response(JSON.stringify(body), {
+      const serialized = JSON.stringify(body)
+      return new Response(serialized, {
         status,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(serialized)),
+        },
       })
     }
   },
@@ -599,10 +590,12 @@ export const ResponseMacroFactory = {
       if (message !== undefined)
         body.message = message
 
-      return new Response(JSON.stringify(body), {
+      const serialized = JSON.stringify(body)
+      return new Response(serialized, {
         status,
         headers: {
           'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(serialized)),
           'X-API-Version': version,
         },
       })
@@ -618,9 +611,13 @@ export const ResponseMacroFactory = {
       if (errors !== undefined)
         body.errors = errors
 
-      return new Response(JSON.stringify(body), {
+      const serialized = JSON.stringify(body)
+      return new Response(serialized, {
         status,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(serialized)),
+        },
       })
     }
   },
@@ -696,5 +693,9 @@ export const ResponseHelpers = {
   },
 }
 
-// Auto-register built-in macros
-registerBuiltInResponseMacros()
+// Built-in macros are registered in `responseMacroRegistry` without monkey-patching
+// global `Response` at import time; callers opting into global `Response.*` macros
+// can invoke `registerBuiltInResponseMacros()` explicitly.
+for (const [name, handler] of Object.entries(BuiltInResponseMacros)) {
+  responseMacroRegistry.register(name, handler)
+}

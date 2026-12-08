@@ -165,33 +165,33 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
     },
 
     /**
-     * Match a domain pattern against a hostname
+     * Match a domain pattern against a hostname (case-insensitive per RFC 4343)
      */
     matchDomain: {
       value(pattern: string, hostname: string): boolean {
+        const lowerPattern = pattern.toLowerCase()
+        const lowerHost = hostname.toLowerCase()
+
         // Exact match
-        if (pattern === hostname) {
+        if (lowerPattern === lowerHost) {
           return true
         }
 
         // Wildcard subdomains (*.example.com)
-        if (pattern.startsWith('*.')) {
-          const domain = pattern.substring(2)
-          return hostname === domain || hostname.endsWith(`.${domain}`)
+        if (lowerPattern.startsWith('*.')) {
+          const domain = lowerPattern.substring(2)
+          return lowerHost === domain || lowerHost.endsWith(`.${domain}`)
         }
 
         // Dynamic parameters ({subdomain}.example.com)
-        if (pattern.includes('{')) {
-          let regex: RegExp
-          if (!this.domainPatternCache.has(pattern)) {
-            const regexStr = pattern.replace(/\./g, '\\.').replace(/\{[^}]+\}/g, '([^.]+)')
-            regex = new RegExp(`^${regexStr}$`)
-            this.domainPatternCache.set(pattern, regex)
+        if (lowerPattern.includes('{')) {
+          let regex = this.domainPatternCache.get(lowerPattern)
+          if (!regex) {
+            const regexStr = lowerPattern.replace(/\./g, '\\.').replace(/\{[^}]+\}/g, '([^.]+)')
+            regex = new RegExp(`^${regexStr}$`, 'i')
+            this.domainPatternCache.set(lowerPattern, regex)
           }
-          else {
-            regex = this.domainPatternCache.get(pattern)!
-          }
-          return regex.test(hostname)
+          return regex.test(lowerHost)
         }
 
         return false
@@ -201,7 +201,7 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
     },
 
     /**
-     * Extract domain parameters from a hostname
+     * Extract domain parameters from a hostname (case-insensitive per RFC 4343)
      */
     extractDomainParams: {
       value(pattern: string, hostname: string): Record<string, string> {
@@ -211,9 +211,15 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
           return params
         }
 
+        const lowerPattern = pattern.toLowerCase()
         const paramNames = pattern.match(/\{([^}]+)\}/g)?.map(p => p.substring(1, p.length - 1)) || []
-        const regex = pattern.replace(/\./g, '\\.').replace(/\{[^}]+\}/g, '([^.]+)')
-        const matches = hostname.match(new RegExp(`^${regex}$`))
+        let regex = this.domainPatternCache.get(lowerPattern)
+        if (!regex) {
+          const regexStr = lowerPattern.replace(/\./g, '\\.').replace(/\{[^}]+\}/g, '([^.]+)')
+          regex = new RegExp(`^${regexStr}$`, 'i')
+          this.domainPatternCache.set(lowerPattern, regex)
+        }
+        const matches = hostname.match(regex)
 
         if (matches && matches.length > 1) {
           for (let i = 0; i < paramNames.length; i++) {
@@ -292,15 +298,14 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
           this.routeCache.clear()
           this._allowedMethodsCache?.clear()
 
+          // Mark trie dirty for lazy single rebuild before next match (eliminates O(N²) rebuild on chained .where())
           if (this.routeCompiler) {
-            // Recompile only global routes (never leak domain routes into the shared trie)
-            const allRoutes = [...this.routes]
-            this.routeCompiler.clear()
-            for (const route of allRoutes) {
-              if (!route.domain) {
-                this.routeCompiler.addRoute(route)
+            for (const target of targets) {
+              if (!target.domain && !target.path.includes('*')) {
+                target.pattern = undefined
               }
             }
+            this._trieDirty = true
           }
         }
 

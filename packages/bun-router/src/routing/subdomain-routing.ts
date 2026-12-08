@@ -47,6 +47,15 @@ export class DomainMatcher {
       parameters.push(paramName)
     }
 
+    // Exact catch-all '*' matches any multi-label hostname (e.g. app.example.com)
+    if (pattern === '*') {
+      return {
+        pattern,
+        parameters,
+        regex: /^.+$/i,
+      }
+    }
+
     // Convert pattern to regex safely: escape regex chars except {} and *, then
     // replace {param} with ([^.]+) and * with ([^.]+) so `*.example.com` compiles cleanly
     let regexPattern = pattern
@@ -407,8 +416,11 @@ export function createSubdomainMiddleware(subdomainRouter: SubdomainRouter) {
       const enhancedReq = req as EnhancedRequest & { domainParams?: Record<string, string> }
       enhancedReq.domainParams = match.parameters
 
-      // Also add to regular params for convenience
-      Object.assign(req.params || {}, match.parameters)
+      // Also add to regular params for convenience (initialize if absent on plain Request)
+      if (!req.params) {
+        req.params = {}
+      }
+      Object.assign(req.params, match.parameters)
 
       // Add subdomain info
       const subdomainInfo = DomainMatcher.extractSubdomainInfo(domain)

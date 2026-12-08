@@ -25,6 +25,8 @@ export interface CompiledRoute {
   dynamicScore: number
 }
 
+const EMPTY_COMPILED_ROUTES: CompiledRoute[] = []
+
 /**
  * Trie node for efficient route matching
  */
@@ -70,10 +72,10 @@ export class TrieNode {
   }
 
   /**
-   * Get all candidate routes for a specific HTTP method
+   * Get all candidate routes for a specific HTTP method (zero allocation on miss)
    */
   getRoutes(method: HTTPMethod): CompiledRoute[] {
-    return this.routes.get(method) ?? []
+    return this.routes.get(method) ?? EMPTY_COMPILED_ROUTES
   }
 
   /**
@@ -101,16 +103,12 @@ export interface RouteMatch {
  * High-performance route trie for O(log n) route matching
  */
 export class RouteTrie {
-  private root: TrieNode = new TrieNode()
   private compiledRoutes: Map<string, CompiledRoute> = new Map()
   private methodTries: Map<HTTPMethod, TrieNode> = new Map()
 
   constructor() {
-    // Initialize method-specific tries for faster filtering
-    const methods: HTTPMethod[] = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT']
-    for (const method of methods) {
-      this.methodTries.set(method, new TrieNode())
-    }
+    // Method-specific tries are created lazily on addRoute so memory is not
+    // duplicated across a second root trie or unused HTTP methods.
   }
 
   /**
@@ -192,7 +190,7 @@ export class RouteTrie {
           paramName: part.slice(1, part.indexOf('}')),
         })
       }
-      else if (part.startsWith('{') && part.endsWith('}') && part.indexOf('}') === part.length - 1) {
+      else if (part.startsWith('{') && part.endsWith('}') && this.isSingleBalancedParam(part)) {
         const paramPart = part.slice(1, -1)
         const colonIdx = paramPart.indexOf(':')
         const rawName = colonIdx === -1 ? paramPart : paramPart.slice(0, colonIdx)
@@ -247,6 +245,23 @@ export class RouteTrie {
     return segments
   }
 
+  private isSingleBalancedParam(part: string): boolean {
+    let depth = 0
+    for (let i = 0; i < part.length; i++) {
+      const ch = part.charCodeAt(i)
+      if (ch === 123) { // '{'
+        depth++
+      }
+      else if (ch === 125) { // '}'
+        depth--
+        if (depth === 0 && i < part.length - 1) {
+          return false
+        }
+      }
+    }
+    return depth === 0
+  }
+
   /**
    * Calculate route priority (higher = more specific)
    */
@@ -283,15 +298,13 @@ export class RouteTrie {
    */
   addRoute(route: Route): void {
     const compiled = this.compileRoute(route)
-
-    // Add to main trie
-    this.insertRoute(this.root, compiled, 0)
-
-    // Add to method-specific trie for faster filtering
-    const methodTrie = this.methodTries.get(route.method as HTTPMethod)
-    if (methodTrie) {
-      this.insertRoute(methodTrie, compiled, 0)
+    const method = route.method as HTTPMethod
+    let methodTrie = this.methodTries.get(method)
+    if (!methodTrie) {
+      methodTrie = new TrieNode()
+      this.methodTries.set(method, methodTrie)
     }
+    this.insertRoute(methodTrie, compiled, 0)
   }
 
   /**
@@ -337,20 +350,15 @@ export class RouteTrie {
   }
 
   /**
-   * Match a path against the trie
+   * Match a path against the trie using zero-allocation index walking
+   * (avoids `.split('/').filter(...)` array creation on every request).
    */
   match(path: string, method: HTTPMethod): RouteMatch | null {
-    const segments = path.split('/').filter(seg => seg.length > 0)
-
-    // Method-specific trie already contains every route registered for `method`;
-    // no need to redundantly traverse `this.root` on a miss!
     const methodTrie = this.methodTries.get(method)
-    if (methodTrie) {
-      return this.matchSegments(methodTrie, segments, 0, [], method)
+    if (!methodTrie) {
+      return null
     }
-
-    // Fallback to main trie only for non-standard HTTP methods
-    return this.matchSegments(this.root, segments, 0, [], method)
+    return this.matchAt(methodTrie, path, 0, path.length, null, method)
   }
 
   /**
@@ -359,17 +367,23 @@ export class RouteTrie {
    * meets the route's own constraint there. Null when one does not, so the
    * walk backs up and tries the other branches.
    */
-  private paramsFor(compiled: CompiledRoute, captures: string[], rest?: string[]): Record<string, string> | null {
+  private paramsFor(compiled: CompiledRoute, captures: string[] | null, restPath?: string): Record<string, string> | null {
+    if (compiled.dynamicScore === 0) {
+      return {}
+    }
+
     const params: Record<string, string> = {}
+    const capLen = captures ? captures.length : 0
     let capture = 0
-    for (const segment of compiled.segments) {
+    for (let s = 0; s < compiled.segments.length; s++) {
+      const segment = compiled.segments[s]
       if (segment.type === 'parameter') {
-        if (capture >= captures.length) {
+        if (capture >= capLen) {
           if (segment.optional)
             continue
           return null
         }
-        const value = captures[capture++]
+        const value = captures![capture++]
         if (segment.paramNames && segment.pattern) {
           const match = segment.pattern.exec(value)
           if (!match)
@@ -385,74 +399,95 @@ export class RouteTrie {
             params[segment.paramName] = value
         }
       }
-      else if (segment.type === 'wildcard' && rest) {
+      else if (segment.type === 'wildcard' && restPath !== undefined) {
         // Per segment, then joined: decoding the joined string would let an
         // encoded `/` inside one segment become a separator between two.
-        params[segment.paramName ?? 'wildcard'] = rest.map(decodeParam).join('/')
+        const decoded = restPath.includes('%')
+          ? restPath.split('/').filter(Boolean).map(decodeParam).join('/')
+          : restPath.replace(/\/+/g, '/').replace(/^\/|\/$/g, '')
+        params[segment.paramName ?? 'wildcard'] = decoded
       }
     }
     return params
   }
 
   /**
-   * Recursively match path segments.
-   *
-   * Candidates are tried in specificity order — static, then parameter,
-   * then wildcard — and the first full match wins.
+   * Zero-allocation recursive path segment walker.
+   * Walks `path` via indexOf('/') and allocates `captures` lazily only on param branches.
    */
-  private matchSegments(
+  private matchAt(
     node: TrieNode,
-    segments: string[],
-    segmentIndex: number,
-    captures: string[],
+    path: string,
+    pos: number,
+    len: number,
+    captures: string[] | null,
     method: HTTPMethod,
   ): RouteMatch | null {
-    // If we've matched all segments, try all candidate routes at this node
-    if (segmentIndex >= segments.length) {
-      const candidates = node.getRoutes(method)
-      for (const compiled of candidates) {
-        const params = this.paramsFor(compiled, captures)
-        if (params) {
-          return {
-            route: compiled.route,
-            params,
-            score: compiled.priority,
+    // Advance past any leading or consecutive '/'
+    while (pos < len && path.charCodeAt(pos) === 47) {
+      pos++
+    }
+
+    // Reached end of path: evaluate candidate routes at this endpoint
+    if (pos >= len) {
+      if (node.isEndpoint) {
+        const candidates = node.routes.get(method)
+        if (candidates) {
+          for (let i = 0; i < candidates.length; i++) {
+            const compiled = candidates[i]
+            const params = this.paramsFor(compiled, captures)
+            if (params) {
+              return {
+                route: compiled.route,
+                params,
+                score: compiled.priority,
+              }
+            }
           }
         }
       }
       return null
     }
 
-    const segment = segments[segmentIndex]
+    const slashIdx = path.indexOf('/', pos)
+    const segEnd = slashIdx === -1 ? len : slashIdx
+    const segment = path.slice(pos, segEnd)
+    const nextPos = slashIdx === -1 ? len : slashIdx + 1
 
     // Try static match first (highest priority)
-    const staticChild = node.children.get(segment)
-    if (staticChild) {
-      const match = this.matchSegments(staticChild, segments, segmentIndex + 1, captures, method)
-      if (match)
-        return match
+    if (node.children.size > 0) {
+      const staticChild = node.children.get(segment)
+      if (staticChild) {
+        const match = this.matchAt(staticChild, path, nextPos, len, captures, method)
+        if (match)
+          return match
+      }
     }
 
-    // Try parameter match. Decoded BEFORE any constraint runs.
+    // Try parameter match (decoded BEFORE any constraint runs)
     if (node.paramChild) {
-      captures.push(decodeParam(segment))
-      const match = this.matchSegments(node.paramChild, segments, segmentIndex + 1, captures, method)
+      const nextCaptures = captures ?? []
+      nextCaptures.push(decodeParam(segment))
+      const match = this.matchAt(node.paramChild, path, nextPos, len, nextCaptures, method)
       if (match)
         return match
-      captures.pop()
+      nextCaptures.pop()
     }
 
-    // Try wildcard match (lowest priority) — consumes all remaining segments
+    // Try wildcard match (lowest priority) — consumes remaining path from `pos`
     if (node.wildcardChild) {
-      const rest = segments.slice(segmentIndex)
-      const candidates = node.wildcardChild.getRoutes(method)
-      for (const compiled of candidates) {
-        const params = this.paramsFor(compiled, captures, rest)
-        if (params) {
-          return {
-            route: compiled.route,
-            params,
-            score: compiled.priority,
+      const candidates = node.wildcardChild.routes.get(method)
+      if (candidates) {
+        const restPath = path.slice(pos)
+        for (let i = 0; i < candidates.length; i++) {
+          const compiled = candidates[i]
+          const params = this.paramsFor(compiled, captures, restPath)
+          if (params) {
+            return {
+              route: compiled.route,
+              params,
+              score: compiled.priority,
+            }
           }
         }
       }
@@ -495,12 +530,8 @@ export class RouteTrie {
    * Clear the trie
    */
   clear(): void {
-    this.root = new TrieNode()
     this.compiledRoutes.clear()
-
-    for (const [method] of this.methodTries) {
-      this.methodTries.set(method, new TrieNode())
-    }
+    this.methodTries.clear()
   }
 
   /**
@@ -512,9 +543,14 @@ export class RouteTrie {
     averageDepth: number
     methodDistribution: Record<string, number>
   } {
+    let totalNodes = 0
+    for (const root of this.methodTries.values()) {
+      totalNodes += this.countNodes(root)
+    }
+
     const stats = {
       totalRoutes: this.compiledRoutes.size,
-      totalNodes: this.countNodes(this.root),
+      totalNodes,
       averageDepth: 0,
       methodDistribution: {} as Record<string, number>,
     }

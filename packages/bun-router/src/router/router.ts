@@ -98,6 +98,7 @@ export class Router {
   domainPatternCache: Map<string, RegExp> = new Map()
   routeCompiler: RouteCompiler | null = null
   _hasDomainRoutes = false
+  _trieDirty = false
 
   // Advanced middleware features
   private middlewareGroups: Map<string, MiddlewareHandler[]> = new Map()

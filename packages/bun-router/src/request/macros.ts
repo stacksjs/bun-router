@@ -69,6 +69,21 @@ export function getParsedURL(req: EnhancedRequest): URL {
   return cache._parsedURL
 }
 
+function extractFastPathname(rawUrl: string): string {
+  const schemeEnd = rawUrl.indexOf('://')
+  const pathStart = schemeEnd === -1 ? 0 : rawUrl.indexOf('/', schemeEnd + 3)
+  if (pathStart === -1)
+    return '/'
+  const qIdx = rawUrl.indexOf('?', pathStart)
+  const hIdx = rawUrl.indexOf('#', pathStart)
+  let end = rawUrl.length
+  if (qIdx !== -1 && qIdx < end)
+    end = qIdx
+  if (hIdx !== -1 && hIdx < end)
+    end = hIdx
+  return rawUrl.slice(pathStart, end) || '/'
+}
+
 export function getParsedCookies(req: EnhancedRequest): Record<string, string> {
   const cache = req as EnhancedRequest & RequestParseCache
   if (!cache._parsedCookies) {
@@ -83,10 +98,15 @@ export function getParsedCookies(req: EnhancedRequest): Record<string, string> {
         if (!key || UNSAFE_KEYS.has(key))
           continue
         const value = cookie.slice(eqIndex + 1).trim()
-        try {
-          cookies[key] = decodeURIComponent(value)
+        if (value.includes('%')) {
+          try {
+            cookies[key] = decodeURIComponent(value)
+          }
+          catch {
+            cookies[key] = value
+          }
         }
-        catch {
+        else {
           cookies[key] = value
         }
       }
@@ -170,6 +190,9 @@ const MACRO_BASE = Symbol('bunRouterMacroBase')
 
 // Cache of generated macro prototypes, keyed by the request's original
 // prototype. Rebuilt whenever the registry epoch moves.
+// Single-slot scalar cache for Request.prototype avoids a WeakMap lookup on 99.9% of requests.
+const DEFAULT_REQUEST_PROTO: object = Request.prototype
+let defaultMacroProto: Record<PropertyKey, unknown> | undefined
 let macroProtoCache = new WeakMap<object, Record<PropertyKey, unknown>>()
 let macroProtoEpoch = -1
 
@@ -196,22 +219,26 @@ export class RequestWithMacros {
 
   /**
    * Apply macros to a request object.
-   *
-   * Macros are attached via a shared prototype inserted between the
-   * request and its original prototype — one `setPrototypeOf` per
-   * request. The previous implementation looped over every macro and
-   * `bind`-assigned it, costing ~40 property writes and closures per
-   * request on the dispatch hot path. Macro handlers receive the
-   * request as `this`, so no per-request binding is needed.
    */
   static applyMacros(request: EnhancedRequest): EnhancedRequest {
     const epoch = requestMacroRegistry.getEpoch()
     if (epoch !== macroProtoEpoch) {
       macroProtoCache = new WeakMap()
+      defaultMacroProto = undefined
       macroProtoEpoch = epoch
     }
 
     let base = (Object.getPrototypeOf(request) ?? Object.prototype) as Record<PropertyKey, unknown>
+
+    // Hot-path single-slot fast path for standard Request instances
+    if (base === DEFAULT_REQUEST_PROTO && defaultMacroProto !== undefined) {
+      Object.setPrototypeOf(request, defaultMacroProto)
+      return request
+    }
+    if (base === defaultMacroProto && defaultMacroProto !== undefined) {
+      return request
+    }
+
     if (base[MACRO_PROTO]) {
       // Request was already enhanced. Current generation: nothing to do.
       if (macroProtoCache.get(base[MACRO_BASE] as object) === base) {
@@ -247,6 +274,9 @@ export class RequestWithMacros {
       Object.defineProperty(proto, MACRO_PROTO, { value: true })
       Object.defineProperty(proto, MACRO_BASE, { value: base })
       macroProtoCache.set(base, proto)
+      if (base === DEFAULT_REQUEST_PROTO) {
+        defaultMacroProto = proto
+      }
     }
 
     Object.setPrototypeOf(request, proto)
@@ -413,7 +443,7 @@ export const BuiltInRequestMacros = {
           if (value) {
             total += value.byteLength
             if (total > maxBytes) {
-              await reader.cancel().catch(() => {})
+              void reader.cancel().catch(() => {})
               throw new Error(`Request body exceeds maximum size of ${maxBytes} bytes`)
             }
             chunks.push(value)
@@ -460,17 +490,17 @@ export const BuiltInRequestMacros = {
   },
 
   /**
-   * Check if request has specific header
+   * Check if request has specific header (Headers.has is already case-insensitive)
    */
   hasHeader(this: EnhancedRequest, name: string): boolean {
-    return this.headers.has(name.toLowerCase())
+    return this.headers.has(name)
   },
 
   /**
-   * Get header value with default
+   * Get header value with default (Headers.get is already case-insensitive)
    */
   header(this: EnhancedRequest, name: string, defaultValue?: string): string | null {
-    const val = this.headers.get(name.toLowerCase())
+    const val = this.headers.get(name)
     return val !== null ? val : (defaultValue ?? null)
   },
 
@@ -663,10 +693,11 @@ export const BuiltInRequestMacros = {
   },
 
   /**
-   * Get request path without query string
+   * Get request path without query string (avoids allocating `new URL()` on hot path)
    */
   path(this: EnhancedRequest): string {
-    return getParsedURL(this).pathname
+    const cached = (this as EnhancedRequest & RequestParseCache)._parsedURL
+    return cached ? cached.pathname : extractFastPathname(this.url)
   },
 
   /**
@@ -688,7 +719,8 @@ export const BuiltInRequestMacros = {
    * Check if path matches pattern
    */
   is(this: EnhancedRequest, pattern: string): boolean {
-    const path = getParsedURL(this).pathname
+    const cached = (this as EnhancedRequest & RequestParseCache)._parsedURL
+    const path = cached ? cached.pathname : extractFastPathname(this.url)
 
     // Compiled glob patterns are memoized — escape regex metacharacters before translating * and ?
     let regex = GLOB_PATTERN_CACHE.get(pattern)
@@ -901,10 +933,15 @@ export const RequestHelpers = {
       if (!key || UNSAFE_KEYS.has(key))
         continue
       const rawValue = cookie.slice(eqIdx + 1).trim()
-      try {
-        cookies[key] = decodeURIComponent(rawValue)
+      if (rawValue.includes('%')) {
+        try {
+          cookies[key] = decodeURIComponent(rawValue)
+        }
+        catch {
+          cookies[key] = rawValue
+        }
       }
-      catch {
+      else {
         cookies[key] = rawValue
       }
     }

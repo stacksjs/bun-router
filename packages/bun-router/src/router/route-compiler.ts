@@ -42,7 +42,7 @@ export class RouteCompiler {
   // for route tables, where the hot set is small and stable. The old
   // implementation kept a `cacheKeys` array whose indexOf/splice
   // bookkeeping cost O(cacheSize) on every request.
-  private matchCache: Map<string, MatchResult | null> = new Map()
+  private matchCache: Map<string, { route: Route, params: Record<string, string>, hasParams: boolean } | null> = new Map()
   // O(1) duplicate detection by `method:path` (the old approach scanned
   // every compiled route on each addRoute call — O(n²) registration).
   private routeKeys: Set<string> = new Set()
@@ -56,6 +56,11 @@ export class RouteCompiler {
   }
 
   private options: RouteCompilerOptions
+
+  /** Number of unique compiled routes currently in the trie. */
+  get routeCount(): number {
+    return this.routeKeys.size
+  }
 
   constructor(options: Partial<RouteCompilerOptions> = {}) {
     this.options = {
@@ -210,14 +215,33 @@ export class RouteCompiler {
       staticPath = staticPath.slice(0, -1)
     }
 
-    // Pull params out as placeholder tokens so the static text can be
-    // regex-escaped safely — without this, a literal dot in a path like
-    // `/api/v1.0/users` would match any character.
+    // Pull params out as placeholder tokens with balanced `{...}` scanning so
+    // inline regex quantifiers like `{at:\d{2}:\d{2}}` are preserved intact and
+    // static text (like `/api/v1.0/users`) is safely regex-escaped.
     const paramTokens: string[] = []
-    const withTokens = staticPath.replace(/\{([^}]+)\}/g, (_m, inner: string) => {
-      paramTokens.push(inner)
-      return `\u0000${paramTokens.length - 1}\u0000`
-    })
+    let withTokens = ''
+    let idxPos = 0
+    while (idxPos < staticPath.length) {
+      if (staticPath.charCodeAt(idxPos) === 123) { // '{'
+        let depth = 1
+        let j = idxPos + 1
+        while (j < staticPath.length && depth > 0) {
+          const ch = staticPath.charCodeAt(j)
+          if (ch === 123)
+            depth++
+          else if (ch === 125)
+            depth--
+          j++
+        }
+        if (depth === 0) {
+          paramTokens.push(staticPath.slice(idxPos + 1, j - 1))
+          withTokens += `\u0000${paramTokens.length - 1}\u0000`
+          idxPos = j
+          continue
+        }
+      }
+      withTokens += staticPath[idxPos++]
+    }
 
     let regexPattern = withTokens.replace(/[.+*?^${}()|[\]\\]/g, '\\$&')
 
@@ -273,38 +297,50 @@ export class RouteCompiler {
         this.stats.cacheHits++
         if (startTime)
           this.updateMatchTime(startTime)
-        // Hand each request its own params object — cached results are
-        // shared, and handlers are allowed to mutate `req.params`.
-        return cached ? { route: cached.route, params: { ...cached.params } } : null
+        // Hand each request its own params object — skip spread when there are no params
+        return cached
+          ? { route: cached.route, params: cached.hasParams ? { ...cached.params } : {} }
+          : null
       }
       this.stats.cacheMisses++
     }
 
     // Use trie for fast matching
     const trieMatch = this.trie.match(path, method)
-    let result: MatchResult | null = null
+    let cachedEntry: { route: Route, params: Record<string, string>, hasParams: boolean } | null = null
 
     if (trieMatch) {
-      result = {
+      let hasParams = false
+      for (const _k in trieMatch.params) {
+        hasParams = true
+        break
+      }
+      cachedEntry = {
         route: trieMatch.route,
         params: trieMatch.params,
+        hasParams,
       }
     }
 
     // Cache the result if enabled
     if (cacheKey !== undefined) {
-      this.addToCache(cacheKey, result)
+      this.addToCache(cacheKey, cachedEntry)
     }
 
     if (startTime)
       this.updateMatchTime(startTime)
-    return result ? { route: result.route, params: { ...result.params } } : null
+    return cachedEntry
+      ? { route: cachedEntry.route, params: cachedEntry.hasParams ? { ...cachedEntry.params } : {} }
+      : null
   }
 
   /**
    * Add an entry to the cache with LRU eviction if needed
    */
-  private addToCache(key: string, value: MatchResult | null): void {
+  private addToCache(
+    key: string,
+    value: { route: Route, params: Record<string, string>, hasParams: boolean } | null,
+  ): void {
     // If cache is full, evict the least recently used entry (oldest key
     // in Map iteration order)
     if (this.matchCache.size >= this.options.cacheSize) {

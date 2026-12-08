@@ -92,23 +92,27 @@ interface PeerSource {
 
 /**
  * Registered servers whose `requestIP()` can name request peers.
- * Keeping a Set prevents a second `Router.serve()` from clobbering the first.
+ * Stored as an array (most recent last) for zero-allocation reverse lookup on every request.
  */
-const peerSources = new Set<PeerSource>()
+const peerSources: PeerSource[] = []
 
 /** Record a server whose `requestIP()` names request peers. Called by `Router#serve`. */
 export function registerPeerSource(server: PeerSource | undefined): void {
   if (server && typeof server.requestIP === 'function') {
-    // Re-insert so the most recently registered server is checked first
-    peerSources.delete(server)
-    peerSources.add(server)
+    const existing = peerSources.indexOf(server)
+    if (existing !== -1)
+      peerSources.splice(existing, 1)
+    peerSources.push(server)
   }
 }
 
 /** Unregister a stopped server from peer lookup. */
 export function unregisterPeerSource(server: PeerSource | undefined): void {
-  if (server)
-    peerSources.delete(server)
+  if (!server)
+    return
+  const idx = peerSources.indexOf(server)
+  if (idx !== -1)
+    peerSources.splice(idx, 1)
 }
 
 /**
@@ -117,13 +121,9 @@ export function unregisterPeerSource(server: PeerSource | undefined): void {
  * `handleRequest` directly) or one that arrived over a Unix socket.
  */
 export function peerAddress(req: Request): string | null {
-  if (peerSources.size === 0)
-    return null
-  // Iterate in reverse registration order (most recent first)
-  const sources = Array.from(peerSources)
-  for (let i = sources.length - 1; i >= 0; i--) {
+  for (let i = peerSources.length - 1; i >= 0; i--) {
     try {
-      const address = sources[i]!.requestIP(req)?.address
+      const address = peerSources[i]!.requestIP(req)?.address
       if (address)
         return normalizeAddress(address)
     }
@@ -187,25 +187,28 @@ export function normalizeAddress(raw: string): string {
     // `1.2.3.4:5678`
     value = value.slice(0, value.lastIndexOf(':'))
   }
-  // Strip IPv6 zone ID (e.g. `fe80::1%en0`)
-  const zoneIdx = value.indexOf('%')
-  if (zoneIdx > 0)
-    value = value.slice(0, zoneIdx)
+  // IPv6 zone ID & IPv4-mapped IPv6 checks — skip entirely for plain IPv4 addresses
+  if (value.includes(':')) {
+    // Strip IPv6 zone ID (e.g. `fe80::1%en0`)
+    const zoneIdx = value.indexOf('%')
+    if (zoneIdx > 0)
+      value = value.slice(0, zoneIdx)
 
-  // Dotted-quad IPv4-mapped IPv6 (`::ffff:1.2.3.4`)
-  if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(value)) {
-    value = value.slice(7)
-  }
-  else {
-    // Hex IPv4-mapped IPv6 (`::ffff:7f00:1` or `0:0:0:0:0:ffff:7f00:0001`)
-    const hexMapped = /^(?:(?:0{1,4}:){5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(value)
-    if (hexMapped) {
-      const hi = Number.parseInt(hexMapped[1]!, 16)
-      const lo = Number.parseInt(hexMapped[2]!, 16)
-      value = `${(hi >> 8) & 0xFF}.${hi & 0xFF}.${(lo >> 8) & 0xFF}.${lo & 0xFF}`
+    // Dotted-quad IPv4-mapped IPv6 (`::ffff:1.2.3.4`)
+    if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(value)) {
+      value = value.slice(7)
+    }
+    else {
+      // Hex IPv4-mapped IPv6 (`::ffff:7f00:1` or `0:0:0:0:0:ffff:7f00:0001`)
+      const hexMapped = /^(?:(?:0{1,4}:){5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(value)
+      if (hexMapped) {
+        const hi = Number.parseInt(hexMapped[1]!, 16)
+        const lo = Number.parseInt(hexMapped[2]!, 16)
+        value = `${(hi >> 8) & 0xFF}.${hi & 0xFF}.${(lo >> 8) & 0xFF}.${lo & 0xFF}`
+      }
     }
   }
-  return value.slice(0, 64)
+  return value.length > 64 ? value.slice(0, 64) : value
 }
 
 function forwardedHops(req: Request): string[] {
@@ -258,14 +261,16 @@ export function clientAddressChain(req: Request, options: ClientAddressOptions =
   }
 
   const hops = forwardedHops(req)
-  const chain: string[] = peer ? [peer] : []
+  const reversed: string[] = peer ? [peer] : []
   for (let i = hops.length - 1; i >= 0; i--) {
-    chain.unshift(hops[i]!)
-    if (!addressInRanges(hops[i]!, trusted))
+    const hop = hops[i]!
+    reversed.push(hop)
+    if (!addressInRanges(hop, trusted))
       break
   }
+  reversed.reverse()
 
-  return prependCloudflareVisitor(chain)
+  return prependCloudflareVisitor(reversed)
 }
 
 /**
