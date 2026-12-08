@@ -99,8 +99,8 @@ export class SentryReporter implements ErrorReporter {
           extra: this.config.extra,
           user: this.config.user,
         },
-        maxBreadcrumbs: this.config.breadcrumbs?.maxBreadcrumbs || 100,
-        tracesSampleRate: this.config.performance?.tracesSampleRate || 0.1,
+        maxBreadcrumbs: this.config.breadcrumbs?.maxBreadcrumbs ?? 100,
+        tracesSampleRate: this.config.performance?.tracesSampleRate ?? 0.1,
       })
 
       this.sentry = Sentry
@@ -306,12 +306,14 @@ export class BugsnagReporter implements ErrorReporter {
       // @ts-expect-error - Optional peer dependency
       const Bugsnag = await import('@bugsnag/js') as any
 
+      const releaseStage = this.config.environment || 'production'
+      const enabledReleaseStages = Array.from(new Set(['production', 'staging', releaseStage]))
       Bugsnag.start({
         apiKey: this.config.apiKey!,
         appVersion: this.config.release,
-        releaseStage: this.config.environment || 'production',
-        enabledReleaseStages: ['production', 'staging'],
-        maxBreadcrumbs: this.config.breadcrumbs?.maxBreadcrumbs || 25,
+        releaseStage,
+        enabledReleaseStages,
+        maxBreadcrumbs: this.config.breadcrumbs?.maxBreadcrumbs ?? 25,
         onError: (event: any) => {
           const error = event.originalError as RouterException
           if (error && this.config.beforeSend) {
@@ -479,6 +481,10 @@ export class BugsnagReporter implements ErrorReporter {
 export class CustomReporter implements ErrorReporter {
   private config: ErrorReportingConfig
   private reportHandler: (report: ErrorReport) => Promise<string | null>
+  private globalTags: Record<string, string> = {}
+  private globalExtra: Record<string, any> = {}
+  private globalUser?: Record<string, any>
+  private globalContexts: Record<string, Record<string, any>> = {}
 
   constructor(
     config: ErrorReportingConfig,
@@ -488,13 +494,50 @@ export class CustomReporter implements ErrorReporter {
     this.reportHandler = reportHandler
   }
 
+  private shouldIgnoreError(error: RouterException, mergedContext: ErrorContext): boolean {
+    const filters = this.config.filters
+    if (!filters)
+      return false
+
+    if (filters.ignoreCodes?.includes(error.code)) {
+      return true
+    }
+
+    if (filters.ignoreErrors?.some((pattern) => {
+      return typeof pattern === 'string' ? error.message.includes(pattern) : pattern.test(error.message)
+    })) {
+      return true
+    }
+
+    const url = mergedContext.url || mergedContext.route
+    if (url && filters.ignoreUrls?.some(p => (typeof p === 'string' ? url.includes(p) : p.test(url)))) {
+      return true
+    }
+    if (url && filters.allowUrls && filters.allowUrls.length > 0) {
+      const allowed = filters.allowUrls.some(p => (typeof p === 'string' ? url.includes(p) : p.test(url)))
+      if (!allowed)
+        return true
+    }
+
+    return false
+  }
+
   async report(error: RouterException, context?: ErrorContext): Promise<string | null> {
     if (!this.config.enabled) {
       return null
     }
 
+    const sampleRate = this.config.sampleRate ?? 1.0
+    if (sampleRate <= 0 || (sampleRate < 1 && Math.random() >= sampleRate)) {
+      return null
+    }
+
     try {
       const mergedContext = { ...error.context, ...context }
+
+      if (this.shouldIgnoreError(error, mergedContext)) {
+        return null
+      }
 
       if (this.config.beforeSend) {
         const filteredError = this.config.beforeSend(error, mergedContext)
@@ -503,13 +546,31 @@ export class CustomReporter implements ErrorReporter {
         }
       }
 
+      // Merge per-request scoped metadata (from ErrorReportingManager.runWithScope)
+      const meta = mergedContext.metadata as Record<string, any> | undefined
+      const mergedTags: Record<string, string> = {
+        ...this.config.tags,
+        ...this.globalTags,
+        ...(meta?.tags && typeof meta.tags === 'object' ? meta.tags : {}),
+      }
+      const mergedExtra: Record<string, any> = {
+        ...this.config.extra,
+        ...this.globalExtra,
+        ...(Object.keys(this.globalContexts).length > 0 ? { contexts: { ...this.globalContexts } } : {}),
+        ...(meta?.extras && typeof meta.extras === 'object' ? meta.extras : {}),
+        ...(meta?.contexts && typeof meta.contexts === 'object' ? { contexts: { ...this.globalContexts, ...meta.contexts } } : {}),
+      }
+      const mergedUser = (meta?.user && typeof meta.user === 'object')
+        ? meta.user
+        : (this.globalUser ?? this.config.user)
+
       const report: ErrorReport = {
         error,
         context: mergedContext,
         level: this.mapSeverityToLevel(error.severity),
-        tags: this.config.tags,
-        extra: this.config.extra,
-        user: this.config.user,
+        tags: Object.keys(mergedTags).length > 0 ? mergedTags : undefined,
+        extra: Object.keys(mergedExtra).length > 0 ? mergedExtra : undefined,
+        user: mergedUser,
       }
 
       return await this.reportHandler(report)
@@ -521,23 +582,23 @@ export class CustomReporter implements ErrorReporter {
   }
 
   addBreadcrumb(): void {
-    // Custom implementation would handle this
+    // Handled via ErrorReportingManager breadcrumbs / context.metadata.breadcrumbs
   }
 
-  setUser(): void {
-    // Custom implementation would handle this
+  setUser(user: Record<string, any>): void {
+    this.globalUser = { ...user }
   }
 
-  setTag(): void {
-    // Custom implementation would handle this
+  setTag(key: string, value: string): void {
+    this.globalTags[key] = value
   }
 
-  setExtra(): void {
-    // Custom implementation would handle this
+  setExtra(key: string, value: any): void {
+    this.globalExtra[key] = value
   }
 
-  setContext(): void {
-    // Custom implementation would handle this
+  setContext(key: string, context: Record<string, any>): void {
+    this.globalContexts[key] = context
   }
 
   async close(): Promise<boolean> {

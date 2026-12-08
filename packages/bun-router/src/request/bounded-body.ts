@@ -26,11 +26,20 @@ function assertValidMaxBytes(maxBytes: number): void {
   }
 }
 
+export interface BoundedBodySource {
+  headers: { get: (_name: string) => string | null }
+  body: ReadableStream<Uint8Array> | null
+  clone: () => BoundedBodySource
+  arrayBuffer: () => Promise<ArrayBuffer>
+  text?: () => Promise<string>
+  json?: () => Promise<unknown>
+}
+
 /**
- * Read raw bytes from a Request (cloned so the original stream remains readable)
- * while strictly enforcing `maxBytes` even on chunked requests without Content-Length.
+ * Read raw bytes from a Request or Response (cloned so the original stream remains readable)
+ * while strictly enforcing `maxBytes` even on chunked payloads without Content-Length.
  */
-export async function readBoundedBytes(req: Request, maxBytes: number, clone = true): Promise<Uint8Array> {
+export async function readBoundedBytes(req: BoundedBodySource, maxBytes: number, clone = true): Promise<Uint8Array> {
   assertValidMaxBytes(maxBytes)
 
   const clHeader = req.headers.get('content-length')
@@ -118,9 +127,9 @@ export async function readBoundedBytes(req: Request, maxBytes: number, clone = t
 }
 
 /**
- * Read UTF-8 text from a Request with strict byte-limit enforcement.
+ * Read UTF-8 text from a Request or Response with strict byte-limit enforcement.
  */
-export async function readBoundedText(req: Request, maxBytes: number, clone = true): Promise<string> {
+export async function readBoundedText(req: BoundedBodySource, maxBytes: number, clone = true): Promise<string> {
   const bytes = await readBoundedBytes(req, maxBytes, clone)
   if (bytes.byteLength === 0)
     return ''

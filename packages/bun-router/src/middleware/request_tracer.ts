@@ -2,10 +2,44 @@ import type { EnhancedRequest, NextFunction } from '../types'
 import process from 'node:process'
 import { config } from '../config'
 import { getNodeCrypto } from '../crypto'
+import { BodyTooLargeError, readBoundedText } from '../request/bounded-body'
 
 const SAFE_TRACE_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/
 const REDACTED_HEADERS = new Set(['authorization', 'cookie', 'set-cookie', 'x-api-key', 'proxy-authorization'])
 const REDACTED_QUERY_KEYS = new Set(['token', 'key', 'api_key', 'apikey', 'secret', 'password', 'code', 'access_token'])
+const REDACTED_BODY_KEYS = new Set([
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'access_token',
+  'accesstoken',
+  'refresh_token',
+  'refreshtoken',
+  'api_key',
+  'apikey',
+  'authorization',
+  'creditcard',
+  'credit_card',
+  'cardnumber',
+  'card_number',
+  'cvv',
+  'ssn',
+])
+
+function redactSensitiveBody(value: unknown, depth: number = 0): unknown {
+  if (value === null || value === undefined || typeof value !== 'object' || depth > 8) {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => redactSensitiveBody(item, depth + 1))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = REDACTED_BODY_KEYS.has(k.toLowerCase()) ? '[REDACTED]' : redactSensitiveBody(v, depth + 1)
+  }
+  return out
+}
 
 export interface TraceSpan {
   traceId: string
@@ -43,6 +77,7 @@ export interface TracingOptions {
   enabled?: boolean
   sampleRate?: number
   maxSpans?: number
+  exportIntervalMs?: number
   includeHeaders?: boolean
   includeQueryParams?: boolean
   includeRequestBody?: boolean
@@ -61,6 +96,7 @@ export default class RequestTracer {
   private activeSpans: Map<string, string> = new Map() // requestId -> spanId
   private exportQueue: TraceSpan[] = []
   private exportInterval?: ReturnType<typeof setInterval>
+  private activeExportPromise: Promise<void> | null = null
 
   constructor(options: TracingOptions = {}) {
     const tracingConfig = (config.server?.performance?.monitoring as any)?.tracing || {}
@@ -69,6 +105,7 @@ export default class RequestTracer {
       enabled: options.enabled ?? tracingConfig.enabled ?? false,
       sampleRate: options.sampleRate ?? tracingConfig.sampleRate ?? 1.0,
       maxSpans: options.maxSpans ?? 10000,
+      exportIntervalMs: options.exportIntervalMs ?? 5000,
       includeHeaders: options.includeHeaders ?? false,
       includeQueryParams: options.includeQueryParams ?? true,
       includeRequestBody: options.includeRequestBody ?? false,
@@ -88,6 +125,7 @@ export default class RequestTracer {
   }
 
   private startExportInterval(): void {
+    const intervalMs = Math.max(50, this.options.exportIntervalMs ?? 5000)
     this.exportInterval = setInterval(async () => {
       try {
         await this.exportSpans()
@@ -95,7 +133,7 @@ export default class RequestTracer {
       catch (error) {
         console.warn('Error exporting spans:', error)
       }
-    }, 100) // Export every 100ms for faster testing
+    }, intervalMs)
     // Background export must not keep the process alive
     this.exportInterval.unref?.()
   }
@@ -146,65 +184,62 @@ export default class RequestTracer {
     if (!this.options.includeRequestBody)
       return undefined
 
+    const maxBytes = this.options.maxBodySize ?? 1024 * 1024
     try {
-      const contentType = req.headers.get('content-type') || ''
-      const contentLength = Number.parseInt(req.headers.get('content-length') || '0', 10)
-
-      if (contentLength > (this.options.maxBodySize || 1024 * 1024)) {
-        return { truncated: true, reason: 'Body too large', size: contentLength }
+      const contentType = (req.headers.get('content-type') || '').toLowerCase()
+      if (!contentType.includes('application/json')
+        && !contentType.includes('application/x-www-form-urlencoded')
+        && !contentType.includes('text/')) {
+        return undefined
       }
+
+      // Stream-bounded read protects against chunked / missing Content-Length payloads
+      const text = await readBoundedText(req, maxBytes)
 
       if (contentType.includes('application/json')) {
-        const cloned = req.clone()
-        return await cloned.json()
+        return redactSensitiveBody(JSON.parse(text))
       }
-      else if (contentType.includes('application/x-www-form-urlencoded')) {
-        const cloned = req.clone()
-        const formData = await cloned.formData()
-        const result: Record<string, any> = {}
-        for (const [key, value] of (formData as any).entries()) {
-          result[key] = value
+      if (contentType.includes('application/x-www-form-urlencoded')) {
+        const params = new URLSearchParams(text)
+        const result: Record<string, string> = {}
+        for (const [key, value] of params.entries()) {
+          result[key] = REDACTED_BODY_KEYS.has(key.toLowerCase()) ? '[REDACTED]' : value
         }
         return result
       }
-      else if (contentType.includes('text/')) {
-        const cloned = req.clone()
-        return await cloned.text()
-      }
+      return text
     }
     catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return { truncated: true, reason: 'Body too large', maxBytes }
+      }
       return { error: 'Failed to capture body', message: error instanceof Error ? error.message : String(error) }
     }
-
-    return undefined
   }
 
   private async captureResponseBody(response: Response): Promise<unknown> {
     if (!this.options.includeResponseBody)
       return undefined
 
+    const maxBytes = this.options.maxBodySize ?? 1024 * 1024
     try {
-      const contentType = response.headers.get('content-type') || ''
-      const contentLength = Number.parseInt(response.headers.get('content-length') || '0', 10)
-
-      if (contentLength > (this.options.maxBodySize || 1024 * 1024)) {
-        return { truncated: true, reason: 'Body too large', size: contentLength }
+      const contentType = (response.headers.get('content-type') || '').toLowerCase()
+      if (!contentType.includes('application/json') && !contentType.includes('text/')) {
+        return undefined
       }
 
+      const text = await readBoundedText(response, maxBytes)
       if (contentType.includes('application/json')) {
-        const cloned = response.clone()
-        return await cloned.json()
+        return redactSensitiveBody(JSON.parse(text))
       }
-      else if (contentType.includes('text/')) {
-        const cloned = response.clone()
-        return await cloned.text()
-      }
+      return text
     }
     catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return { truncated: true, reason: 'Body too large', maxBytes }
+      }
       return { error: 'Failed to capture body', message: error instanceof Error ? error.message : String(error) }
     }
-
-    return undefined
   }
 
   private createSpan(
@@ -265,7 +300,9 @@ export default class RequestTracer {
       // Move to export queue (bounded by maxSpans so offline exporters never leak memory)
       const maxSpans = this.options.maxSpans ?? 10000
       if (this.exportQueue.length >= maxSpans) {
-        this.exportQueue.shift()
+        // Drop oldest 10% in one slice instead of O(N) shift per span
+        const dropCount = Math.max(1, Math.floor(maxSpans * 0.1))
+        this.exportQueue = this.exportQueue.slice(dropCount)
       }
       this.exportQueue.push(span)
       this.spans.delete(spanId)
@@ -273,75 +310,78 @@ export default class RequestTracer {
   }
 
   private async exportSpans(): Promise<void> {
-    // Drop orphaned spans: anything unfinished for over a minute will
-    // never be completed (its request died mid-flight) and would pin the
-    // map forever
-    if (this.spans.size > 0) {
-      const cutoff = performance.now() - 60_000
-      for (const [spanId, span] of this.spans) {
-        if (span.endTime === undefined && span.startTime < cutoff) {
-          this.spans.delete(spanId)
-        }
-      }
+    if (this.activeExportPromise) {
+      await this.activeExportPromise
+      if (this.exportQueue.length === 0)
+        return
     }
 
-    if (this.exportQueue.length === 0) {
-      // Also check if there are any finished spans that need to be exported
-      // This ensures spans are exported even if they weren't properly moved to the queue
-      const finishedSpans = Array.from(this.spans.values()).filter(span => span.endTime !== undefined)
-      if (finishedSpans.length > 0) {
-        // Move finished spans to export queue
-        this.exportQueue.push(...finishedSpans)
-        // Remove them from the spans map
-        for (const span of finishedSpans) {
-          this.spans.delete(span.spanId)
+    const runExport = async (): Promise<void> => {
+      // Drop orphaned spans: anything unfinished for over a minute will
+      // never be completed (its request died mid-flight) and would pin the map forever
+      if (this.spans.size > 0) {
+        const cutoff = performance.now() - 60_000
+        for (const [spanId, span] of this.spans) {
+          if (span.endTime === undefined && span.startTime < cutoff) {
+            this.spans.delete(spanId)
+          }
         }
       }
 
-      // If still no spans to export, return
       if (this.exportQueue.length === 0) {
+        const finishedSpans = Array.from(this.spans.values()).filter(span => span.endTime !== undefined)
+        if (finishedSpans.length > 0) {
+          this.exportQueue.push(...finishedSpans)
+          for (const span of finishedSpans) {
+            this.spans.delete(span.spanId)
+          }
+        }
+        if (this.exportQueue.length === 0) {
+          return
+        }
+      }
+
+      const spansToExport = this.exportQueue
+      this.exportQueue = []
+
+      const exporters = this.options.exporters || []
+      if (exporters.length === 0) {
+        this.exportToConsole(spansToExport)
         return
       }
-    }
 
-    const spansToExport = [...this.exportQueue]
-    this.exportQueue = []
-
-    // Make sure we have exporters configured
-    const exporters = this.options.exporters || []
-    if (exporters.length === 0) {
-      // Default to console if no exporters configured
-      this.exportToConsole(spansToExport)
-      return
-    }
-
-    for (const exporter of exporters) {
-      try {
-        switch (exporter.type) {
-          case 'console':
-            this.exportToConsole(spansToExport)
-            break
-          case 'jaeger':
-            await this.exportToJaeger(spansToExport, exporter)
-            break
-          case 'zipkin':
-            await this.exportToZipkin(spansToExport, exporter)
-            break
-          case 'otlp':
-            await this.exportToOtlp(spansToExport, exporter)
-            break
-          case 'custom':
-            if (typeof exporter.customExporter === 'function') {
-              await exporter.customExporter(spansToExport)
-            }
-            break
+      for (const exporter of exporters) {
+        try {
+          switch (exporter.type) {
+            case 'console':
+              this.exportToConsole(spansToExport)
+              break
+            case 'jaeger':
+              await this.exportToJaeger(spansToExport, exporter)
+              break
+            case 'zipkin':
+              await this.exportToZipkin(spansToExport, exporter)
+              break
+            case 'otlp':
+              await this.exportToOtlp(spansToExport, exporter)
+              break
+            case 'custom':
+              if (typeof exporter.customExporter === 'function') {
+                await exporter.customExporter(spansToExport)
+              }
+              break
+          }
+        }
+        catch (error) {
+          console.warn(`Failed to export spans to ${exporter.type}:`, error)
         }
       }
-      catch (error) {
-        // Use allowed console method
-        console.warn(`Failed to export spans to ${exporter.type}:`, error)
-      }
     }
+
+    this.activeExportPromise = runExport().finally(() => {
+      this.activeExportPromise = null
+    })
+    await this.activeExportPromise
   }
 
   private exportToConsole(spans: TraceSpan[]): void {
@@ -364,12 +404,13 @@ export default class RequestTracer {
     if (!exporter.endpoint)
       return
 
+    const originMs = performance.timeOrigin || (Date.now() - performance.now())
     const jaegerSpans = spans.map(span => ({
       traceID: span.traceId,
       spanID: span.spanId,
       parentSpanID: span.parentSpanId,
       operationName: span.operationName,
-      startTime: Math.floor(span.startTime * 1000), // microseconds
+      startTime: Math.floor((originMs + span.startTime) * 1000), // Unix epoch microseconds
       duration: Math.floor((span.duration || 0) * 1000),
       tags: Object.entries(span.tags).map(([key, value]) => ({
         key,
@@ -377,7 +418,7 @@ export default class RequestTracer {
         value: String(value),
       })),
       logs: span.logs.map(log => ({
-        timestamp: Math.floor(log.timestamp * 1000),
+        timestamp: Math.floor((originMs + log.timestamp) * 1000),
         fields: [
           { key: 'level', value: log.level },
           { key: 'message', value: log.message },
@@ -400,6 +441,7 @@ export default class RequestTracer {
         ...exporter.headers,
       },
       body: JSON.stringify({ data: [{ spans: jaegerSpans }] }),
+      signal: AbortSignal.timeout(5000),
     })
   }
 
@@ -444,12 +486,13 @@ export default class RequestTracer {
     if (!exporter.endpoint)
       return
 
+    const originMs = performance.timeOrigin || (Date.now() - performance.now())
     const zipkinSpans = spans.map(span => ({
       traceId: span.traceId,
       id: span.spanId,
       parentId: span.parentSpanId,
       name: span.operationName,
-      timestamp: Math.floor(span.startTime * 1000), // microseconds
+      timestamp: Math.floor((originMs + span.startTime) * 1000), // Unix epoch microseconds
       duration: Math.floor((span.duration || 0) * 1000),
       kind: 'SERVER',
       localEndpoint: {
@@ -457,7 +500,7 @@ export default class RequestTracer {
       },
       tags: span.tags,
       annotations: span.logs.map(log => ({
-        timestamp: Math.floor(log.timestamp * 1000),
+        timestamp: Math.floor((originMs + log.timestamp) * 1000),
         value: `${log.level}: ${log.message}`,
       })),
     }))
@@ -469,6 +512,7 @@ export default class RequestTracer {
         ...exporter.headers,
       },
       body: JSON.stringify(zipkinSpans),
+      signal: AbortSignal.timeout(5000),
     })
   }
 
@@ -495,25 +539,9 @@ export default class RequestTracer {
     this.spans.set(spanId, span)
     this.activeSpans.set(requestId, spanId)
 
-    // Add trace info to request
+    // Add trace info to request (single assignment without redundant Object.defineProperties)
     req.traceId = traceId
     req.spanId = spanId
-
-    // Ensure these properties are accessible
-    Object.defineProperties(req, {
-      traceId: {
-        value: traceId,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      },
-      spanId: {
-        value: spanId,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      },
-    })
 
     // Add basic tags (strip raw query string secrets from http.url)
     this.addSpanTag(spanId, 'http.method', req.method)
@@ -596,16 +624,17 @@ export default class RequestTracer {
       this.addSpanTag(spanId, 'error.type', err instanceof Error ? err.constructor.name : 'Unknown')
       this.addSpanLog(spanId, 'error', 'Request failed', { error })
 
-      // Capture error span before finishSpan removes it, then export immediately
       const errorSpan = this.spans.get(spanId)
       this.finishSpan(spanId, 'error', error)
+      this.activeSpans.delete(requestId)
       if (errorSpan) {
         void this.exportSpans().catch((exportErr) => {
           console.warn('Failed to export error span:', exportErr)
         })
       }
 
-      response = new Response('Internal Server Error', { status: 500 })
+      // Rethrow so RouterException / ValidationException / error handlers process the real error
+      throw err
     }
 
     // Cleanup
@@ -667,9 +696,7 @@ export default class RequestTracer {
   async flush(): Promise<void> {
     // Force all active spans to be finished and exported
     const activeSpanIds = Array.from(this.spans.keys())
-    console.warn(`[RequestTracer] Flushing ${activeSpanIds.length} active spans`)
 
-    // Finish any active spans
     for (const spanId of activeSpanIds) {
       const span = this.spans.get(spanId)
       if (span && !span.endTime) {
@@ -677,7 +704,6 @@ export default class RequestTracer {
       }
     }
 
-    // Export all spans in the queue
     await this.exportSpans()
   }
 

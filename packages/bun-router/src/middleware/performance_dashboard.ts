@@ -15,11 +15,39 @@ function escapeHtml(input: unknown): string {
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8')
-  const bufB = Buffer.from(b, 'utf8')
-  if (bufA.length !== bufB.length)
-    return false
-  return getNodeCrypto().timingSafeEqual(bufA, bufB)
+  // Compare fixed-length SHA-256 digests so timing never leaks secret length
+  const nodeCrypto = getNodeCrypto()
+  const digestA = nodeCrypto.createHash('sha256').update(a, 'utf8').digest()
+  const digestB = nodeCrypto.createHash('sha256').update(b, 'utf8').digest()
+  return nodeCrypto.timingSafeEqual(digestA, digestB)
+}
+
+function escapeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+function normalizeDashboardPath(path: string): string {
+  const trimmed = path.trim() || '/performance'
+  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  return withLead.length > 1 ? withLead.replace(/\/+$/, '') : withLead
+}
+
+function extractPathnameFast(rawUrl: string): string {
+  const schemeIdx = rawUrl.indexOf('://')
+  const pathStart = schemeIdx !== -1 ? rawUrl.indexOf('/', schemeIdx + 3) : 0
+  if (pathStart === -1)
+    return '/'
+  let pathEnd = rawUrl.length
+  const qIdx = rawUrl.indexOf('?', pathStart)
+  if (qIdx !== -1 && qIdx < pathEnd)
+    pathEnd = qIdx
+  const hIdx = rawUrl.indexOf('#', pathStart)
+  if (hIdx !== -1 && hIdx < pathEnd)
+    pathEnd = hIdx
+  return rawUrl.slice(pathStart, pathEnd) || '/'
 }
 
 export interface DashboardOptions {
@@ -109,11 +137,14 @@ export default class PerformanceDashboard {
   private startTime: number = Date.now()
 
   constructor(options: DashboardOptions = {}) {
+    const safeInterval = Number.isFinite(options.refreshInterval)
+      ? Math.max(1000, Math.floor(options.refreshInterval!))
+      : 5000
     this.options = {
       enabled: options.enabled ?? true,
-      path: options.path ?? '/performance',
+      path: normalizeDashboardPath(options.path ?? '/performance'),
       title: options.title ?? 'Performance Dashboard',
-      refreshInterval: options.refreshInterval ?? 5000,
+      refreshInterval: safeInterval,
       maxMetrics: options.maxMetrics ?? 1000,
       authentication: {
         enabled: false,
@@ -152,8 +183,10 @@ export default class PerformanceDashboard {
           if (colonIdx !== -1) {
             const username = decoded.slice(0, colonIdx)
             const password = decoded.slice(colonIdx + 1)
-            return constantTimeEquals(username, this.options.authentication.username)
-              && constantTimeEquals(password, this.options.authentication.password)
+            // Evaluate BOTH checks unconditionally (no short-circuit timing oracle)
+            const userOk = constantTimeEquals(username, this.options.authentication.username)
+            const passOk = constantTimeEquals(password, this.options.authentication.password)
+            return userOk && passOk
           }
         }
         catch {
@@ -493,37 +526,44 @@ export default class PerformanceDashboard {
     <div class='refresh-indicator' id='refreshIndicator'>Updated</div>
 
     <script>
-        let refreshInterval;
-        
-        function startAutoRefresh() {
-            refreshInterval = setInterval(async () => {
-                try {
-                    const response = await fetch(${JSON.stringify(`${this.options.path}/api/data`)});
-                    if (response.ok) {
-                        const indicator = document.getElementById('refreshIndicator');
-                        indicator.classList.add('active');
-                        setTimeout(() => indicator.classList.remove('active'), 1000);
-                        
-                        // In a real implementation, we would update the DOM with new data
-                        // For now, we'll just refresh the page
-                        setTimeout(() => window.location.reload(), ${this.options.refreshInterval});
-                    }
-                }
-catch (error) {
-                    console.error('Failed to refresh data:', error);
-                }
-            }, ${this.options.refreshInterval});
+        let refreshTimer = null;
+        const REFRESH_MS = ${Math.max(1000, Math.floor(Number(this.options.refreshInterval) || 5000))};
+        const DATA_URL = ${escapeJsonForScript(`${this.options.path === '/' ? '' : this.options.path}/api/data`)};
+
+        function stopAutoRefresh() {
+            if (refreshTimer !== null) {
+                clearInterval(refreshTimer);
+                refreshTimer = null;
+            }
         }
 
-        // Start auto-refresh
+        function startAutoRefresh() {
+            stopAutoRefresh();
+            refreshTimer = setInterval(async () => {
+                try {
+                    const response = await fetch(DATA_URL);
+                    if (response.ok) {
+                        await response.json();
+                        const indicator = document.getElementById('refreshIndicator');
+                        if (indicator) {
+                            indicator.classList.add('active');
+                            setTimeout(() => indicator.classList.remove('active'), 1000);
+                        }
+                    }
+                }
+                catch (error) {
+                    console.error('Failed to refresh data:', error);
+                }
+            }, REFRESH_MS);
+        }
+
         startAutoRefresh();
 
-        // Stop refresh when page is hidden
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
-                clearInterval(refreshInterval);
+                stopAutoRefresh();
             }
-else {
+            else {
                 startAutoRefresh();
             }
         });
@@ -599,18 +639,36 @@ else {
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response | null> {
     if (!this.options.enabled) {
-      const response = await next()
-      return response || new Response('Internal Server Error', { status: 500 })
+      return await next()
     }
 
-    const url = new URL(req.url)
+    // Only intercept GET/HEAD requests; avoid `new URL()` on non-matching hot-path traffic
+    const method = req.method
+    if (method !== 'GET' && method !== 'HEAD') {
+      return await next()
+    }
 
-    // Check if this is a dashboard request
-    if (url.pathname === this.options.path) {
+    const basePath = this.options.path!
+    const apiDataPath = `${basePath === '/' ? '' : basePath}/api/data`
+    const pathname = extractPathnameFast(req.url)
+
+    if (pathname !== basePath && pathname !== apiDataPath) {
+      return await next()
+    }
+
+    const securityHeaders: Record<string, string> = {
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    }
+
+    // Check if this is a dashboard HTML request
+    if (pathname === basePath) {
       if (!this.isAuthenticated(req)) {
         return new Response('Unauthorized', {
           status: 401,
           headers: {
+            ...securityHeaders,
             'WWW-Authenticate': 'Basic realm="Performance Dashboard"',
           },
         })
@@ -619,31 +677,27 @@ else {
       const data = await this.getDashboardData(this.options.performanceMonitor, this.options.requestTracer)
       const html = this.generateDashboardHTML(data)
 
-      return new Response(html, {
+      return new Response(method === 'HEAD' ? null : html, {
         headers: {
-          'Content-Type': 'text/html',
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          ...securityHeaders,
+          'Content-Type': 'text/html; charset=utf-8',
         },
       })
     }
 
     // API endpoint for dashboard data
-    if (url.pathname === `${this.options.path}/api/data`) {
-      if (!this.isAuthenticated(req)) {
-        return new Response('Unauthorized', { status: 401 })
-      }
-
-      const data = await this.getDashboardData(this.options.performanceMonitor, this.options.requestTracer)
-
-      return new Response(JSON.stringify(data), {
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-        },
-      })
+    if (!this.isAuthenticated(req)) {
+      return new Response('Unauthorized', { status: 401, headers: securityHeaders })
     }
 
-    return await next()
+    const data = await this.getDashboardData(this.options.performanceMonitor, this.options.requestTracer)
+
+    return new Response(method === 'HEAD' ? null : JSON.stringify(data), {
+      headers: {
+        ...securityHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+    })
   }
 
   addAlert(type: 'warning' | 'critical', message: string): void {

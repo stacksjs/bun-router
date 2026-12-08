@@ -200,29 +200,39 @@ interface _ProfileData {
 
 export default class PerformanceMonitor implements Middleware {
   private options: PerformanceMonitorOptions
-  private metrics: PerformanceMetrics[] = []
-  private lastAlertTime: Record<string, number> = {}
+  private metricsRing: Array<PerformanceMetrics | undefined>
+  private ringHead = 0
+  private ringCount = 0
+  private ringCapacity: number
   private requestsThisSecond: number = 0
   private lastSecondTimestamp: number = Date.now()
   private requestContexts: Map<string, RequestContext> = new Map()
-  private samplingCounter = 0
   private alertCooldowns: Map<string, number> = new Map()
+  private createdDirs: Set<string> = new Set()
   private cleanupInterval?: Timer
 
   constructor(options: PerformanceMonitorOptions = {}) {
     const monitoringConfig = (config.server?.performance?.monitoring || {}) as Partial<PerformanceMonitorOptions>
+    const maxEntries = Math.max(1, options.storage?.maxEntries ?? 10_000)
+    this.ringCapacity = maxEntries
+    this.metricsRing = new Array<PerformanceMetrics | undefined>(maxEntries)
 
     this.options = {
       ...(options as PerformanceMonitorOptions),
-      enabled: options.enabled ?? monitoringConfig.enabled ?? true,
+      // Default to enabled when instantiating `new PerformanceMonitor()` directly;
+      // explicit `enabled: false` disables it.
+      enabled: options.enabled ?? (monitoringConfig.enabled === true ? true : true),
       sampleRate: options.sampleRate ?? options.sampling?.rate ?? 1.0,
       collectMetrics: {
         responseTime: true,
         memoryUsage: true,
         cpuUsage: true,
         requestDetails: true,
-        headers: false,
-        queryParams: true,
+        headers: options.includeHeaders ?? false,
+        queryParams: options.includeQueryParams ?? true,
+        userAgent: options.includeUserAgent ?? false,
+        ip: options.includeIp ?? false,
+        contentLength: options.includeContentLength ?? true,
         ...options.collectMetrics,
       },
       sampling: {
@@ -272,6 +282,28 @@ export default class PerformanceMonitor implements Middleware {
     this.startCleanupInterval()
   }
 
+  private pushMetric(metric: PerformanceMetrics): void {
+    if (this.ringCount < this.ringCapacity) {
+      const idx = (this.ringHead + this.ringCount) % this.ringCapacity
+      this.metricsRing[idx] = metric
+      this.ringCount++
+    }
+    else {
+      this.metricsRing[this.ringHead] = metric
+      this.ringHead = (this.ringHead + 1) % this.ringCapacity
+    }
+  }
+
+  private getOrderedMetrics(): PerformanceMetrics[] {
+    const out: PerformanceMetrics[] = []
+    for (let i = 0; i < this.ringCount; i++) {
+      const m = this.metricsRing[(this.ringHead + i) % this.ringCapacity]
+      if (m)
+        out.push(m)
+    }
+    return out
+  }
+
   private startCleanupInterval(): void {
     this.cleanupInterval = setInterval(() => {
       this.cleanupOldMetrics()
@@ -282,16 +314,24 @@ export default class PerformanceMonitor implements Middleware {
 
   private cleanupOldMetrics(): void {
     const now = Date.now()
-    const retentionPeriod = this.options.storage?.retentionPeriod || 24 * 60 * 60 * 1000
+    const retentionPeriod = this.options.storage?.retentionPeriod ?? 24 * 60 * 60 * 1000
+    const ordered = this.getOrderedMetrics()
+    this.metricsRing.fill(undefined)
+    this.ringHead = 0
+    this.ringCount = 0
 
-    this.metrics = this.metrics.filter(metric =>
-      now - metric.timestamp < retentionPeriod,
-    )
+    for (const metric of ordered) {
+      if (now - metric.timestamp < retentionPeriod) {
+        this.pushMetric(metric)
+      }
+    }
 
-    // Limit total entries
-    const maxEntries = this.options.storage?.maxEntries || 10000
-    if (this.metrics.length > maxEntries) {
-      this.metrics = this.metrics.slice(-maxEntries)
+    // Prune expired alert cooldowns so distinct paths never leak memory
+    const cooldownPeriod = this.options.alerts?.cooldown ?? 60000
+    for (const [k, ts] of this.alertCooldowns) {
+      if (now - ts >= cooldownPeriod) {
+        this.alertCooldowns.delete(k)
+      }
     }
   }
 
@@ -345,13 +385,13 @@ export default class PerformanceMonitor implements Middleware {
       cpu,
     })
 
-    // Capture stack trace for profiling
+    // Capture stack trace frames (split by lines, not characters!)
     profileData.samples.push({
       timestamp,
       memory,
       cpu,
       stack: this.options.profiling?.includeStackTrace
-        ? new Error('Profile sample').stack?.slice(0, this.options.profiling.maxStackDepth || 10)
+        ? new Error('Profile sample').stack?.split('\n').slice(0, this.options.profiling.maxStackDepth ?? 10).join('\n')
         : undefined,
     })
   }
@@ -370,20 +410,20 @@ export default class PerformanceMonitor implements Middleware {
   }
 
   private async storeMetrics(metrics: PerformanceMetrics): Promise<void> {
-    // Store in bounded in-memory buffer
-    this.metrics.push(metrics)
-    const maxEntries = this.options.storage?.maxEntries ?? 10_000
-    if (this.metrics.length > maxEntries) {
-      this.metrics.splice(0, this.metrics.length - maxEntries)
-    }
+    // O(1) ring-buffer insert (replaces O(N) Array.splice on every request)
+    this.pushMetric(metrics)
 
-    // Then handle additional storage options if configured
+    // Handle additional storage options if configured (isolated so storage failures never mask responses)
     if (this.options.storage?.type) {
       switch (this.options.storage.type) {
         case 'file':
           if (this.options.storage.filePath) {
             const logEntry = `${JSON.stringify(metrics)}\n`
-            await mkdir(dirname(this.options.storage.filePath), { recursive: true })
+            const dir = dirname(this.options.storage.filePath)
+            if (!this.createdDirs.has(dir)) {
+              await mkdir(dir, { recursive: true })
+              this.createdDirs.add(dir)
+            }
             await appendFile(this.options.storage.filePath, logEntry, 'utf-8')
           }
           break
@@ -396,35 +436,51 @@ export default class PerformanceMonitor implements Middleware {
 
         case 'memory':
         default:
-          // Already stored in memory above
           break
       }
+    }
+
+    if (this.options.customHandler) {
+      await this.options.customHandler(metrics)
     }
   }
 
   private async checkThresholds(metrics: PerformanceMetrics): Promise<void> {
-    // Always enable alerts in tests with custom handlers
     const hasCustomHandler = typeof this.options.alerts?.customHandler === 'function'
-
-    // For tests, we want to always check thresholds if a custom handler is provided
     if (!this.options.alerts?.enabled && !hasCustomHandler) {
       return
     }
 
-    // Use alert thresholds if available, otherwise fall back to global thresholds
     const alertThresholds = this.options.alerts?.thresholds
     const globalThresholds = this.options.thresholds
+    const triggeredMessages: string[] = []
 
-    // For debugging
-    console.warn(`[PerformanceMonitor] Checking thresholds for ${metrics.path}: responseTime=${metrics.responseTime}ms, threshold=${alertThresholds?.responseTime || globalThresholds?.responseTime?.warning || 'none'}`)
-
-    // Check response time
-    if (alertThresholds?.responseTime && metrics.responseTime > alertThresholds.responseTime) {
+    // Check response time (critical -> alert threshold -> warning)
+    const rtCrit = globalThresholds?.responseTime?.critical
+    const rtWarn = alertThresholds?.responseTime ?? globalThresholds?.responseTime?.warning
+    if (rtCrit !== undefined && metrics.responseTime > rtCrit) {
+      const msg = `Response time critical threshold exceeded: ${metrics.responseTime}ms > ${rtCrit}ms`
+      triggeredMessages.push(msg)
       await this.sendAlert({
         type: 'responseTime',
-        message: `Response time threshold exceeded: ${metrics.responseTime}ms > ${alertThresholds.responseTime}ms`,
+        message: msg,
         value: metrics.responseTime,
-        threshold: alertThresholds.responseTime,
+        threshold: rtCrit,
+        path: metrics.path,
+        method: metrics.method,
+        statusCode: metrics.statusCode,
+        timestamp: metrics.timestamp,
+        severity: 'critical',
+      })
+    }
+    else if (rtWarn !== undefined && metrics.responseTime > rtWarn) {
+      const msg = `Response time threshold exceeded: ${metrics.responseTime}ms > ${rtWarn}ms`
+      triggeredMessages.push(msg)
+      await this.sendAlert({
+        type: 'responseTime',
+        message: msg,
+        value: metrics.responseTime,
+        threshold: rtWarn,
         path: metrics.path,
         method: metrics.method,
         statusCode: metrics.statusCode,
@@ -432,41 +488,34 @@ export default class PerformanceMonitor implements Middleware {
         severity: 'warning',
       })
     }
-    else if (globalThresholds?.responseTime?.warning && metrics.responseTime > globalThresholds.responseTime.warning) {
-      await this.sendAlert({
-        type: 'responseTime',
-        message: `Response time threshold exceeded: ${metrics.responseTime}ms > ${globalThresholds.responseTime.warning}ms`,
-        value: metrics.responseTime,
-        threshold: globalThresholds.responseTime.warning,
-        path: metrics.path,
-        method: metrics.method,
-        statusCode: metrics.statusCode,
-        timestamp: metrics.timestamp,
-        severity: 'warning',
-      })
-    }
 
-    // Check memory usage
+    // Check memory usage (critical -> alert threshold -> warning)
     const heapUsed = metrics.memoryUsage.heapUsed
-    if (alertThresholds?.memoryUsage && heapUsed > alertThresholds.memoryUsage) {
+    const memCrit = globalThresholds?.memoryUsage?.critical
+    const memWarn = alertThresholds?.memoryUsage ?? globalThresholds?.memoryUsage?.warning
+    if (memCrit !== undefined && heapUsed > memCrit) {
+      const msg = `Memory usage critical threshold exceeded: ${heapUsed} bytes > ${memCrit} bytes`
+      triggeredMessages.push(msg)
       await this.sendAlert({
         type: 'memoryUsage',
-        message: `Memory usage threshold exceeded: ${heapUsed} bytes > ${alertThresholds.memoryUsage} bytes`,
+        message: msg,
         value: heapUsed,
-        threshold: alertThresholds.memoryUsage,
+        threshold: memCrit,
         path: metrics.path,
         method: metrics.method,
         statusCode: metrics.statusCode,
         timestamp: metrics.timestamp,
-        severity: 'warning',
+        severity: 'critical',
       })
     }
-    else if (globalThresholds?.memoryUsage?.warning && heapUsed > globalThresholds.memoryUsage.warning) {
+    else if (memWarn !== undefined && heapUsed > memWarn) {
+      const msg = `Memory usage threshold exceeded: ${heapUsed} bytes > ${memWarn} bytes`
+      triggeredMessages.push(msg)
       await this.sendAlert({
         type: 'memoryUsage',
-        message: `Memory usage threshold exceeded: ${heapUsed} bytes > ${globalThresholds.memoryUsage.warning} bytes`,
+        message: msg,
         value: heapUsed,
-        threshold: globalThresholds.memoryUsage.warning,
+        threshold: memWarn,
         path: metrics.path,
         method: metrics.method,
         statusCode: metrics.statusCode,
@@ -476,28 +525,55 @@ export default class PerformanceMonitor implements Middleware {
     }
 
     // Check error rate threshold if applicable
-    if ((alertThresholds?.errorRate || globalThresholds?.errorRate?.warning) && metrics.statusCode >= 500) {
-      // Calculate current error rate from recent metrics
-      const recentMetrics = this.metrics.filter(m => m.timestamp > Date.now() - 60000) // Last minute
-      const totalRequests = recentMetrics.length
-      const errorRequests = recentMetrics.filter(m => m.statusCode >= 500).length
+    const errCrit = globalThresholds?.errorRate?.critical
+    const errWarn = alertThresholds?.errorRate ?? globalThresholds?.errorRate?.warning
+    if ((errCrit !== undefined || errWarn !== undefined) && metrics.statusCode >= 500) {
+      const cutoff = Date.now() - 60000
+      const ordered = this.getOrderedMetrics()
+      let totalRequests = 0
+      let errorRequests = 0
+      for (const m of ordered) {
+        if (m.timestamp > cutoff) {
+          totalRequests++
+          if (m.statusCode >= 500)
+            errorRequests++
+        }
+      }
       const errorRate = totalRequests > 0 ? errorRequests / totalRequests : 0
-      const threshold = alertThresholds?.errorRate || globalThresholds?.errorRate?.warning
+      const isCrit = errCrit !== undefined && errorRate > errCrit
+      const threshold = isCrit ? errCrit : errWarn
 
-      if (threshold && errorRate > threshold) {
+      if (threshold !== undefined && errorRate > threshold) {
+        const msg = `Error rate threshold exceeded: ${errorRate.toFixed(2)} > ${threshold.toFixed(2)}`
+        triggeredMessages.push(msg)
         await this.sendAlert({
           type: 'errorRate',
-          message: `Error rate threshold exceeded: ${errorRate.toFixed(2)} > ${threshold.toFixed(2)}`,
+          message: msg,
           value: errorRate,
           threshold,
           path: metrics.path,
           method: metrics.method,
           statusCode: metrics.statusCode,
           timestamp: metrics.timestamp,
-          severity: 'critical',
+          severity: isCrit ? 'critical' : 'warning',
         })
       }
     }
+
+    // Dispatch webhook / Slack alerts when configured
+    if (triggeredMessages.length > 0 && (this.options.alerts?.webhookUrl || this.options.alerts?.slackConfig?.webhookUrl)) {
+      await this.sendAlerts(triggeredMessages, metrics)
+    }
+  }
+
+  private setCooldown(key: string, now: number): void {
+    // Cap cooldown map size so high-cardinality paths cannot exhaust memory
+    if (this.alertCooldowns.size >= 5000 && !this.alertCooldowns.has(key)) {
+      const oldestKey = this.alertCooldowns.keys().next().value
+      if (oldestKey !== undefined)
+        this.alertCooldowns.delete(oldestKey)
+    }
+    this.alertCooldowns.set(key, now)
   }
 
   private async sendAlert(alert: {
@@ -511,24 +587,21 @@ export default class PerformanceMonitor implements Middleware {
     timestamp: number
     severity: 'info' | 'warning' | 'critical'
   }): Promise<void> {
-    // Check if we have a custom handler (used in tests)
     const hasCustomHandler = typeof this.options.alerts?.customHandler === 'function'
 
-    // For tests with custom handlers, bypass the cooldown to ensure alerts are triggered
     if (!hasCustomHandler) {
       const cooldownKey = `${alert.type}:${alert.path}`
       const now = Date.now()
-      const lastAlertTime = this.alertCooldowns.get(cooldownKey) || 0
-      const cooldownPeriod = this.options.alerts?.cooldown || 60000
+      const lastAlertTime = this.alertCooldowns.get(cooldownKey) ?? 0
+      const cooldownPeriod = this.options.alerts?.cooldown ?? 60000
 
-      if (now - lastAlertTime < cooldownPeriod) {
-        return // Skip this alert if we're in cooldown period
+      if (cooldownPeriod > 0 && now - lastAlertTime < cooldownPeriod) {
+        return
       }
 
-      this.alertCooldowns.set(cooldownKey, now)
+      this.setCooldown(cooldownKey, now)
     }
 
-    // Always call the custom handler if provided (for tests)
     if (hasCustomHandler) {
       try {
         await this.options.alerts!.customHandler!(alert)
@@ -538,7 +611,6 @@ export default class PerformanceMonitor implements Middleware {
       }
     }
 
-    // Call the alert handler if provided
     if (this.options.alerts?.handler) {
       try {
         await this.options.alerts.handler(alert)
@@ -547,23 +619,19 @@ export default class PerformanceMonitor implements Middleware {
         console.error('Error in alert handler:', error)
       }
     }
-
-    // Log the alert
-    console.warn(`[PerformanceMonitor] Alert: ${alert.message} (${alert.severity})`)
   }
 
   private async sendAlerts(alerts: string[], metrics: PerformanceMetrics): Promise<void> {
-    const alertKey = `${metrics.path}-${alerts.join(',')}`
+    const alertKey = `webhook:${metrics.path}-${alerts.join(',')}`
     const now = Date.now()
-    const cooldownPeriod = 5 * 60 * 1000 // 5 minutes
+    const cooldownPeriod = this.options.alerts?.cooldown ?? 5 * 60 * 1000
 
-    // Check cooldown
     const lastAlert = this.alertCooldowns.get(alertKey)
-    if (lastAlert && now - lastAlert < cooldownPeriod) {
+    if (cooldownPeriod > 0 && lastAlert !== undefined && now - lastAlert < cooldownPeriod) {
       return
     }
 
-    this.alertCooldowns.set(alertKey, now)
+    this.setCooldown(alertKey, now)
 
     const alertMessage = {
       timestamp: new Date(metrics.timestamp).toISOString(),
@@ -578,29 +646,31 @@ export default class PerformanceMonitor implements Middleware {
       },
     }
 
-    // Send to webhook
     if (this.options.alerts?.webhookUrl) {
       try {
-        await fetch(this.options.alerts.webhookUrl, {
+        const res = await fetch(this.options.alerts.webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(alertMessage),
+          signal: AbortSignal.timeout(5000),
         })
+        if (!res.ok) {
+          console.error(`Webhook alert failed with HTTP ${res.status}`)
+        }
       }
       catch (error) {
         console.error('Failed to send webhook alert:', error)
       }
     }
 
-    // Send to Slack
     if (this.options.alerts?.slackConfig?.webhookUrl) {
       try {
-        await fetch(this.options.alerts.slackConfig.webhookUrl, {
+        const res = await fetch(this.options.alerts.slackConfig.webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             channel: this.options.alerts.slackConfig.channel,
-            text: `🚨 Performance Alert: ${alerts.join(', ')}`,
+            text: `Performance Alert: ${alerts.join(', ')}`,
             attachments: [{
               color: 'danger',
               fields: [
@@ -611,7 +681,11 @@ export default class PerformanceMonitor implements Middleware {
               ],
             }],
           }),
+          signal: AbortSignal.timeout(5000),
         })
+        if (!res.ok) {
+          console.error(`Slack alert failed with HTTP ${res.status}`)
+        }
       }
       catch (error) {
         console.error('Failed to send Slack alert:', error)
@@ -623,29 +697,25 @@ export default class PerformanceMonitor implements Middleware {
     req: EnhancedRequest
     res: Response | null
     startTime: number
-    startMemory: NodeJS.MemoryUsage
-    startCPU: NodeJS.CpuUsage
-    profilingSamples: any[]
+    startCPU?: NodeJS.CpuUsage
     error?: Error
   }): Promise<PerformanceMetrics> {
-    const { req, res, startTime, startMemory: _startMemory, startCPU, error } = params
+    const { req, res, startTime, startCPU, error } = params
+    const cm = this.options.collectMetrics ?? {}
     const endTime = performance.now()
-    const endMemory = process.memoryUsage()
-    const endCpu = process.cpuUsage(startCPU)
-    const url = new URL(req.url)
+    const endMemory = cm.memoryUsage !== false
+      ? process.memoryUsage()
+      : { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }
+    const endCpu = cm.cpuUsage !== false && startCPU
+      ? process.cpuUsage(startCPU)
+      : { user: 0, system: 0 }
+    const url = new URL(req.url, 'http://localhost')
     const requestId = req.requestId || getNodeCrypto().randomUUID()
 
-    // Calculate CPU usage
-    const cpuUsage = {
-      user: endCpu.user,
-      system: endCpu.system,
-    }
-
-    // Create metrics object
     const metrics: PerformanceMetrics = {
       requestId,
       timestamp: Date.now(),
-      responseTime: endTime - startTime,
+      responseTime: cm.responseTime !== false ? endTime - startTime : 0,
       memoryUsage: {
         rss: endMemory.rss,
         heapTotal: endMemory.heapTotal,
@@ -653,53 +723,72 @@ export default class PerformanceMonitor implements Middleware {
         external: endMemory.external,
         arrayBuffers: (endMemory as any).arrayBuffers,
       },
-      cpuUsage,
-      statusCode: res?.status || 500,
+      cpuUsage: {
+        user: endCpu.user,
+        system: endCpu.system,
+      },
+      statusCode: res?.status ?? (error ? 500 : 404),
       method: req.method,
       path: url.pathname,
     }
 
-    // Add error information if available
     if (error) {
       metrics.error = error.message || String(error)
     }
 
-    // Add trace and span IDs if available
     if (req.traceId) {
       metrics.traceId = req.traceId
     }
-
     if (req.spanId) {
       metrics.spanId = req.spanId
     }
 
-    // Add content length if available
-    if (res) {
+    if (cm.userAgent) {
+      const ua = req.headers.get('user-agent')
+      if (ua)
+        metrics.userAgent = ua
+    }
+    if (cm.ip) {
+      metrics.ip = this.getClientIP(req)
+    }
+    if (cm.headers) {
+      const hdrs: Record<string, string> = {}
+      req.headers.forEach((v, k) => {
+        const lower = k.toLowerCase()
+        hdrs[k] = (lower === 'authorization' || lower === 'cookie' || lower === 'x-api-key') ? '[REDACTED]' : v
+      })
+      metrics.headers = hdrs
+    }
+    if (cm.queryParams && url.searchParams.size > 0) {
+      const qp: Record<string, string> = {}
+      url.searchParams.forEach((v, k) => {
+        qp[k] = v
+      })
+      metrics.queryParams = qp
+    }
+    if (cm.contentLength !== false && res) {
       const contentLength = res.headers.get('content-length')
       if (contentLength) {
-        metrics.contentLength = Number.parseInt(contentLength, 10)
+        const parsed = Number.parseInt(contentLength, 10)
+        if (!Number.isNaN(parsed))
+          metrics.contentLength = parsed
       }
     }
-
-    console.warn(`[PerformanceMonitor] Collected metrics for ${req.method} ${url.pathname}: responseTime=${metrics.responseTime}ms, memory=${metrics.memoryUsage.heapUsed} bytes`)
 
     return metrics
   }
 
   public async handle(req: EnhancedRequest, next: NextFunction): Promise<Response | null> {
-    // Skip if disabled
     if (!this.options.enabled) {
       return next()
     }
 
-    // Check sampling rate - but ensure sampleRate is properly used
     const sampleRate = this.options.sampling?.rate ?? this.options.sampleRate ?? 1.0
     const randomValue = Math.random()
     if (sampleRate <= 0 || randomValue > sampleRate) {
       return next()
     }
 
-    // Rate limiting to avoid overloading the server
     const now = Date.now()
     if (now - this.lastSecondTimestamp > 1000) {
       this.lastSecondTimestamp = now
@@ -713,18 +802,14 @@ export default class PerformanceMonitor implements Middleware {
 
     this.requestsThisSecond++
 
-    // Start timing and resource usage tracking
+    const cm = this.options.collectMetrics ?? {}
     const startTime = performance.now()
-    const startMemory = process.memoryUsage()
-    const startCPU = process.cpuUsage()
-    const profilingSamples: any[] = []
+    const startCPU = cm.cpuUsage !== false ? process.cpuUsage() : undefined
     let profilingInterval: Timer | undefined
 
-    // Setup profiling if enabled
     if (this.options.profiling?.enabled) {
       const requestId = req.requestId || getNodeCrypto().randomUUID()
 
-      // Initialize profiling data on the request
       if (!req.profiling) {
         req.profiling = {
           requestId,
@@ -733,10 +818,8 @@ export default class PerformanceMonitor implements Middleware {
         }
       }
 
-      // Take initial sample
       this.takeSample(req.profiling)
 
-      // Setup interval for continuous sampling
       if (this.options.profiling.sampleInterval) {
         profilingInterval = setInterval(() => {
           if (req.profiling && req.profiling.samples.length < (this.options.profiling?.maxSamples || 100)) {
@@ -751,38 +834,32 @@ export default class PerformanceMonitor implements Middleware {
     let error: Error | undefined
 
     try {
-      // Execute the next middleware/handler
       response = await next()
     }
     catch (e) {
       error = e instanceof Error ? e : new Error(String(e))
-      throw error
+      throw e
     }
     finally {
-      // Clean up profiling interval
       if (profilingInterval) {
         clearInterval(profilingInterval)
       }
 
-      // Collect and store metrics
-      const metrics = await this.collectMetrics({
-        req,
-        res: response || new Response('Internal Server Error', { status: 500 }),
-        startTime,
-        startMemory,
-        startCPU,
-        profilingSamples,
-        error,
-      })
-
-      // Store metrics and check thresholds
-      await this.storeMetrics(metrics)
-      await this.checkThresholds(metrics)
-    }
-
-    // If we got here without a response, something went wrong
-    if (!response) {
-      return new Response('Internal Server Error', { status: 500 })
+      // Isolate instrumentation, storage, and alerting so they NEVER mask handler errors/responses
+      try {
+        const metrics = await this.collectMetrics({
+          req,
+          res: response,
+          startTime,
+          startCPU,
+          error,
+        })
+        await this.storeMetrics(metrics)
+        await this.checkThresholds(metrics)
+      }
+      catch {
+        // Never allow monitoring failures to disrupt request handling
+      }
     }
 
     return response
@@ -790,9 +867,7 @@ export default class PerformanceMonitor implements Middleware {
 
   // Public API methods
   public addMetrics(metrics: PerformanceMetrics): void {
-    // Add metrics to the internal array
-    this.metrics.push(metrics)
-    console.warn(`[PerformanceMonitor] Added metric to internal array: ${metrics.path} ${metrics.method} ${metrics.responseTime}ms`)
+    this.pushMetric(metrics)
   }
 
   // Public method to manually trigger threshold checks (for testing)
@@ -808,7 +883,7 @@ export default class PerformanceMonitor implements Middleware {
     statusCode?: number
     limit?: number
   }): PerformanceMetrics[] {
-    let filtered = this.metrics
+    let filtered = this.getOrderedMetrics()
 
     if (options?.startTime) {
       filtered = filtered.filter(m => m.timestamp >= options.startTime!)
@@ -851,7 +926,7 @@ export default class PerformanceMonitor implements Middleware {
   } {
     const now = Date.now()
     const windowStart = now - timeWindow
-    const windowMetrics = this.metrics.filter(m => m.timestamp >= windowStart)
+    const windowMetrics = this.getOrderedMetrics().filter(m => m.timestamp >= windowStart)
 
     if (windowMetrics.length === 0) {
       return {

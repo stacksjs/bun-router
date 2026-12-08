@@ -1,5 +1,6 @@
 import type { EnhancedRequest, NextFunction } from '../types'
 import type { PerformanceMetrics } from './performance_monitor'
+import process from 'node:process'
 
 export interface AlertRule {
   id: string
@@ -193,14 +194,14 @@ export default class PerformanceAlerting {
       if (!rule.enabled)
         continue
 
-      // Check cooldown
+      // Check cooldown (use ?? so cooldown: 0 is honored!)
       const lastAlert = this.lastAlertTimes.get(rule.id)
-      const cooldown = rule.cooldown || this.options.defaultCooldown || 300000
-      if (lastAlert && now - lastAlert < cooldown)
+      const cooldown = rule.cooldown ?? this.options.defaultCooldown ?? 300000
+      if (lastAlert !== undefined && cooldown > 0 && now - lastAlert < cooldown)
         continue
 
       // Get relevant metrics for evaluation
-      const duration = rule.duration || 60000
+      const duration = rule.duration ?? 60000
       const relevantMetrics = this.metricsBuffer.filter(
         m => now - m.timestamp <= duration,
       )
@@ -244,7 +245,12 @@ export default class PerformanceAlerting {
       case 'memoryUsage':
         return metrics.map(m => m.memoryUsage.heapUsed)
       case 'cpuUsage':
-        return metrics.map(m => m.cpuUsage.user + m.cpuUsage.system)
+        return metrics.map((m) => {
+          // Compute delta CPU % relative to request duration (fallback to 1ms to avoid /0)
+          const totalMicros = m.cpuUsage.user + m.cpuUsage.system
+          const durationMicros = Math.max(m.responseTime, 1) * 1000
+          return (totalMicros / durationMicros) * 100
+        })
       case 'requestRate': {
         // Calculate requests per second over the time window
         if (metrics.length < 2)
@@ -306,8 +312,9 @@ export default class PerformanceAlerting {
     }
 
     // Cleanup old notifications
-    if (this.notifications.length > (this.options.maxAlerts || 1000)) {
-      this.notifications = this.notifications.slice(-(this.options.maxAlerts || 1000))
+    const maxAlerts = this.options.maxAlerts ?? 1000
+    if (this.notifications.length > maxAlerts) {
+      this.notifications = this.notifications.slice(-maxAlerts)
     }
   }
 
@@ -377,14 +384,18 @@ export default class PerformanceAlerting {
       service: 'bun-router',
     }
 
-    await fetch(channel.config.url, {
+    const res = await fetch(channel.config.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...(channel.config.token && { Authorization: `Bearer ${channel.config.token}` }),
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
     })
+    if (!res.ok) {
+      throw new Error(`Webhook notification failed with HTTP ${res.status}`)
+    }
   }
 
   private async sendSlackNotification(channel: AlertChannel, notification: AlertNotification): Promise<void> {
@@ -427,11 +438,15 @@ export default class PerformanceAlerting {
       return base
     })()
 
-    await fetch(channel.config.url, {
+    const res = await fetch(channel.config.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
     })
+    if (!res.ok) {
+      throw new Error(`Slack notification failed with HTTP ${res.status}`)
+    }
   }
 
   private async sendEmailNotification(channel: AlertChannel, notification: AlertNotification): Promise<void> {
@@ -451,7 +466,7 @@ export default class PerformanceAlerting {
     if (!this.options.autoResolve)
       return
 
-    const timeout = this.options.autoResolveTimeout || 600000
+    const timeout = this.options.autoResolveTimeout ?? 600000
     const cutoff = Date.now() - timeout
 
     for (const notification of this.notifications) {
@@ -463,8 +478,16 @@ export default class PerformanceAlerting {
   }
 
   private generateId(): string {
-    return Math.random().toString(36).substring(2, 15)
-      + Math.random().toString(36).substring(2, 15)
+    return crypto.randomUUID()
+  }
+
+  private hasActiveMetricRule(metricType: AlertRule['metric']): boolean {
+    for (const rule of this.rules.values()) {
+      if (rule.enabled && (rule.metric === metricType || rule.metric === 'custom')) {
+        return true
+      }
+    }
+    return false
   }
 
   // Public API methods
@@ -528,6 +551,9 @@ export default class PerformanceAlerting {
     }
 
     const startTime = performance.now()
+    const trackCpu = this.hasActiveMetricRule('cpuUsage')
+    const trackMemory = this.hasActiveMetricRule('memoryUsage')
+    const startCpu = trackCpu ? process.cpuUsage() : undefined
     let statusCode = 500
     try {
       const response = await next()
@@ -539,15 +565,19 @@ export default class PerformanceAlerting {
     }
     finally {
       try {
-        const url = new URL(req.url)
+        const url = new URL(req.url, 'http://localhost')
+        const cpuDelta = startCpu ? process.cpuUsage(startCpu) : { user: 0, system: 0 }
+        const memUsage = trackMemory
+          ? process.memoryUsage()
+          : { rss: 0, heapTotal: 0, heapUsed: 0, external: 0 }
         this.addMetrics({
           requestId: req.requestId || 'unknown',
           method: req.method,
           path: url.pathname,
           statusCode,
           responseTime: performance.now() - startTime,
-          memoryUsage: process.memoryUsage(),
-          cpuUsage: process.cpuUsage(),
+          memoryUsage: memUsage,
+          cpuUsage: cpuDelta,
           timestamp: Date.now(),
         })
       }
