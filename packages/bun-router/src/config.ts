@@ -120,7 +120,6 @@ export const defaultConfig: RouterConfig = {
         tracing: {
           enabled: false,
           sampleRate: 0.1,
-          // @ts-expect-error - Extended tracing config supports exporters array
           exporters: ['console'],
           propagation: ['w3c'],
         },
@@ -145,7 +144,7 @@ export const defaultConfig: RouterConfig = {
       },
       csrf: {
         enabled: true,
-        secret: 'csrf-secret',
+        secret: process.env.CSRF_SECRET,
         cookie: {
           name: 'csrf-token',
           options: {
@@ -196,7 +195,7 @@ export const defaultConfig: RouterConfig = {
         blockDuration: 300000,
         whitelistedIPs: [],
         blacklistedIPs: [],
-        trustProxy: true,
+        trustProxy: false,
         store: 'memory',
       },
       inputValidation: {
@@ -266,19 +265,19 @@ export const defaultConfig: RouterConfig = {
       },
       auth: {
         jwt: {
-          secret: 'jwt-secret',
+          secret: process.env.JWT_SECRET,
           expiresIn: '1h',
           algorithm: 'HS256',
         },
         session: {
           enabled: false,
-          secret: 'session-secret',
+          secret: process.env.SESSION_SECRET,
           name: 'session',
           resave: false,
           rolling: true,
           saveUninitialized: false,
           cookie: {
-            maxAge: 86400000,
+            maxAge: 86400,
             secure: true,
             httpOnly: true,
             sameSite: 'strict',
@@ -306,17 +305,84 @@ export const defaultConfig: RouterConfig = {
 }
 
 let _config: RouterConfig | null = null
+let _configPromise: Promise<RouterConfig> | null = null
 
-export async function getConfig(): Promise<RouterConfig> {
-  if (!_config) {
-    const { loadConfig } = await import('bunfig')
-    _config = await loadConfig({
-      name: 'router',
-      defaultConfig,
-    })
-  }
-  return _config
+function cloneDefaultConfig(): RouterConfig {
+  return structuredClone(defaultConfig)
 }
 
-// For backwards compatibility - synchronous access with default fallback
-export const config: RouterConfig = defaultConfig
+export async function getConfig(): Promise<RouterConfig> {
+  if (_config) {
+    return _config
+  }
+  if (!_configPromise) {
+    _configPromise = (async () => {
+      try {
+        const { loadConfig } = await import('bunfig')
+        _config = await loadConfig({
+          name: 'router',
+          defaultConfig: cloneDefaultConfig(),
+        })
+      }
+      catch (error: any) {
+        if (error?.code === 'ERR_MODULE_NOT_FOUND' || String(error?.message).includes('bunfig')) {
+          _config = cloneDefaultConfig()
+        }
+        else {
+          _configPromise = null
+          throw error
+        }
+      }
+      return _config
+    })()
+  }
+  return _configPromise
+}
+
+/**
+ * Reset cached configuration (useful for tests and reloads)
+ */
+export function resetConfig(): void {
+  _config = null
+  _configPromise = null
+}
+
+/**
+ * Override cached configuration explicitly
+ */
+export function setConfig(nextConfig: RouterConfig): void {
+  _config = nextConfig
+  _configPromise = Promise.resolve(nextConfig)
+}
+
+/**
+ * Validate router configuration and return a list of issues
+ */
+export function validateConfig(cfg: RouterConfig): string[] {
+  const errors: string[] = []
+  const port = cfg.server?.port
+  if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
+    errors.push(`Invalid server.port: ${port}`)
+  }
+  const rl = cfg.server?.rateLimit
+  if (rl?.enabled) {
+    if (rl.max !== undefined && rl.max < 0)
+      errors.push(`Invalid server.rateLimit.max: ${rl.max}`)
+    if (rl.timeWindow !== undefined && rl.timeWindow <= 0)
+      errors.push(`Invalid server.rateLimit.timeWindow: ${rl.timeWindow}`)
+  }
+  const isProd = process.env.NODE_ENV === 'production'
+  const sec = cfg.server?.security
+  if (isProd && sec) {
+    if (sec.csrf?.enabled && (!sec.csrf.secret || sec.csrf.secret.length < 32)) {
+      errors.push('server.security.csrf.secret must be at least 32 characters in production')
+    }
+    if (sec.auth?.session?.enabled && (!sec.auth.session.secret || sec.auth.session.secret.length < 32)) {
+      errors.push('server.security.auth.session.secret must be at least 32 characters in production')
+    }
+  }
+  return errors
+}
+
+// For backwards compatibility - synchronous access with an isolated clone of defaults
+export const config: RouterConfig = cloneDefaultConfig()

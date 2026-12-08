@@ -269,6 +269,8 @@ export interface PerformanceConfig {
       environment?: string
       jaegerEndpoint?: string
       zipkinEndpoint?: string
+      exporters?: string[]
+      propagation?: string[]
     }
     storage?: {
       type?: CacheType
@@ -390,7 +392,7 @@ export interface SecurityConfig {
   }
   csrf: {
     enabled: boolean
-    secret: string
+    secret?: string
     cookie: {
       name: string
       options: {
@@ -524,7 +526,7 @@ export interface SecurityConfig {
   }
   auth: {
     jwt: {
-      secret: string
+      secret?: string
       expiresIn: string
       algorithm: 'HS256' | 'HS384' | 'HS512' | 'RS256'
       issuer?: string
@@ -542,7 +544,7 @@ export interface SecurityConfig {
     }
     session: {
       enabled: boolean
-      secret: string
+      secret?: string
       name: string
       resave: boolean
       rolling: boolean
