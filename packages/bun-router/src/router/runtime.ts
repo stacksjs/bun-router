@@ -72,7 +72,15 @@ declare module './router' {
       }
     ) => Promise<Response>
 
-    streamFileWithRanges: (filePath: string, req: any) => Promise<Response>
+    streamFileWithRanges: (
+      filePath: string,
+      req: any,
+      options?: {
+        contentType?: string
+        chunkSize?: number
+        root?: string
+      },
+    ) => Promise<Response>
 
     streamResponse: (
       generator: () => AsyncGenerator<string | Uint8Array, void, unknown>,

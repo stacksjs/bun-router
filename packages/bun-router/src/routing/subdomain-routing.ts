@@ -1,4 +1,9 @@
 import type { EnhancedRequest, MiddlewareHandler, RouteHandler } from '../types'
+import { getParsedURL } from '../request/macros'
+import { joinPaths } from '../utils'
+
+const DOMAIN_PATTERN_CACHE = new Map<string, DomainPattern>()
+const IPV4_REGEX = /^\d{1,3}(?:\.\d{1,3}){3}$/
 
 /**
  * Domain pattern configuration
@@ -37,6 +42,10 @@ export class DomainMatcher {
    * Parse domain pattern into regex and parameter names
    */
   static parseDomainPattern(pattern: string): DomainPattern {
+    const cached = DOMAIN_PATTERN_CACHE.get(pattern)
+    if (cached)
+      return cached
+
     const parameters: string[] = []
 
     // Extract parameters from pattern (e.g., {account}, {subdomain})
@@ -47,32 +56,38 @@ export class DomainMatcher {
       parameters.push(paramName)
     }
 
-    // Exact catch-all '*' matches any multi-label hostname (e.g. app.example.com)
+    let compiled: DomainPattern
+    // Exact catch-all '*' matches any hostname
     if (pattern === '*') {
-      return {
+      compiled = {
         pattern,
         parameters,
         regex: /^.+$/i,
       }
     }
+    else {
+      // Convert pattern to regex safely: escape regex chars except {} and *, then
+      // replace {param} with ([^.]+) and * with ([^.]+) so `*.example.com` compiles cleanly
+      let regexPattern = pattern
+        .replace(/[.+?^$()|[\]\\]/g, '\\$&')
+        .replace(/\{([^}]+)\}/g, '([^.]+)')
+        .replace(/\*/g, '[^.]+')
 
-    // Convert pattern to regex safely: escape regex chars except {} and *, then
-    // replace {param} with ([^.]+) and * with ([^.]+) so `*.example.com` compiles cleanly
-    let regexPattern = pattern
-      .replace(/[.+?^$()|[\]\\]/g, '\\$&')
-      .replace(/\{([^}]+)\}/g, '([^.]+)')
-      .replace(/\*/g, '[^.]+')
+      // Ensure full domain match
+      regexPattern = `^${regexPattern}$`
 
-    // Ensure full domain match
-    regexPattern = `^${regexPattern}$`
-
-    const regex = new RegExp(regexPattern, 'i') // Case insensitive
-
-    return {
-      pattern,
-      parameters,
-      regex,
+      compiled = {
+        pattern,
+        parameters,
+        regex: new RegExp(regexPattern, 'i'),
+      }
     }
+
+    if (DOMAIN_PATTERN_CACHE.size >= 500) {
+      DOMAIN_PATTERN_CACHE.clear()
+    }
+    DOMAIN_PATTERN_CACHE.set(pattern, compiled)
+    return compiled
   }
 
   /**
@@ -100,10 +115,9 @@ export class DomainMatcher {
    * Extract subdomain information from domain
    */
   static extractSubdomainInfo(domain: string): SubdomainRouteInfo {
-    const parts = domain.split('.')
-
-    if (parts.length <= 2) {
-      // No subdomain (e.g., example.com)
+    const clean = domain.toLowerCase().replace(/^\[|\]$/g, '')
+    // IPv4 / IPv6 literals have no subdomains
+    if (clean.includes(':') || IPV4_REGEX.test(clean)) {
       return {
         domain,
         parameters: {},
@@ -111,8 +125,28 @@ export class DomainMatcher {
       }
     }
 
-    // Has subdomain (e.g., api.example.com, user.api.example.com)
-    const subdomain = parts[0]
+    const parts = clean.split('.')
+
+    // Support `app.localhost` local development subdomains
+    if (parts.length === 2 && parts[1] === 'localhost') {
+      const subdomain = parts[0]!
+      return {
+        domain,
+        parameters: { subdomain },
+        subdomain,
+        rootDomain: 'localhost',
+      }
+    }
+
+    if (parts.length <= 2) {
+      return {
+        domain,
+        parameters: {},
+        rootDomain: domain,
+      }
+    }
+
+    const subdomain = parts[0]!
     const rootDomain = parts.slice(1).join('.')
 
     return {
@@ -157,23 +191,26 @@ export class DomainGroup {
       ...middleware,
     ]
 
-    // Add prefix if configured
-    const fullPath = this.config.prefix ? `${this.config.prefix}${path}` : path
+    // Add prefix if configured using normalized path join
+    const fullPath = this.config.prefix ? joinPaths(this.config.prefix, path) : path
+    const resolvedName = name
+      ? (this.config.name ? `${this.config.name}.${name}` : name)
+      : (this.config.name ? `${this.config.name}.${method.toLowerCase()}${path}` : undefined)
 
     this.routes.push({
       method: method.toUpperCase(),
       path: fullPath,
       handler,
       middleware: allMiddleware,
-      name: name || (this.config.name ? `${this.config.name}.${method.toLowerCase()}${path}` : undefined),
+      name: resolvedName,
     })
   }
 
   /**
    * Get all routes in this domain group
    */
-  getRoutes(): Array<{ method: string, path: string, handler: RouteHandler, middleware: MiddlewareHandler[] }> {
-    return [...this.routes] as Array<{ method: string, path: string, handler: RouteHandler, middleware: MiddlewareHandler[] }>
+  getRoutes(): Array<{ method: string, path: string, handler: RouteHandler, middleware: MiddlewareHandler[], name?: string }> {
+    return [...this.routes]
   }
 
   /**
@@ -189,7 +226,7 @@ export class DomainGroup {
  */
 export class SubdomainRouter {
   private domainGroups: DomainGroup[] = []
-  private wildcardGroup?: DomainGroup // Fallback for unmatched domains
+  private wildcardGroups: DomainGroup[] = [] // Fallbacks for unmatched domains
 
   /**
    * Create domain group with pattern
@@ -200,40 +237,52 @@ export class SubdomainRouter {
   }
 
   /**
-   * Add domain group to router
+   * Add domain group to router (avoids duplicate reference insertion and preserves multiple groups)
    */
   addDomainGroup(group: DomainGroup): void {
-    // Store all domain groups (including wildcards like *.example.com) in order
-    // so multiple wildcard patterns don't clobber each other
     if (group.pattern.pattern === '*') {
-      this.wildcardGroup = group
+      if (!this.wildcardGroups.includes(group)) {
+        this.wildcardGroups.push(group)
+      }
     }
     else {
-      this.domainGroups.push(group)
+      if (!this.domainGroups.includes(group)) {
+        this.domainGroups.push(group)
+      }
     }
   }
 
   /**
-   * Find matching domain group and extract parameters
+   * Find ALL matching domain groups in registration order (specific/patterned first, then `*` wildcards)
    */
-  findDomainGroup(domain: string): { group: DomainGroup, parameters: Record<string, string> } | null {
-    // Try specific & patterned domain groups first
+  findDomainGroups(domain: string): Array<{ group: DomainGroup, parameters: Record<string, string> }> {
+    const matches: Array<{ group: DomainGroup, parameters: Record<string, string> }> = []
+
     for (const group of this.domainGroups) {
       const parameters = group.matchesDomain(domain)
       if (parameters !== null) {
-        return { group, parameters }
+        matches.push({ group, parameters })
       }
     }
 
-    // Fall back to catch-all '*' wildcard group only when its pattern matches
-    if (this.wildcardGroup && this.wildcardGroup.matchesDomain(domain) !== null) {
-      return {
-        group: this.wildcardGroup,
-        parameters: DomainMatcher.extractSubdomainInfo(domain).parameters,
+    for (const group of this.wildcardGroups) {
+      if (group.matchesDomain(domain) !== null) {
+        matches.push({
+          group,
+          parameters: DomainMatcher.extractSubdomainInfo(domain).parameters,
+        })
       }
     }
 
-    return null
+    return matches
+  }
+
+  /**
+   * Find first matching domain group and extract parameters
+   */
+  findDomainGroup(domain: string): { group: DomainGroup, parameters: Record<string, string> } | null {
+    const matches = this.findDomainGroups(domain)
+    return matches.length > 0 ? matches[0]! : null
   }
 
   /**
@@ -258,22 +307,11 @@ export class SubdomainRouter {
       name?: string
     }> = []
 
-    for (const group of this.domainGroups) {
+    for (const group of [...this.domainGroups, ...this.wildcardGroups]) {
       const routes = group.getRoutes()
       for (const route of routes) {
         allRoutes.push({
           domainPattern: group.pattern.pattern,
-          domainParameters: {},
-          ...route,
-        })
-      }
-    }
-
-    if (this.wildcardGroup) {
-      const routes = this.wildcardGroup.getRoutes()
-      for (const route of routes) {
-        allRoutes.push({
-          domainPattern: this.wildcardGroup.pattern.pattern,
           domainParameters: {},
           ...route,
         })
@@ -406,7 +444,7 @@ export class RouteGroupBuilder {
  */
 export function createSubdomainMiddleware(subdomainRouter: SubdomainRouter) {
   return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-    const url = new URL(req.url)
+    const url = getParsedURL(req)
     const domain = url.hostname
 
     // Find matching domain group
@@ -416,15 +454,19 @@ export function createSubdomainMiddleware(subdomainRouter: SubdomainRouter) {
       const enhancedReq = req as EnhancedRequest & { domainParams?: Record<string, string> }
       enhancedReq.domainParams = match.parameters
 
-      // Also add to regular params for convenience (initialize if absent on plain Request)
+      // Also add to regular params without overwriting existing route params
       if (!req.params) {
         req.params = {}
       }
-      Object.assign(req.params, match.parameters)
+      for (const [k, v] of Object.entries(match.parameters)) {
+        if (!(k in req.params)) {
+          req.params[k] = v
+        }
+      }
 
       // Add subdomain info
       const subdomainInfo = DomainMatcher.extractSubdomainInfo(domain)
-      ;(enhancedReq as any).subdomainInfo = subdomainInfo
+      Reflect.set(enhancedReq, 'subdomainInfo', subdomainInfo)
     }
 
     return await next()

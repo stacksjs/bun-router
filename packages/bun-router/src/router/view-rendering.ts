@@ -23,15 +23,22 @@ export function registerViewRendering(RouterClass: typeof Router): void {
           cache: Bun.env.NODE_ENV === 'production',
           engine: 'auto',
         }
+        const viewsPath = viewsConfig.viewsPath || 'resources/views'
+        const extensions = viewsConfig.extensions && viewsConfig.extensions.length > 0
+          ? viewsConfig.extensions
+          : ['.html', '.stx']
 
-        // Check cache first if enabled
-        const cacheKey = `${view}:${options.layout || ''}`
+        // Explicit `{ layout: '' }` disables `defaultLayout`
+        const layoutName = options.layout !== undefined ? options.layout : viewsConfig.defaultLayout
+
+        // Check cache first if enabled (keyed by viewsPath, view, and resolved layout)
+        const cacheKey = `${viewsPath}\0${view}\0${layoutName || ''}`
         if (viewsConfig.cache && this.templateCache.has(cacheKey)) {
           return this.processTemplate(this.templateCache.get(cacheKey)!, data, viewsConfig)
         }
 
         // Resolve the view path
-        const viewPath = await resolveViewPath(view, viewsConfig.viewsPath, viewsConfig.extensions)
+        const viewPath = await resolveViewPath(view, viewsPath, extensions)
         if (!viewPath) {
           throw new Error(`View '${view}' not found`)
         }
@@ -39,13 +46,12 @@ export function registerViewRendering(RouterClass: typeof Router): void {
         // Read the view file
         let viewContent = await Bun.file(viewPath).text()
 
-        // Apply layout if specified or if a default layout is configured
-        const layoutName = options.layout || viewsConfig.defaultLayout
+        // Apply layout confined strictly inside `<viewsPath>/layouts`
         if (layoutName) {
           const layoutPath = await resolveViewPath(
-            join('layouts', layoutName),
-            viewsConfig.viewsPath,
-            viewsConfig.extensions,
+            layoutName,
+            join(viewsPath, 'layouts'),
+            extensions,
           )
 
           if (!layoutPath) {
@@ -57,8 +63,13 @@ export function registerViewRendering(RouterClass: typeof Router): void {
           viewContent = layoutContent.replace(/\{\{\s*content\s*\}\}/g, () => viewContent)
         }
 
-        // Cache the template if caching is enabled
+        // Cache the template with bounded eviction if caching is enabled
         if (viewsConfig.cache) {
+          if (this.templateCache.size >= 500 && !this.templateCache.has(cacheKey)) {
+            const oldestKey = this.templateCache.keys().next().value
+            if (oldestKey !== undefined)
+              this.templateCache.delete(oldestKey)
+          }
           this.templateCache.set(cacheKey, viewContent)
         }
 
@@ -98,11 +109,14 @@ export function registerViewRendering(RouterClass: typeof Router): void {
               minifyCSS: false,
             }
 
+            // Per-render unguessable nonce prevents user data from colliding with
+            // preserve placeholders and injecting raw <script>/<style> markup.
+            const nonce = crypto.randomUUID().replace(/-/g, '')
             const preserved: string[] = []
             let html = processedTemplate.replace(
               /<(pre|textarea|script|style|code)\b[^>]*>[\s\S]*?<\/\1>/gi,
               (match) => {
-                const token = `\0BUN_PRESERVE_${preserved.length}\0`
+                const token = `\0BUN_P_${nonce}_${preserved.length}\0`
                 preserved.push(match)
                 return token
               },
@@ -112,11 +126,16 @@ export function registerViewRendering(RouterClass: typeof Router): void {
               html = html.replace(/<!--[\s\S]*?-->/g, '')
             }
             if (minifyOptions.collapseWhitespace !== false) {
-              html = html.replace(/\s+/g, ' ').replace(/>\s+</g, '><').trim()
+              // Collapse runs of whitespace while preserving inter-tag spaces between inline elements
+              html = html
+                .replace(/\s+/g, ' ')
+                .replace(/>\s+(?=<\/?(?:html|head|body|meta|title|link|div|section|article|header|footer|nav|main|aside|p|ul|ol|li|table|thead|tbody|tr|td|th|h[1-6]|form|fieldset|br|hr)\b)/gi, '>')
+                .trim()
             }
 
+            const restoreRegex = new RegExp(`\\0BUN_P_${nonce}_(\\d+)\\0`, 'g')
             processedTemplate = html.replace(
-              /\0BUN_PRESERVE_(\d+)\0/g,
+              restoreRegex,
               (_m, idx) => preserved[Number(idx)] ?? '',
             )
           }
@@ -162,7 +181,7 @@ export function registerViewRendering(RouterClass: typeof Router): void {
                 return false
             }
             else if (key === 'status') {
-              if (typeof val !== 'number')
+              if (typeof val !== 'number' || !Number.isInteger(val) || val < 100 || val > 599)
                 return false
             }
             else if (key === 'headers') {
@@ -238,6 +257,19 @@ export function registerViewRendering(RouterClass: typeof Router): void {
               routeName = optionsOrType
               type = 'web'
             }
+          }
+
+          if (typeof typeOrName === 'string') {
+            if (typeOrName === 'web' || typeOrName === 'api') {
+              type = typeOrName
+            }
+            else {
+              routeName = typeOrName
+            }
+          }
+
+          if (name) {
+            routeName = name
           }
         }
 

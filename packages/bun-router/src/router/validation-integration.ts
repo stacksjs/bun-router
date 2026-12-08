@@ -18,12 +18,21 @@ import { createValidationMiddleware } from '../validation/validator'
 export class RouteBuilder {
   private validationRules?: ValidationRules
   private validatorConfig?: ValidatorConfig
+  private preValidationMiddleware: MiddlewareHandler[] = []
 
   constructor(
     private method: string,
     private path: string,
     private handler: RouteHandler,
   ) {}
+
+  /**
+   * Attach middleware that runs before validation (e.g. content negotiation)
+   */
+  beforeValidation(mw: MiddlewareHandler): this {
+    this.preValidationMiddleware.push(mw)
+    return this
+  }
 
   /**
    * Add validation to the route
@@ -35,23 +44,25 @@ export class RouteBuilder {
   }
 
   /**
-   * Build the route with middleware
+   * Build the route with middleware (macros -> pre-validation -> validation)
    */
   build(): { method: string, path: string, handler: RouteHandler, middleware?: MiddlewareHandler[] } {
     const middleware: MiddlewareHandler[] = []
+
+    // Apply request macros FIRST so query/input/expectsJson helpers are available
+    middleware.push(async (req: EnhancedRequest, next: NextFunction) => {
+      RequestWithMacros.applyMacros(req)
+      return await next()
+    })
+
+    for (const pre of this.preValidationMiddleware) {
+      middleware.push(pre)
+    }
 
     // Add validation middleware if rules are provided
     if (this.validationRules) {
       middleware.push(createValidationMiddleware(this.validationRules, this.validatorConfig))
     }
-
-    // Add request macro middleware
-    middleware.push(async (req: EnhancedRequest, next: NextFunction) => {
-      // Apply request macros
-      RequestWithMacros.applyMacros(req)
-      const result = await next()
-      return result || new Response('Not Found', { status: 404 })
-    })
 
     return {
       method: this.method,
@@ -117,13 +128,14 @@ export class ValidationFluentRouter {
   /**
    * Register a built route
    */
-  register(routeBuilder: RouteBuilder): void {
+  register(routeBuilder: RouteBuilder): this {
     const route = routeBuilder.build()
     this.routes.push(route)
+    return this
   }
 
   /**
-   * Get all registered routes
+   * Get all registered routes (defensive copy)
    */
   getRoutes(): Array<{
     method: string
@@ -131,7 +143,7 @@ export class ValidationFluentRouter {
     handler: RouteHandler
     middleware?: MiddlewareHandler[]
   }> {
-    return this.routes
+    return [...this.routes]
   }
 }
 
@@ -144,7 +156,7 @@ export function createEnhancementMiddleware() {
     RequestWithMacros.applyMacros(req)
 
     // Add start time for age calculation
-    ;(req as any).startTime = Date.now()
+    Reflect.set(req, 'startTime', Date.now())
 
     return await next()
   }
@@ -193,7 +205,7 @@ export class ValidationMiddlewareBuilder {
    * Set custom error messages
    */
   messages(messages: Record<string, string>): this {
-    this.config.customMessages = messages
+    this.config.customMessages = { ...this.config.customMessages, ...messages }
     return this
   }
 
@@ -201,15 +213,22 @@ export class ValidationMiddlewareBuilder {
    * Set custom field attributes
    */
   attributes(attributes: Record<string, string>): this {
-    this.config.customAttributes = attributes
+    this.config.customAttributes = { ...this.config.customAttributes, ...attributes }
     return this
   }
 
   /**
-   * Build the validation middleware
+   * Build the validation middleware (clones rules & config so subsequent builder edits don't mutate it)
    */
   build(): MiddlewareHandler {
-    return createValidationMiddleware(this.rules, this.config)
+    return createValidationMiddleware(
+      { ...this.rules },
+      {
+        ...this.config,
+        ...(this.config.customMessages ? { customMessages: { ...this.config.customMessages } } : {}),
+        ...(this.config.customAttributes ? { customAttributes: { ...this.config.customAttributes } } : {}),
+      },
+    )
   }
 }
 
@@ -267,12 +286,15 @@ export const RouteHelpers: {
     rules?: ValidationRules,
   ): RouteBuilder => {
     const builder = new RouteBuilder(method, path, async (req): Promise<Response> => {
-      // Ensure request expects JSON
+      return wrapResponse(await handler(req))
+    })
+
+    // Enforce JSON Accept header BEFORE validation runs (406 beats 422)
+    builder.beforeValidation(async (req: EnhancedRequest, next: NextFunction) => {
       if (!req.expectsJson()) {
         return ResponseWithMacros.callMacro('error', 'API endpoint requires JSON Accept header', undefined, 406)
       }
-
-      return wrapResponse(await handler(req))
+      return await next()
     })
 
     if (rules) {
@@ -336,34 +358,38 @@ export function createFluentRouter(): ValidationFluentRouter {
  */
 export const MiddlewareHelpers = {
   /**
-   * Compose multiple middleware into one
+   * Compose multiple middleware into one (guards against duplicate next() calls)
    */
   compose: (...middleware: MiddlewareHandler[]): MiddlewareHandler => {
     return async (req: EnhancedRequest, next: NextFunction): Promise<Response | null> => {
-      let index = 0
+      let lastIndex = -1
 
-      const dispatch = async (): Promise<Response | null> => {
+      const dispatch = async (index: number): Promise<Response | null> => {
+        if (index <= lastIndex) {
+          throw new Error('next() called multiple times')
+        }
+        lastIndex = index
         if (index >= middleware.length) {
           return await next()
         }
 
-        const currentMiddleware = middleware[index++]
-        return await currentMiddleware(req, dispatch)
+        const currentMiddleware = middleware[index]!
+        return await currentMiddleware(req, () => dispatch(index + 1))
       }
 
-      return await dispatch()
+      return await dispatch(0)
     }
   },
 
   /**
-   * Create conditional middleware
+   * Create conditional middleware (supports sync and async predicates)
    */
   when: (
-    condition: (req: EnhancedRequest) => boolean,
+    condition: (req: EnhancedRequest) => boolean | Promise<boolean>,
     middleware: MiddlewareHandler,
   ): MiddlewareHandler => {
     return async (req: EnhancedRequest, next: NextFunction): Promise<Response | null> => {
-      if (condition(req)) {
+      if (await condition(req)) {
         return await middleware(req, next)
       }
       return await next()
@@ -371,13 +397,13 @@ export const MiddlewareHelpers = {
   },
 
   /**
-   * Create middleware that runs unless condition is met
+   * Create middleware that runs unless condition is met (supports sync and async predicates)
    */
   unless: (
-    condition: (req: EnhancedRequest) => boolean,
+    condition: (req: EnhancedRequest) => boolean | Promise<boolean>,
     middleware: MiddlewareHandler,
   ): MiddlewareHandler => {
-    return MiddlewareHelpers.when(req => !condition(req), middleware)
+    return MiddlewareHelpers.when(async req => !(await condition(req)), middleware)
   },
 
   /**
@@ -405,13 +431,14 @@ export const EnhancementPresets: {
   api: (): EnhancementMiddleware[] => [
     createEnhancementMiddleware(),
     async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
+      const startTime = (req as any).startTime ?? Date.now()
       try {
         const response = await next()
 
-        // Add API headers
+        // Add API headers with real elapsed response time
         const headers = new Headers(response.headers)
         headers.set('X-API-Version', '1.0')
-        headers.set('X-Response-Time', new Date().toISOString())
+        headers.set('X-Response-Time', `${Math.max(0, Date.now() - startTime)}ms`)
 
         return new Response(response.body, {
           status: response.status,
@@ -420,22 +447,22 @@ export const EnhancementPresets: {
         })
       }
       catch (error) {
+        // Preserve structured RouterException / HTTP errors (e.g. 422 ValidationException)
+        if (error && typeof (error as { toResponse?: unknown }).toResponse === 'function') {
+          return (error as { toResponse: () => Response }).toResponse()
+        }
         console.error(error)
-        // Return JSON error response
         return ResponseWithMacros.callMacro('error', 'Internal server error', undefined, 500)
       }
     },
   ],
 
   /**
-   * Web preset with request enhancements and CSRF protection
+   * Web preset with request enhancements (preserves existing req.session!)
    */
   web: (): EnhancementMiddleware[] => [
     createEnhancementMiddleware(),
-    async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-      // Add web-specific enhancements
-      ;(req as any).session = {} // Placeholder for session
-
+    async (_req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
       return await next()
     },
   ],

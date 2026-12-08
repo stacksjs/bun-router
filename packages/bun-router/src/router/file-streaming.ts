@@ -3,7 +3,7 @@ import type {
   EnhancedRequest,
 } from '../types'
 import type { Router } from './router'
-import { realpathSync } from 'node:fs'
+import { realpath, stat } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
 import { FileStreamHandler, StreamHandler } from '../streaming/stream-handler'
 
@@ -11,15 +11,15 @@ const sharedTextEncoder = new TextEncoder()
 
 function buildContentDisposition(filename: string): string {
   const safeName = filename
-    .replace(/[/\\]/g, '_')
-    .replace(/[\r\n\0"]/g, '')
+    .replace(/[\\/]/g, '_')
+    .replace(/[\r\n\0\x22]/g, '')
     .trim() || 'download'
   const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_')
   if (safeName === asciiFallback && safeName === filename && /^[\w.-]+$/.test(safeName)) {
     return `attachment; filename="${asciiFallback}"`
   }
   const encoded = encodeURIComponent(safeName)
-    .replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+    .replace(/[\x27()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`
 }
 
@@ -32,11 +32,49 @@ function errorReadableStreamAfterFailure(controller: ReadableStreamDefaultContro
   }
 }
 
-/**
- * File streaming extension for Router class
- */
-export function registerFileStreaming(RouterClass: typeof Router): void {
-  Object.defineProperties(RouterClass.prototype, {
+async function safeCloseIterator(iterator: { return?: () => unknown } | null): Promise<void> {
+  if (!iterator?.return)
+    return
+  try {
+    await iterator.return()
+  }
+  catch {
+    // ignore iterator cleanup errors
+  }
+}
+
+async function resolveConfinedPath(
+  filePath: string,
+  root: string,
+): Promise<{ path?: string, error?: Response }> {
+  let rootReal: string
+  try {
+    rootReal = await realpath(resolve(root))
+  }
+  catch {
+    return { error: new Response('Not Found', { status: 404 }) }
+  }
+  const candidate = resolve(rootReal, filePath)
+  if (!candidate.startsWith(rootReal + sep)) {
+    return { error: new Response('Forbidden', { status: 403 }) }
+  }
+  try {
+    const candidateReal = await realpath(candidate)
+    if (!candidateReal.startsWith(rootReal + sep)) {
+      return { error: new Response('Forbidden', { status: 403 }) }
+    }
+    const info = await stat(candidateReal)
+    if (!info.isFile()) {
+      return { error: new Response('Forbidden', { status: 403 }) }
+    }
+    return { path: candidateReal }
+  }
+  catch {
+    return { error: new Response('Not Found', { status: 404 }) }
+  }
+}
+
+const fileStreamingDescriptors: PropertyDescriptorMap & ThisType<Router> = {
     /**
      * Stream a file as a response
      */
@@ -53,21 +91,10 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
       ): Promise<Response> {
         let targetPath = filePath
         if (options?.root) {
-          const rootReal = realpathSync(resolve(options.root))
-          const candidate = resolve(rootReal, filePath)
-          if (candidate !== rootReal && !candidate.startsWith(rootReal + sep)) {
-            return new Response('Forbidden', { status: 403 })
-          }
-          try {
-            const candidateReal = realpathSync(candidate)
-            if (candidateReal !== rootReal && !candidateReal.startsWith(rootReal + sep)) {
-              return new Response('Forbidden', { status: 403 })
-            }
-            targetPath = candidateReal
-          }
-          catch {
-            return new Response('Not Found', { status: 404 })
-          }
+          const resolved = await resolveConfinedPath(filePath, options.root)
+          if (resolved.error)
+            return resolved.error
+          targetPath = resolved.path!
         }
         return FileStreamHandler.streamFile(targetPath, request, options as any)
       },
@@ -79,8 +106,16 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
      * Stream a file with range support (for video/audio streaming)
      */
     streamFileWithRanges: {
-      async value(filePath: string, req: EnhancedRequest): Promise<Response> {
-        return FileStreamHandler.streamFile(filePath, req, { enableRanges: true })
+      async value(
+        filePath: string,
+        req: EnhancedRequest,
+        options?: {
+          contentType?: string
+          chunkSize?: number
+          root?: string
+        },
+      ): Promise<Response> {
+        return this.streamFile(filePath, req, { ...options, enableRanges: true })
       },
       writable: true,
       configurable: true,
@@ -91,16 +126,13 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
      */
     health: {
       value(): Router {
-        const path = '/health'
-        const fullPath = this.config.apiPrefix ? `${this.config.apiPrefix}${path}` : path
-
-        this.get(fullPath, () => {
+        this.get('/health', () => {
           return new Response('OK', {
             headers: {
               'Content-Type': 'text/plain',
             },
           })
-        })
+        }, 'api')
 
         return this
       },
@@ -109,27 +141,14 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
     },
 
     /**
-     * Create a streaming response using Bun's optimized async generator support
+     * Create a streaming response with proper cancel/error iterator cleanup
      */
     streamResponse: {
       value(
         generator: () => AsyncGenerator<string | Uint8Array, void, unknown>,
         options?: { headers?: Record<string, string>, status?: number },
       ): Response {
-        const headers = new Headers()
-
-        // Add custom headers if provided
-        if (options?.headers) {
-          for (const [key, value] of Object.entries(options.headers)) {
-            headers.set(key, value)
-          }
-        }
-
-        // Use Bun's native async generator support for Response
-        return new Response(generator() as any, {
-          status: options?.status || 200,
-          headers,
-        })
+        return this.stream(generator, options?.status || 200, options?.headers || {})
       },
       writable: true,
       configurable: true,
@@ -145,7 +164,7 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
       ): (req: Request) => Response {
         return (req: Request) => {
           if (!req.body) {
-            throw new Error('Request body is required for stream transformation')
+            return new Response('Request body is required for stream transformation', { status: 400 })
           }
 
           const transformedStream = new TransformStream({
@@ -217,6 +236,7 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
               controller.enqueue(typeof value === 'string' ? sharedTextEncoder.encode(value) : value)
             }
             catch (error) {
+              await safeCloseIterator(iterator)
               errorReadableStreamAfterFailure(controller, error)
             }
           },
@@ -244,10 +264,10 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
         status: number = 200,
         headers: Record<string, string> = {},
       ): Response {
-        const responseHeaders = new Headers({
-          'Content-Type': 'application/json',
-          ...headers,
-        })
+        const responseHeaders = new Headers(headers)
+        if (!responseHeaders.has('content-type')) {
+          responseHeaders.set('Content-Type', 'application/json')
+        }
 
         async function* jsonChunks(): AsyncGenerator<Uint8Array> {
           yield sharedTextEncoder.encode('{')
@@ -284,6 +304,7 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
               controller.enqueue(value)
             }
             catch (error) {
+              await safeCloseIterator(iterator)
               errorReadableStreamAfterFailure(controller, error)
             }
           },
@@ -310,12 +331,13 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
         callback: () => Generator<{ data: any, event?: string, id?: string, retry?: number }, void, unknown> | AsyncGenerator<{ data: any, event?: string, id?: string, retry?: number }, void, unknown>,
         headers: Record<string, string> = {},
       ): Response {
-        const responseHeaders = new Headers({
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          'Connection': 'keep-alive',
-          ...headers,
-        })
+        const responseHeaders = new Headers(headers)
+        if (!responseHeaders.has('content-type')) {
+          responseHeaders.set('Content-Type', 'text/event-stream')
+        }
+        if (!responseHeaders.has('cache-control')) {
+          responseHeaders.set('Cache-Control', 'no-cache')
+        }
 
         let iterator: Iterator<{ data: any, event?: string, id?: string, retry?: number }> | AsyncIterator<{ data: any, event?: string, id?: string, retry?: number }> | null = null
         const stream = new ReadableStream({
@@ -359,6 +381,7 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
               controller.enqueue(sharedTextEncoder.encode(sseData))
             }
             catch (error) {
+              await safeCloseIterator(iterator)
               errorReadableStreamAfterFailure(controller, error)
             }
           },
@@ -386,11 +409,13 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
         filename: string,
         headers: Record<string, string> = {},
       ): Response {
-        const responseHeaders = new Headers({
-          'Content-Type': 'application/octet-stream',
-          'Content-Disposition': buildContentDisposition(filename),
-          ...headers,
-        })
+        const responseHeaders = new Headers(headers)
+        if (!responseHeaders.has('content-type')) {
+          responseHeaders.set('Content-Type', 'application/octet-stream')
+        }
+        if (!responseHeaders.has('content-disposition')) {
+          responseHeaders.set('Content-Disposition', buildContentDisposition(filename))
+        }
 
         let iterator: Iterator<string | Uint8Array> | AsyncIterator<string | Uint8Array> | null = null
         const stream = new ReadableStream({
@@ -410,6 +435,7 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
               controller.enqueue(typeof value === 'string' ? sharedTextEncoder.encode(value) : value)
             }
             catch (error) {
+              await safeCloseIterator(iterator)
               errorReadableStreamAfterFailure(controller, error)
             }
           },
@@ -430,16 +456,22 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
     /**
      * Stream async iterator utility
      */
-    streamAsyncIterator: {
-      value<T>(
-        iterator: AsyncIterable<T>,
-        options: DirectStreamConfig = {},
-      ): Response {
-        const streamResponse = StreamHandler.direct(iterator, options)
-        return streamResponse.toResponse()
-      },
-      writable: true,
-      configurable: true,
+  streamAsyncIterator: {
+    value<T>(
+      iterator: AsyncIterable<T>,
+      options: DirectStreamConfig = {},
+    ): Response {
+      const streamResponse = StreamHandler.direct(iterator, options)
+      return streamResponse.toResponse()
     },
-  })
+    writable: true,
+    configurable: true,
+  },
+}
+
+/**
+ * File streaming extension for Router class
+ */
+export function registerFileStreaming(RouterClass: typeof Router): void {
+  Object.defineProperties(RouterClass.prototype, fileStreamingDescriptors)
 }

@@ -160,7 +160,7 @@ catch {
  *   views/users/[id].stx -> /users/{id}
  *   views/posts/[...slug].stx -> /posts/{slug}*
  */
-function filePathToRoutePath(filePath: string, viewsDir: string, extensions: string[]): { routePath: string; params: string[] } {
+function filePathToRoutePath(filePath: string, viewsDir: string, extensions: string[]): { routePath: string, params: string[] } {
   // Get relative path from views directory
   let routePath = relative(viewsDir, filePath)
 
@@ -182,6 +182,12 @@ function filePathToRoutePath(filePath: string, viewsDir: string, extensions: str
 
   // Extract dynamic parameters
   const params: string[] = []
+
+  // Convert [[...param]] (optional catch-all) to {param?}*
+  routePath = routePath.replace(/\[\[\.\.\.([^\]]+)\]\]/g, (_match, param) => {
+    params.push(param)
+    return `{${param}?}*`
+  })
 
   // Convert [...param] to {param}* (catch-all) syntax
   routePath = routePath.replace(/\[\.\.\.([^\]]+)\]/g, (_match, param) => {
@@ -302,6 +308,10 @@ else {
 const prebuiltViewCache = new Map<string, string | null>()
 let cachedStxModulePromise: Promise<any> | null = null
 
+export function clearPrebuiltViewCache(): void {
+  prebuiltViewCache.clear()
+}
+
 function getStxModule(): Promise<any> {
   if (!cachedStxModulePromise) {
     const stxModule = '@stacksjs/stx'
@@ -315,9 +325,12 @@ function getStxModule(): Promise<any> {
 
 /**
  * Check for pre-built HTML version of a view file
- * Looks in dist/views/ for production builds
+ * Looks in dist/views/ for production builds (skipped for raw .html and dynamic `[param]` views)
  */
 function findPrebuiltView(stxFilePath: string, viewsDir: string): string | null {
+  if (!stxFilePath.endsWith('.stx') || stxFilePath.includes('[')) {
+    return null
+  }
   const cacheKey = `${viewsDir}\0${stxFilePath}`
   if (prebuiltViewCache.has(cacheKey)) {
     return prebuiltViewCache.get(cacheKey)!
@@ -325,13 +338,19 @@ function findPrebuiltView(stxFilePath: string, viewsDir: string): string | null 
 
   // Get relative path from views directory
   const relativePath = relative(viewsDir, stxFilePath)
+  if (relativePath.startsWith('..')) {
+    return null
+  }
 
   // Check common pre-built locations
   const prebuiltLocations = [
     resolve(process.cwd(), 'dist/views', relativePath.replace(/\.stx$/, '.html')),
-    resolve(process.cwd(), 'views', relativePath.replace(/\.stx$/, '.html')),
     resolve('/var/task/views', relativePath.replace(/\.stx$/, '.html')), // Lambda
   ]
+
+  if (prebuiltViewCache.size >= 1000) {
+    prebuiltViewCache.clear()
+  }
 
   for (const location of prebuiltLocations) {
     if (existsSync(location)) {
@@ -373,11 +392,13 @@ function parseCookies(header: string): Record<string, string> {
     if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype')
       continue
 
+    const rawVal = part.slice(cut + 1).trim()
     try {
-      jar[name] = decodeURIComponent(part.slice(cut + 1).trim())
+      jar[name] = rawVal.includes('%') ? decodeURIComponent(rawVal) : rawVal
     }
     catch {
-      // A malformed escape in one cookie is not a reason to drop the others.
+      // Preserve raw cookie value when percent-encoding is malformed
+      jar[name] = rawVal
     }
   }
 
@@ -411,15 +432,17 @@ async function renderStxFile(
 
   const content = await Bun.file(filePath).text()
 
-  // Extract script content and template
-  const scriptMatch = content.match(/<script\s+server\s*>([\s\S]*?)<\/script>/i)
-  const scriptContent = scriptMatch ? scriptMatch[1] : ''
-  let templateContent = scriptMatch
-    ? content.replace(/<script\s+server\s*>[\s\S]*?<\/script>/i, '')
-    : content
+  // Extract all <script ... server ...> blocks (supports attributes like lang="ts")
+  const serverScriptRegex = /<script\b[^>]*\bserver\b[^>]*>([\s\S]*?)<\/script>/gi
+  const scriptParts: string[] = []
+  let templateContent = content.replace(serverScriptRegex, (_match, body: string) => {
+    scriptParts.push(body)
+    return ''
+  })
+  const scriptContent = scriptParts.join('\n')
 
   // Replace <script client> with regular <script>
-  templateContent = templateContent.replace(/<script\s+client\s*>/gi, '<script>')
+  templateContent = templateContent.replace(/<script\b([^>]*)\bclient\b([^>]*)>/gi, '<script$1$2>')
 
   const asked: { status: number, headers: Record<string, string> } = { status: 200, headers: {} }
 
@@ -447,7 +470,7 @@ async function renderStxFile(
     host: String(headerBag.host ?? ''),
     cookieHeader,
     cookies: parseCookies(cookieHeader),
-    ip: '',
+    ip: typeof (request as any)?.ip === 'function' ? String((request as any).ip()) : '',
     locale: null,
     params: (data.params ?? {}) as Record<string, string>,
     method: String(data.method ?? 'GET'),

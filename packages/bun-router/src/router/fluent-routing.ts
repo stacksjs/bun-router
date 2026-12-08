@@ -2,13 +2,15 @@ import type { BunQueryBuilderModel } from '../model-binding'
 import type { RouteCacheConfig } from '../routing/route-caching'
 import type { ThrottleConfig } from '../routing/route-throttling'
 import type { EnhancedRequest, MiddlewareHandler, NextFunction, RouteHandler, ThrottlePattern } from '../types'
-import { wrapResponse } from './handler-resolver'
+import { JWT } from '../auth'
 import { createModelBindingMiddleware } from '../model-binding'
+import { parseBearerToken } from '../request/bearer'
 import { createRouteCacheMiddleware, RouteCacheFactory } from '../routing/route-caching'
 import { createRateLimitMiddleware, parseThrottleString, ThrottleFactory } from '../routing/route-throttling'
 import { DomainGroup, DomainMatcher, SubdomainRouter } from '../routing/subdomain-routing'
 import { getNamedRoutePath, registerNamedRoute } from '../url'
-import { matchPath } from '../utils'
+import { joinPaths, matchPath } from '../utils'
+import { wrapResponse } from './handler-resolver'
 
 /**
  * A route registered on a {@link FluentRouter}
@@ -43,6 +45,7 @@ export class FluentRouteBuilder {
   private middleware: MiddlewareHandler[] = []
   private cacheConfig?: RouteCacheConfig
   private throttleConfig?: ThrottleConfig
+  private throttleName?: string
   private routeName?: string
   private modelBindings: Record<string, BunQueryBuilderModel> = {}
 
@@ -79,7 +82,7 @@ export class FluentRouteBuilder {
   /**
    * Add route throttling with narrow type checking
    */
-  throttle(limit: ThrottlePattern | ThrottleConfig, _name?: string): this {
+  throttle(limit: ThrottlePattern | ThrottleConfig, name?: string): this {
     if (typeof limit === 'string') {
       const parsed = parseThrottleString(limit)
       this.throttleConfig = {
@@ -90,6 +93,7 @@ export class FluentRouteBuilder {
     else {
       this.throttleConfig = limit
     }
+    this.throttleName = name
     return this
   }
 
@@ -121,29 +125,27 @@ export class FluentRouteBuilder {
   } {
     const finalMiddleware: MiddlewareHandler[] = []
 
-    // Add model binding middleware
-    if (Object.keys(this.modelBindings).length > 0) {
-      const parameters = Object.keys(this.modelBindings).map(name => ({ name }))
-      const modelBindingMiddleware = createModelBindingMiddleware(parameters, this.modelBindings)
-      // The model-binding middleware's `next` is `() => Promise<Response>`;
-      // the fluent executor always provides one, so the adapter is safe
-      finalMiddleware.push(modelBindingMiddleware as unknown as MiddlewareHandler)
-    }
-
-    // Add throttling middleware
+    // 1. Throttling runs first so abusive traffic is rejected before auth/cache/DB work
     if (this.throttleConfig) {
-      const throttleMiddleware = createRateLimitMiddleware(this.throttleConfig)
+      const throttleMiddleware = createRateLimitMiddleware(this.throttleConfig, this.throttleName)
       finalMiddleware.push(throttleMiddleware as MiddlewareHandler)
     }
 
-    // Add caching middleware
+    // 2. Custom middleware (auth, authorization, headers) runs before caching & model binding
+    finalMiddleware.push(...this.middleware)
+
+    // 3. Response caching runs after auth/throttle so private endpoints aren't bypassed
     if (this.cacheConfig) {
       const cacheMiddleware = createRouteCacheMiddleware(this.cacheConfig)
       finalMiddleware.push(cacheMiddleware as MiddlewareHandler)
     }
 
-    // Add custom middleware
-    finalMiddleware.push(...this.middleware)
+    // 4. Model binding runs last so unauthenticated/rate-limited/cached requests never hit the DB
+    if (Object.keys(this.modelBindings).length > 0) {
+      const parameters = Object.keys(this.modelBindings).map(name => ({ name }))
+      const modelBindingMiddleware = createModelBindingMiddleware(parameters, this.modelBindings)
+      finalMiddleware.push(modelBindingMiddleware as unknown as MiddlewareHandler)
+    }
 
     return {
       method: this.method,
@@ -178,7 +180,9 @@ export class FluentConditionalBuilder {
   ) {}
 
   middleware(middlewareName: string): this {
-    const [name, params] = middlewareName.split(':')
+    const colonIdx = middlewareName.indexOf(':')
+    const name = colonIdx === -1 ? middlewareName : middlewareName.slice(0, colonIdx)
+    const params = colonIdx === -1 ? undefined : middlewareName.slice(colonIdx + 1)
     const middlewareFactory = this.router.resolveNamedMiddleware(name)
 
     if (!middlewareFactory) {
@@ -312,14 +316,24 @@ export class FluentRouter {
       }
     })
 
-    // CORS middleware
+    // CORS middleware (handles OPTIONS preflight + PATCH/OPTIONS methods)
     this.namedMiddleware.set('cors', () => {
-      return async (_req: EnhancedRequest, next: NextFunction) => {
+      return async (req: EnhancedRequest, next: NextFunction) => {
+        if (req.method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+              'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+            },
+          })
+        }
         const response = await next()
         if (response) {
           const headers = new Headers(response.headers)
           headers.set('Access-Control-Allow-Origin', '*')
-          headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE')
+          headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
           headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization')
           return new Response(response.body, {
             status: response.status,
@@ -339,11 +353,14 @@ export class FluentRouter {
     const middlewareHandlers: MiddlewareHandler[] = []
 
     for (const middlewareName of middlewareNames) {
-      const [name, params] = middlewareName.split(':')
-      const middlewareFactory = this.namedMiddleware.get(name)
-      if (middlewareFactory) {
-        middlewareHandlers.push(middlewareFactory(params))
+      const colonIdx = middlewareName.indexOf(':')
+      const mwName = colonIdx === -1 ? middlewareName : middlewareName.slice(0, colonIdx)
+      const params = colonIdx === -1 ? undefined : middlewareName.slice(colonIdx + 1)
+      const middlewareFactory = this.namedMiddleware.get(mwName)
+      if (!middlewareFactory) {
+        throw new Error(`Unknown middleware: ${mwName}`)
       }
+      middlewareHandlers.push(middlewareFactory(params))
     }
 
     this.middlewareGroups.set(name, middlewareHandlers)
@@ -385,7 +402,9 @@ export class FluentRouter {
    * Apply middleware with parameters
    */
   middleware(middlewareName: string): FluentMiddlewareBuilder {
-    const [name, params] = middlewareName.split(':')
+    const colonIdx = middlewareName.indexOf(':')
+    const name = colonIdx === -1 ? middlewareName : middlewareName.slice(0, colonIdx)
+    const params = colonIdx === -1 ? undefined : middlewareName.slice(colonIdx + 1)
     const middlewareFactory = this.namedMiddleware.get(name)
 
     if (!middlewareFactory) {
@@ -444,6 +463,47 @@ export class FluentRouter {
    */
   register(builder: FluentRouteBuilder): this {
     const route = builder.build()
+    if (this.routeGroups.length > 0) {
+      let path = route.path
+      let name = route.name
+      const inheritedMiddleware: MiddlewareHandler[] = []
+      let domain: string | undefined
+
+      for (const grp of this.routeGroups) {
+        if (grp.prefix) {
+          path = joinPaths(grp.prefix, path)
+        }
+        if (grp.middleware) {
+          inheritedMiddleware.push(...grp.middleware)
+        }
+        if (grp.name && name) {
+          name = `${grp.name}.${name}`
+        }
+        if (grp.domain) {
+          domain = grp.domain
+        }
+      }
+
+      const finalRoute: RegisteredFluentRoute = {
+        ...route,
+        path,
+        middleware: [...inheritedMiddleware, ...route.middleware],
+        name,
+      }
+
+      if (domain) {
+        const domainGroup = new DomainGroup(DomainMatcher.parseDomainPattern(domain), { domain })
+        domainGroup.addRoute(finalRoute.method, finalRoute.path, finalRoute.handler, finalRoute.middleware, finalRoute.name)
+        this.subdomainRouter.addDomainGroup(domainGroup)
+      }
+      else {
+        this.routes.push(finalRoute)
+      }
+      if (finalRoute.name)
+        registerNamedRoute(finalRoute.name, finalRoute.path)
+      return this
+    }
+
     this.routes.push(route)
     if (route.name)
       registerNamedRoute(route.name, route.path)
@@ -510,45 +570,13 @@ export class FluentRouter {
     },
     callback: (router: FluentRouter) => void,
   ): this {
-    const groupRouter = new FluentRouter()
-    callback(groupRouter)
-
-    // Create ONE DomainGroup per group() call so every route in the group is reachable
-    const domainGroup = config.domain
-      ? new DomainGroup(DomainMatcher.parseDomainPattern(config.domain), { domain: config.domain })
-      : null
-
-    for (const route of groupRouter.routes) {
-      const groupedRoute = {
-        ...route,
-        path: config.prefix ? `${config.prefix}${route.path}` : route.path,
-        middleware: [
-          ...(config.middleware || []),
-          ...route.middleware,
-        ],
-        name: config.name && route.name ? `${config.name}.${route.name}` : route.name,
-      }
-
-      if (domainGroup) {
-        domainGroup.addRoute(
-          groupedRoute.method,
-          groupedRoute.path,
-          groupedRoute.handler,
-          groupedRoute.middleware,
-          groupedRoute.name,
-        )
-      }
-      else {
-        this.routes.push(groupedRoute)
-        if (groupedRoute.name)
-          registerNamedRoute(groupedRoute.name, groupedRoute.path)
-      }
+    this.routeGroups.push(config)
+    try {
+      callback(this)
     }
-
-    if (domainGroup) {
-      this.subdomainRouter.addDomainGroup(domainGroup)
+    finally {
+      this.routeGroups.pop()
     }
-
     return this
   }
 
@@ -560,23 +588,7 @@ export class FluentRouter {
   } {
     return {
       routes: (callback: (router: FluentRouter) => void): FluentRouter => {
-        const domainRouter = new FluentRouter()
-        callback(domainRouter)
-
-        const domainPattern = DomainMatcher.parseDomainPattern(pattern)
-        const domainGroup = new DomainGroup(domainPattern, { domain: pattern })
-        for (const route of domainRouter.routes) {
-          domainGroup.addRoute(
-            route.method,
-            route.path,
-            route.handler,
-            route.middleware,
-            route.name,
-          )
-        }
-        this.subdomainRouter.addDomainGroup(domainGroup)
-
-        return this
+        return this.group({ domain: pattern }, callback)
       },
     }
   }
@@ -589,26 +601,34 @@ export class FluentRouter {
     except?: string[]
     model?: BunQueryBuilderModel
   } = {}): this {
+    const cleanName = name.replace(/^\/+|\/+$/g, '')
+    const paramName = cleanName.endsWith('ies') && cleanName.length > 3
+      ? `${cleanName.slice(0, -3)}y`
+      : (cleanName.endsWith('s') && cleanName.length > 1 ? cleanName.slice(0, -1) : cleanName)
     const actions = ['index', 'create', 'store', 'show', 'edit', 'update', 'destroy']
-    const allowedActions = options.only || actions.filter(action => !options.except?.includes(action))
+    let allowedActions = options.only ? actions.filter(a => options.only!.includes(a)) : actions
+    if (options.except && options.except.length > 0) {
+      allowedActions = allowedActions.filter(a => !options.except!.includes(a))
+    }
 
     const routes = [
-      { action: 'index', method: 'GET', path: `/${name}`, handler: controller.index },
-      { action: 'create', method: 'GET', path: `/${name}/create`, handler: controller.create },
-      { action: 'store', method: 'POST', path: `/${name}`, handler: controller.store },
-      { action: 'show', method: 'GET', path: `/${name}/{${name.slice(0, -1)}}`, handler: controller.show },
-      { action: 'edit', method: 'GET', path: `/${name}/{${name.slice(0, -1)}}/edit`, handler: controller.edit },
-      { action: 'update', method: 'PUT', path: `/${name}/{${name.slice(0, -1)}}`, handler: controller.update },
-      { action: 'destroy', method: 'DELETE', path: `/${name}/{${name.slice(0, -1)}}`, handler: controller.destroy },
+      { action: 'index', method: 'GET', path: `/${cleanName}`, handler: controller.index },
+      { action: 'create', method: 'GET', path: `/${cleanName}/create`, handler: controller.create },
+      { action: 'store', method: 'POST', path: `/${cleanName}`, handler: controller.store },
+      { action: 'show', method: 'GET', path: `/${cleanName}/{${paramName}}`, handler: controller.show },
+      { action: 'edit', method: 'GET', path: `/${cleanName}/{${paramName}}/edit`, handler: controller.edit },
+      { action: 'update', method: 'PUT', path: `/${cleanName}/{${paramName}}`, handler: controller.update },
+      { action: 'update', method: 'PATCH', path: `/${cleanName}/{${paramName}}`, handler: controller.update },
+      { action: 'destroy', method: 'DELETE', path: `/${cleanName}/{${paramName}}`, handler: controller.destroy },
     ]
 
     for (const route of routes) {
       if (allowedActions.includes(route.action) && route.handler) {
         const builder = new FluentRouteBuilder(route.method, route.path, route.handler)
-          .name(`${name}.${route.action}`)
+          .name(`${cleanName}.${route.action}`)
 
         if (options.model && ['show', 'edit', 'update', 'destroy'].includes(route.action)) {
-          builder.model(name.slice(0, -1), options.model)
+          builder.model(paramName, options.model)
         }
 
         this.register(builder)
@@ -626,36 +646,50 @@ export class FluentRouter {
   }
 
   /**
-   * Handle incoming request
+   * Handle incoming request (checks all matching domain groups + global routes + HEAD fallback)
    */
   async handle(request: EnhancedRequest): Promise<Response | null> {
     const url = new URL(request.url)
-
-    // Try subdomain routing first
     const domain = url.hostname
-    const match = this.subdomainRouter.findDomainGroup(domain)
-    if (match) {
-      // Add domain parameters to request
-      const enhancedReq = request as EnhancedRequest & { domainParams?: Record<string, string> }
-      enhancedReq.domainParams = match.parameters
+    const isHead = request.method === 'HEAD'
 
-      // Find matching route in domain group
-      for (const route of match.group.getRoutes()) {
-        const params = this.matchRouteParams(route, request.method, url.pathname)
-        if (params) {
-          return await this.executeRoute(route, enhancedReq, params)
+    const stripIfHead = (res: Response): Response => {
+      if (!isHead || res.body === null)
+        return res
+      void res.body.cancel?.().catch(() => {})
+      return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers })
+    }
+
+    const tryMatchMethod = async (method: string): Promise<Response | null> => {
+      // Try ALL matching subdomain groups in registration order
+      const domainMatches = this.subdomainRouter.findDomainGroups(domain)
+      for (const match of domainMatches) {
+        const enhancedReq = request as EnhancedRequest & { domainParams?: Record<string, string> }
+        enhancedReq.domainParams = match.parameters
+        for (const route of match.group.getRoutes()) {
+          const params = this.matchRouteParams(route, method, url.pathname)
+          if (params) {
+            return stripIfHead(await this.executeRoute(route, enhancedReq, params))
+          }
         }
       }
-    }
 
-    // Find matching route
-    for (const route of this.routes) {
-      const params = this.matchRouteParams(route, request.method, url.pathname)
-      if (params) {
-        return await this.executeRoute(route, request, params)
+      // Global routes
+      for (const route of this.routes) {
+        const params = this.matchRouteParams(route, method, url.pathname)
+        if (params) {
+          return stripIfHead(await this.executeRoute(route, request, params))
+        }
       }
+
+      return null
     }
 
+    const direct = await tryMatchMethod(request.method)
+    if (direct)
+      return direct
+    if (isHead)
+      return tryMatchMethod('GET')
     return null
   }
 
@@ -691,7 +725,7 @@ export class FluentRouter {
     params: Record<string, string>,
   ): Promise<Response> {
     // Expose extracted path parameters to middleware and the handler
-    ;(request as { params?: Record<string, string> }).params = params
+    Reflect.set(request, 'params', params)
 
     const allMiddleware = [...this.globalMiddleware]
 
@@ -734,6 +768,10 @@ export interface ApiRouteOptions {
 export interface ProtectedRouteOptions {
   method?: string
   roles?: string[]
+  /** JWT secret used to verify Bearer tokens when `verify` is not supplied */
+  jwtSecret?: string
+  /** Custom token verifier returning user payload (with optional `roles: string[]`) or null/false */
+  verify?: (token: string, req: EnhancedRequest) => Promise<Record<string, unknown> | null | false> | Record<string, unknown> | null | false
 }
 
 /** Upload route options */
@@ -769,18 +807,51 @@ export const RouteFactory: {
   },
 
   /**
-   * Protected route with authentication
+   * Protected route with real Bearer token verification and optional role enforcement.
+   * Fails closed (401) if neither `verify` nor `jwtSecret` is configured.
    */
   protected: (path: string, handler: RouteHandler, options: ProtectedRouteOptions = {}): FluentRouteBuilder => {
     const method = options.method || 'GET'
     const builder = new FluentRouteBuilder(method, path, handler)
+    const jwtVerifier = options.jwtSecret ? new JWT(options.jwtSecret) : null
 
-    // Add auth middleware (would need to be implemented)
     builder.addMiddleware(async (req: EnhancedRequest, next: NextFunction) => {
-      // Mock auth check
-      if (!req.headers.get('Authorization')) {
+      const token = parseBearerToken(req.headers.get('Authorization'))
+      if (!token) {
         return new Response('Unauthorized', { status: 401 })
       }
+
+      let user: Record<string, unknown> | null | false = null
+      try {
+        if (options.verify) {
+          user = await options.verify(token, req)
+        }
+        else if (jwtVerifier) {
+          user = await jwtVerifier.verify(token) as Record<string, unknown>
+        }
+        else {
+          return new Response('Unauthorized: auth verifier not configured', { status: 401 })
+        }
+      }
+      catch {
+        return new Response('Unauthorized', { status: 401 })
+      }
+
+      if (!user) {
+        return new Response('Unauthorized', { status: 401 })
+      }
+
+      if (options.roles && options.roles.length > 0) {
+        const userRoles = Array.isArray(user.roles)
+          ? user.roles.map(String)
+          : (typeof user.role === 'string' ? [user.role] : [])
+        const hasRole = options.roles.some(role => userRoles.includes(role))
+        if (!hasRole) {
+          return new Response('Forbidden', { status: 403 })
+        }
+      }
+
+      Reflect.set(req, 'user', user)
       return await next()
     })
 
@@ -788,14 +859,44 @@ export const RouteFactory: {
   },
 
   /**
-   * File upload route
+   * File upload route enforcing optional `maxSize` (413) and `allowedTypes` (415)
    */
-  upload: (path: string, handler: RouteHandler, _options: UploadRouteOptions = {}): FluentRouteBuilder => {
+  upload: (path: string, handler: RouteHandler, options: UploadRouteOptions = {}): FluentRouteBuilder => {
     const builder = new FluentRouteBuilder('POST', path, handler)
 
-    // Add file upload middleware (would need to be implemented)
-    builder.addMiddleware(async (_req: EnhancedRequest, next: NextFunction) => {
-      // Mock file upload handling
+    builder.addMiddleware(async (req: EnhancedRequest, next: NextFunction) => {
+      if (options.maxSize !== undefined && Number.isFinite(options.maxSize) && options.maxSize >= 0) {
+        const clHeader = req.headers.get('content-length')?.trim()
+        if (clHeader && /^\d+$/.test(clHeader) && Number(clHeader) > options.maxSize) {
+          return new Response('Payload Too Large', { status: 413 })
+        }
+        if (req.files && req.files.some(f => f.size > options.maxSize!)) {
+          return new Response('Payload Too Large', { status: 413 })
+        }
+      }
+
+      if (options.allowedTypes && options.allowedTypes.length > 0) {
+        const normalizedAllowed = options.allowedTypes.map(t => t.toLowerCase())
+        const matchesMime = (mime: string): boolean => {
+          const essence = mime.split(';')[0]!.trim().toLowerCase()
+          return normalizedAllowed.some(allowed =>
+            allowed === essence
+            || (allowed.endsWith('/*') && essence.startsWith(allowed.slice(0, -1))),
+          )
+        }
+        if (req.files && req.files.length > 0) {
+          if (req.files.some(f => !matchesMime(f.mimetype || (f as { type?: string }).type || ''))) {
+            return new Response('Unsupported Media Type', { status: 415 })
+          }
+        }
+        else {
+          const ct = req.headers.get('content-type') || ''
+          if (!ct.toLowerCase().startsWith('multipart/form-data') && !matchesMime(ct)) {
+            return new Response('Unsupported Media Type', { status: 415 })
+          }
+        }
+      }
+
       return await next()
     })
 
@@ -813,12 +914,14 @@ export const RouterUtils = {
    * falls back to `/<name>` when the name was never registered.
    */
   route: (name: string, params: Record<string, string> = {}, query: Record<string, string> = {}): string => {
-    let url = getNamedRoutePath(name) ?? `/${name}`
+    let url = getNamedRoutePath(name) ?? (name.startsWith('/') ? name : `/${name}`)
 
     for (const [key, value] of Object.entries(params)) {
+      const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const encoded = encodeURIComponent(value)
-      url = url.replace(`{${key}}`, encoded)
-      url = url.replace(`{${key}?}`, encoded)
+      url = url
+        .replace(new RegExp(`\\{${escapedKey}(?::[^}]+)?\\??\\}`, 'g'), () => encoded)
+        .replace(new RegExp(`:${escapedKey}(?![A-Za-z0-9_])`, 'g'), () => encoded)
     }
 
     // Drop unfilled optional placeholders and tidy the slashes they leave
