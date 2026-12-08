@@ -6,15 +6,20 @@ import type {
   SSERouteHandler,
 } from '../types'
 
+const sharedSSEEncoder = new TextEncoder()
+
 /**
  * Server-Sent Events handler
  */
 export class SSEHandler {
   private config: Required<SSEConfig>
   private controller?: ReadableStreamDefaultController<Uint8Array>
-  private encoder = new TextEncoder()
   private isConnected = false
   private heartbeatInterval?: ReturnType<typeof setInterval>
+  private timeoutTimer?: ReturnType<typeof setTimeout>
+  private abortSignal?: AbortSignal
+  private abortListener?: () => void
+  private disconnectListeners = new Set<() => void>()
 
   constructor(config: SSEConfig = {}) {
     this.config = {
@@ -31,14 +36,23 @@ export class SSEHandler {
   }
 
   /**
+   * Register a callback invoked when the SSE connection disconnects.
+   */
+  onDisconnect(listener: () => void): void {
+    this.disconnectListeners.add(listener)
+  }
+
+  /**
    * Create SSE response stream
    */
-  createStream(): Response {
+  createStream(signal?: AbortSignal): Response {
     const stream = new ReadableStream({
       start: (controller) => {
         this.controller = controller
         this.isConnected = true
         this.setupHeartbeat()
+        this.setupConnectionTimeout()
+        this.attachAbortSignal(signal)
         this.sendRetryDelay()
       },
       cancel: () => {
@@ -50,8 +64,6 @@ export class SSEHandler {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       'Connection': 'keep-alive',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Cache-Control',
       ...this.config.headers,
     })
 
@@ -71,7 +83,7 @@ export class SSEHandler {
 
     try {
       const eventData = this.formatEvent(event)
-      this.controller.enqueue(this.encoder.encode(eventData))
+      this.controller.enqueue(sharedSSEEncoder.encode(eventData))
       return true
     }
     catch (error) {
@@ -127,12 +139,14 @@ export class SSEHandler {
     }
 
     try {
-      const commentData = `: ${text}\n\n`
-      this.controller.enqueue(this.encoder.encode(commentData))
+      const lines = String(text).split(/\r\n|\r|\n/)
+      const commentData = `${lines.map(line => `: ${line}`).join('\n')}\n\n`
+      this.controller.enqueue(sharedSSEEncoder.encode(commentData))
       return true
     }
     catch (error) {
       console.error('Failed to send SSE comment:', error)
+      this.disconnect()
       return false
     }
   }
@@ -166,24 +180,27 @@ export class SSEHandler {
     let formatted = ''
 
     if (event.id !== undefined) {
-      formatted += `id: ${event.id}\n`
+      const safeId = String(event.id).replace(/[\r\n\0]/g, '')
+      formatted += `id: ${safeId}\n`
     }
 
-    if (event.event) {
-      formatted += `event: ${event.event}\n`
+    if (event.event !== undefined) {
+      const safeEvent = String(event.event).replace(/[\r\n\0]/g, '')
+      if (safeEvent)
+        formatted += `event: ${safeEvent}\n`
     }
 
-    if (event.retry !== undefined) {
-      formatted += `retry: ${event.retry}\n`
+    if (event.retry !== undefined && Number.isFinite(event.retry) && event.retry >= 0) {
+      formatted += `retry: ${Math.trunc(event.retry)}\n`
     }
 
     if (event.data !== undefined) {
       const dataStr = typeof event.data === 'string'
         ? event.data
-        : JSON.stringify(event.data)
+        : (JSON.stringify(event.data) ?? 'null')
 
-      // Handle multi-line data
-      const lines = dataStr.split('\n')
+      // Handle multi-line data per WHATWG SSE spec (CRLF, CR, and LF)
+      const lines = dataStr.split(/\r\n|\r|\n/)
       for (const line of lines) {
         formatted += `data: ${line}\n`
       }
@@ -208,6 +225,28 @@ export class SSEHandler {
         this.clearHeartbeat()
       }
     }, this.config.heartbeatInterval)
+    this.heartbeatInterval.unref?.()
+  }
+
+  private setupConnectionTimeout(): void {
+    if (this.config.connectionTimeout > 0 && Number.isFinite(this.config.connectionTimeout)) {
+      this.timeoutTimer = setTimeout(() => {
+        this.close()
+      }, this.config.connectionTimeout)
+      this.timeoutTimer.unref?.()
+    }
+  }
+
+  private attachAbortSignal(signal?: AbortSignal): void {
+    if (!signal)
+      return
+    if (signal.aborted) {
+      this.close()
+      return
+    }
+    this.abortSignal = signal
+    this.abortListener = () => this.close()
+    signal.addEventListener('abort', this.abortListener, { once: true })
   }
 
   /**
@@ -218,17 +257,28 @@ export class SSEHandler {
       clearInterval(this.heartbeatInterval)
       this.heartbeatInterval = undefined
     }
+    if (this.timeoutTimer) {
+      clearTimeout(this.timeoutTimer)
+      this.timeoutTimer = undefined
+    }
+    if (this.abortSignal && this.abortListener) {
+      this.abortSignal.removeEventListener('abort', this.abortListener)
+      this.abortSignal = undefined
+      this.abortListener = undefined
+    }
   }
 
   /**
-   * Send retry delay instruction
+   * Send retry delay instruction (without a `data:` field so clients don't fire a blank message event)
    */
   private sendRetryDelay(): void {
-    if (this.config.retryDelay > 0) {
-      this.send({
-        data: '',
-        retry: this.config.retryDelay,
-      })
+    if (this.config.retryDelay > 0 && this.isConnected && this.controller) {
+      try {
+        this.controller.enqueue(sharedSSEEncoder.encode(`retry: ${Math.trunc(this.config.retryDelay)}\n\n`))
+      }
+      catch {
+        this.disconnect()
+      }
     }
   }
 
@@ -236,8 +286,20 @@ export class SSEHandler {
    * Disconnect and cleanup
    */
   private disconnect(): void {
+    const wasConnected = this.isConnected
     this.isConnected = false
     this.clearHeartbeat()
+    if (wasConnected) {
+      for (const listener of this.disconnectListeners) {
+        try {
+          listener()
+        }
+        catch {
+          // Ignore listener errors during teardown
+        }
+      }
+      this.disconnectListeners.clear()
+    }
   }
 }
 
@@ -255,15 +317,28 @@ export class SSEConnectionManager {
     connectionId: string,
     config: SSEConfig = {},
   ): SSEHandler {
-    // Check max connections per ID
-    const currentCount = this.connectionCounts.get(connectionId) || 0
-    if (config.maxConnections && currentCount >= config.maxConnections) {
-      throw new Error(`Maximum connections exceeded for ${connectionId}`)
+    // Enforce global maxConnections when configured
+    if (config.maxConnections && this.connections.size >= config.maxConnections && !this.connections.has(connectionId)) {
+      throw new Error(`Maximum connections exceeded (${config.maxConnections})`)
+    }
+
+    // Close existing connection with the same ID cleanly before replacing so no heartbeat leaks
+    const existing = this.connections.get(connectionId)
+    if (existing) {
+      existing.close()
+      this.connections.delete(connectionId)
     }
 
     const handler = new SSEHandler(config)
     this.connections.set(connectionId, handler)
-    this.connectionCounts.set(connectionId, currentCount + 1)
+    this.connectionCounts.set(connectionId, 1)
+
+    handler.onDisconnect(() => {
+      if (this.connections.get(connectionId) === handler) {
+        this.connections.delete(connectionId)
+        this.connectionCounts.delete(connectionId)
+      }
+    })
 
     return handler
   }
@@ -366,7 +441,7 @@ export function createSSEMiddleware(config: SSEConfig = {}) {
     // Add SSE helper to request
     const handler = new SSEHandler(config)
     req.sse = {
-      id: Math.random().toString(36).substring(7),
+      id: crypto.randomUUID(),
       eventSource: handler,
     }
 
@@ -386,7 +461,7 @@ export const SSEUtils = {
   ): (req: EnhancedRequest & { params: ExtractRouteParams<TPath> }) => Promise<Response> {
     return async (req) => {
       const sse = new SSEHandler()
-      const response = sse.createStream()
+      const response = sse.createStream(req.signal)
 
       // Call the handler in the background
       const result = handler(req)

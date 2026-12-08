@@ -9,6 +9,16 @@ import type {
   StreamingFormat,
 } from '../types'
 
+const sharedTextEncoder = new TextEncoder()
+
+function escapeCsvCell(value: unknown): string {
+  const stringValue = value === null || value === undefined ? '' : String(value)
+  if (stringValue.includes(',') || stringValue.includes('"') || stringValue.includes('\n') || stringValue.includes('\r')) {
+    return `"${stringValue.replace(/"/g, '""')}"`
+  }
+  return stringValue
+}
+
 /**
  * Base streaming configuration
  */
@@ -89,27 +99,33 @@ export class StreamHandler {
       enableCompression: _enableCompression = false,
     } = config
 
+    let iterator: Iterator<T> | AsyncIterator<T> | null = null
+    let isFirst = true
+
     const stream = new ReadableStream({
-      async start(controller) {
+      async pull(controller) {
         try {
-          const encoder = new TextEncoder()
-          let isFirst = true
-
-          for await (const item of Array.isArray(data) ? data : data) {
-            if (!isFirst && delimiter) {
-              controller.enqueue(encoder.encode(delimiter))
-            }
-
-            const formatted = StreamHandler.formatData(item, format)
-            controller.enqueue(encoder.encode(formatted))
-            isFirst = false
+          if (!iterator) {
+            iterator = Symbol.asyncIterator in data
+              ? (data as AsyncIterable<T>)[Symbol.asyncIterator]()
+              : (data as Iterable<T>)[Symbol.iterator]()
           }
-
-          controller.close()
+          const { value, done } = await iterator.next()
+          if (done) {
+            controller.close()
+            return
+          }
+          const formatted = StreamHandler.formatData(value, format)
+          const chunk = !isFirst && delimiter ? `${delimiter}${formatted}` : formatted
+          isFirst = false
+          controller.enqueue(sharedTextEncoder.encode(chunk))
         }
         catch (error) {
           controller.error(error)
         }
+      },
+      async cancel() {
+        await iterator?.return?.()
       },
     })
 
@@ -143,28 +159,34 @@ export class StreamHandler {
       status = 200,
     } = config
 
+    let flushTimer: ReturnType<typeof setInterval> | undefined
+    let cancelled = false
+    const itemDelimiter = format === 'text' ? '' : '\n'
+
     const stream = new ReadableStream({
       async start(controller) {
         try {
-          const encoder = new TextEncoder()
           let buffer: string[] = []
           let bufferLength = 0
 
           const flush = () => {
-            if (buffer.length > 0) {
-              const chunk = buffer.join('')
-              controller.enqueue(encoder.encode(chunk))
-              buffer = []
-              bufferLength = 0
-            }
+            if (cancelled || buffer.length === 0)
+              return
+            const chunk = buffer.join('')
+            controller.enqueue(sharedTextEncoder.encode(chunk))
+            buffer = []
+            bufferLength = 0
           }
 
-          // Set up flush interval
-          const flushTimer = setInterval(flush, flushInterval)
+          // Set up flush interval (unref so it never blocks process exit)
+          flushTimer = setInterval(flush, flushInterval)
+          flushTimer.unref?.()
 
           try {
-            for await (const item of Array.isArray(data) ? data : data) {
-              const formatted = StreamHandler.formatData(item, format)
+            for await (const item of data) {
+              if (cancelled)
+                break
+              const formatted = StreamHandler.formatData(item, format) + itemDelimiter
               buffer.push(formatted)
               bufferLength += formatted.length
 
@@ -177,13 +199,25 @@ export class StreamHandler {
             flush()
           }
           finally {
-            clearInterval(flushTimer)
+            if (flushTimer) {
+              clearInterval(flushTimer)
+              flushTimer = undefined
+            }
           }
 
-          controller.close()
+          if (!cancelled)
+            controller.close()
         }
         catch (error) {
-          controller.error(error)
+          if (!cancelled)
+            controller.error(error)
+        }
+      },
+      cancel() {
+        cancelled = true
+        if (flushTimer) {
+          clearInterval(flushTimer)
+          flushTimer = undefined
         }
       },
     })
@@ -239,27 +273,38 @@ export class StreamHandler {
   ): StreamResponse {
     const { csvHeaders, ...streamConfig } = config
 
+    let iterator: Iterator<T> | AsyncIterator<T> | null = null
+    let headersSent = false
+
     const stream = new ReadableStream({
-      async start(controller) {
+      async pull(controller) {
         try {
-          const encoder = new TextEncoder()
-          const _isFirst = true
-
-          // Write CSV headers if provided
-          if (csvHeaders && csvHeaders.length > 0) {
-            controller.enqueue(encoder.encode(`${csvHeaders.join(',')}\n`))
+          if (!headersSent) {
+            headersSent = true
+            if (csvHeaders && csvHeaders.length > 0) {
+              const headerRow = csvHeaders.map(escapeCsvCell).join(',')
+              controller.enqueue(sharedTextEncoder.encode(`${headerRow}\n`))
+            }
           }
-
-          for await (const item of Array.isArray(data) ? data : data) {
-            const csvRow = StreamHandler.objectToCsvRow(item, csvHeaders)
-            controller.enqueue(encoder.encode(`${csvRow}\n`))
+          if (!iterator) {
+            iterator = Symbol.asyncIterator in data
+              ? (data as AsyncIterable<T>)[Symbol.asyncIterator]()
+              : (data as Iterable<T>)[Symbol.iterator]()
           }
-
-          controller.close()
+          const { value, done } = await iterator.next()
+          if (done) {
+            controller.close()
+            return
+          }
+          const csvRow = StreamHandler.objectToCsvRow(value, csvHeaders)
+          controller.enqueue(sharedTextEncoder.encode(`${csvRow}\n`))
         }
         catch (error) {
           controller.error(error)
         }
+      },
+      async cancel() {
+        await iterator?.return?.()
       },
     })
 
@@ -276,15 +321,17 @@ export class StreamHandler {
   private static formatData<T>(data: T, format: StreamingFormat): string {
     switch (format) {
       case 'json':
-        return JSON.stringify(data)
+        return JSON.stringify(data) ?? 'null'
       case 'text':
         return String(data)
       case 'csv':
-        return typeof data === 'object' ? StreamHandler.objectToCsvRow(data as Record<string, any>) : String(data)
+        return typeof data === 'object' && data !== null
+          ? StreamHandler.objectToCsvRow(data as Record<string, any>)
+          : escapeCsvCell(data)
       case 'ndjson':
-        return JSON.stringify(data)
+        return JSON.stringify(data) ?? 'null'
       default:
-        return JSON.stringify(data)
+        return JSON.stringify(data) ?? 'null'
     }
   }
 
@@ -293,16 +340,7 @@ export class StreamHandler {
    */
   private static objectToCsvRow(obj: Record<string, any>, headers?: string[]): string {
     const keys = headers || Object.keys(obj)
-    // eslint-disable-next-line pickier/no-unused-vars
-    return keys.map((key) => {
-      const value = obj[key]
-      const stringValue = value === null || value === undefined ? '' : String(value)
-      // Escape quotes and wrap in quotes if contains comma, quote, or newline
-      if (stringValue.includes(',') || stringValue.includes('"') || stringValue.includes('\n')) {
-        return `"${stringValue.replace(/"/g, '""')}"`
-      }
-      return stringValue
-    }).join(',')
+    return keys.map(key => escapeCsvCell(obj[key])).join(',')
   }
 
   /**
@@ -311,8 +349,9 @@ export class StreamHandler {
   private static getContentTypeForFormat(format: StreamingFormat): ContentType {
     switch (format) {
       case 'json':
-      case 'ndjson':
         return 'application/json'
+      case 'ndjson':
+        return 'application/x-ndjson' as ContentType
       case 'text':
         return 'text/plain'
       case 'csv':
@@ -405,6 +444,9 @@ export const StreamUtils = {
    * Create a rate limit stream
    */
   rateLimit<T>(itemsPerSecond: number): TransformStream<T, T> {
+    if (!Number.isFinite(itemsPerSecond) || itemsPerSecond <= 0) {
+      throw new RangeError('itemsPerSecond must be a positive finite number')
+    }
     const interval = 1000 / itemsPerSecond
     let lastEmit = 0
 
@@ -444,6 +486,9 @@ export class FileStreamHandler {
 
     try {
       const file = Bun.file(filePath)
+      if (!(await file.exists())) {
+        return new Response('File not found', { status: 404 })
+      }
       const fileSize = file.size
       const range = enableRanges ? request.headers.get('range') : null
 
@@ -482,10 +527,15 @@ export class FileStreamHandler {
     const ranges = FileStreamHandler.parseRangeHeader(rangeHeader, file.size)
 
     if (!ranges || ranges.length === 0) {
-      return new Response('Invalid range', { status: 416 })
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: {
+          'Content-Range': `bytes */${file.size}`,
+        },
+      })
     }
 
-    const [start, end] = ranges[0]
+    const [start, end] = ranges[0]!
     const contentLength = end - start + 1
 
     const headers = new Headers({
@@ -507,40 +557,59 @@ export class FileStreamHandler {
   }
 
   /**
-   * Parse Range header
+   * Parse Range header (RFC 9110 §14.1.2)
    */
   private static parseRangeHeader(rangeHeader: string, fileSize: number): [number, number][] | null {
-    const matches = rangeHeader.match(/^bytes=(.+)$/)
+    if (fileSize <= 0)
+      return null
+
+    const matches = rangeHeader.trim().match(/^bytes=(.+)$/i)
     if (!matches)
       return null
 
     const ranges: [number, number][] = []
-    const rangeSpecs = matches[1].split(',')
+    const rangeSpecs = matches[1]!.split(',')
 
-    for (const rangeSpec of rangeSpecs) {
-      const [startStr, endStr] = rangeSpec.trim().split('-')
+    for (const rawSpec of rangeSpecs) {
+      const spec = rawSpec.trim()
+      const dashIdx = spec.indexOf('-')
+      if (dashIdx === -1)
+        return null
+
+      const startStr = spec.slice(0, dashIdx).trim()
+      const endStr = spec.slice(dashIdx + 1).trim()
+      if (startStr === '' && endStr === '')
+        return null
 
       let start: number
       let end: number
 
       if (startStr === '') {
         // Suffix range: -500 (last 500 bytes)
-        start = Math.max(0, fileSize - Number.parseInt(endStr, 10))
+        if (!/^\d+$/.test(endStr))
+          return null
+        const suffixLen = Number.parseInt(endStr, 10)
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0)
+          return null
+        start = Math.max(0, fileSize - suffixLen)
         end = fileSize - 1
       }
       else if (endStr === '') {
         // Prefix range: 500- (from byte 500 to end)
+        if (!/^\d+$/.test(startStr))
+          return null
         start = Number.parseInt(startStr, 10)
         end = fileSize - 1
       }
       else {
-        // Full range: 500-1000
+        // Full range: 500-1000 (RFC 9110: end beyond EOF clamps to fileSize - 1)
+        if (!/^\d+$/.test(startStr) || !/^\d+$/.test(endStr))
+          return null
         start = Number.parseInt(startStr, 10)
-        end = Number.parseInt(endStr, 10)
+        end = Math.min(Number.parseInt(endStr, 10), fileSize - 1)
       }
 
-      // Validate range
-      if (start < 0 || end >= fileSize || start > end) {
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || start > end) {
         return null
       }
 
