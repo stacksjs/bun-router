@@ -34,6 +34,12 @@ export default class SecuritySuite {
     ]
 
     const order = options.order || defaultOrder
+    const hasDedicatedCsp = options.contentSecurityPolicy !== false
+      && securityConfig.helmet?.contentSecurityPolicy !== false
+      && order.includes('contentSecurityPolicy')
+    const hasHelmet = options.helmet !== false
+      && securityConfig.helmet?.enabled !== false
+      && order.includes('helmet')
 
     // Initialize middleware based on configuration and order
     for (const middlewareName of order) {
@@ -52,9 +58,19 @@ export default class SecuritySuite {
 
         case 'security':
           if (options.security !== false) {
-            const securityOptions = typeof options.security === 'object'
-              ? options.security
+            const rawSecOptions = typeof options.security === 'object'
+              ? (options.security as any)
               : {}
+            // Avoid overwriting Helmet's configured headers when Helmet is also active
+            const securityOptions = hasHelmet
+              ? {
+                  ...rawSecOptions,
+                  responseSecurity: {
+                    addSecurityHeaders: false,
+                    ...rawSecOptions.responseSecurity,
+                  },
+                }
+              : rawSecOptions
             const securityInstance = new Security(securityOptions)
             this.middlewares.push((req: EnhancedRequest, next: NextFunction) =>
               securityInstance.handle(req, next),
@@ -64,9 +80,13 @@ export default class SecuritySuite {
 
         case 'helmet':
           if (options.helmet !== false && securityConfig.helmet?.enabled !== false) {
-            const helmetOptions = typeof options.helmet === 'object'
-              ? options.helmet
+            const rawHelmetOptions = typeof options.helmet === 'object'
+              ? (options.helmet as any)
               : {}
+            // Avoid overwriting ContentSecurityPolicy's stricter CSP when dedicated CSP runs
+            const helmetOptions = hasDedicatedCsp && rawHelmetOptions.contentSecurityPolicy === undefined
+              ? { ...rawHelmetOptions, contentSecurityPolicy: false }
+              : rawHelmetOptions
             const helmetInstance = new Helmet(helmetOptions)
             this.middlewares.push((req: EnhancedRequest, next: NextFunction) =>
               helmetInstance.handle(req, next),

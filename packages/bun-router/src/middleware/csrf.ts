@@ -2,27 +2,68 @@ import type { EnhancedRequest, NextFunction, SecurityConfig } from '../types'
 import { config } from '../config'
 import { getNodeCrypto } from '../crypto'
 
-/** Maximum number of issued tokens kept for verification (oldest evicted first). */
-const MAX_TOKENS = 10_000
-
 /** Token lifetime in milliseconds. */
 const TOKEN_TTL_MS = 2 * 60 * 60 * 1000 // 2 hours
 
 export default class Csrf {
-  // Issued tokens with their issue timestamp. Bounded (LRU by insertion
-  // order) and TTL'd — the previous implementation grew without limit.
-  private static tokens = new Map<string, number>()
+  // Per-process ephemeral fallback secret (never a static hardcoded string)
+  private static ephemeralSecret: string | null = null
+
+  private static getSecret(configured?: string): string {
+    if (configured && configured.length > 0) {
+      return configured
+    }
+    if (!Csrf.ephemeralSecret) {
+      Csrf.ephemeralSecret = getNodeCrypto().randomBytes(32).toString('hex')
+    }
+    return Csrf.ephemeralSecret
+  }
+
+  /**
+   * Generate a stateless HMAC-signed CSRF token (`<nonce>.<timestamp>.<hmac>`)
+   * immune to global map eviction DoS.
+   */
+  private generateSignedToken(secret: string): string {
+    const { createHmac, randomBytes } = getNodeCrypto()
+    const nonce = randomBytes(16).toString('hex')
+    const ts = Date.now().toString(36)
+    const payload = `${nonce}.${ts}`
+    const mac = createHmac('sha256', secret).update(payload).digest('hex')
+    return `${payload}.${mac}`
+  }
+
+  private static verifySignedToken(token: string, secret: string): boolean {
+    const parts = token.split('.')
+    if (parts.length !== 3) {
+      return false
+    }
+    const [nonce, tsStr, mac] = parts
+    if (!nonce || !tsStr || !mac) {
+      return false
+    }
+    const issuedAt = Number.parseInt(tsStr, 36)
+    if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > TOKEN_TTL_MS || issuedAt > Date.now() + 60_000) {
+      return false
+    }
+    const expectedMac = getNodeCrypto()
+      .createHmac('sha256', secret)
+      .update(`${nonce}.${tsStr}`)
+      .digest('hex')
+    return Csrf.safeCompare(mac, expectedMac)
+  }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
     const csrfConfig: Partial<SecurityConfig['csrf']> = config.server?.security?.csrf ?? {}
+    const secret = Csrf.getSecret(csrfConfig.secret)
+    const cookieName = csrfConfig?.cookie?.name || 'csrf-token'
 
     const method = req.method.toUpperCase()
     const ignoredMethods = ['GET', 'HEAD', 'OPTIONS', ...(csrfConfig?.ignoreMethods || [])]
 
     if (ignoredMethods.includes(method)) {
-      // Safe methods don't need verification, but the response carries a
-      // fresh token cookie so the client has something to submit later
-      const token = this.generateToken(csrfConfig?.secret || 'csrf-secret')
+      const existingCookies = this.parseCookies(req)
+      const existingCookieToken = existingCookies[cookieName]
+      const hasValidExisting = Boolean(existingCookieToken && Csrf.verifySignedToken(existingCookieToken, secret))
 
       // Continue to next middleware
       const response = await next()
@@ -30,12 +71,14 @@ export default class Csrf {
         return new Response('Not Found', { status: 404 })
       }
 
-      // Add CSRF token cookie to response
-      const cookieName = csrfConfig?.cookie?.name || 'csrf-token'
-      const cookieOptions = []
+      // Reuse an existing valid token cookie so concurrent tabs / background GETs
+      // don't race and invalidate each other's forms.
+      if (hasValidExisting) {
+        return response
+      }
 
-      cookieOptions.push(`${cookieName}=${token}`)
-      cookieOptions.push('Path=/')
+      const token = this.generateSignedToken(secret)
+      const cookieOptions = [`${cookieName}=${token}`, 'Path=/']
 
       if (csrfConfig?.cookie?.options?.httpOnly) {
         cookieOptions.push('HttpOnly')
@@ -45,15 +88,11 @@ export default class Csrf {
         cookieOptions.push('Secure')
       }
 
-      if (csrfConfig?.cookie?.options?.sameSite) {
-        cookieOptions.push(`SameSite=${csrfConfig.cookie.options.sameSite}`)
-      }
+      const sameSite = csrfConfig?.cookie?.options?.sameSite || 'lax'
+      cookieOptions.push(`SameSite=${sameSite}`)
 
       const newHeaders = new Headers(response.headers)
       newHeaders.append('Set-Cookie', cookieOptions.join('; '))
-
-      // Store token for verification (bounded + TTL)
-      Csrf.storeToken(token)
 
       return new Response(response.body, {
         status: response.status,
@@ -64,31 +103,31 @@ export default class Csrf {
 
     // Bearer-authed requests can't be CSRF'd — the token doesn't
     // ride on cookies, so a hostile origin can't trick a browser into
-    // sending it. Mirrors Laravel Sanctum / Django REST framework /
-    // express-csurf semantics. Filed against stacksjs/stacks#1922.
+    // sending it.
     const authHeader = req.headers.get('authorization') ?? req.headers.get('Authorization')
     if (authHeader && /^Bearer\s+\S/i.test(authHeader)) {
       const response = await next()
       return response || new Response('Not Found', { status: 404 })
     }
 
-    // For unsafe methods, verify the CSRF token
-    // Check for token in headers or in the request body
+    // For unsafe methods, verify the CSRF token from headers, jsonBody, or formBody
     const rawToken = req.headers.get('X-CSRF-TOKEN')
       || req.jsonBody?.csrf_token
       || req.jsonBody?._token
+      || req.formBody?.csrf_token
+      || req.formBody?._token
       || null
     const token = typeof rawToken === 'string' ? rawToken : null
 
     // Get token from cookies for comparison
     const cookies = this.parseCookies(req)
-    const cookieToken = cookies[csrfConfig?.cookie?.name || 'csrf-token']
+    const cookieToken = cookies[cookieName]
 
     // Verify the token: double-submit value must match the cookie
-    // (constant-time comparison) and must have been issued by us
+    // (constant-time comparison) and carry a valid HMAC + non-expired timestamp
     if (!token || !cookieToken
       || !Csrf.safeCompare(token, cookieToken)
-      || !Csrf.isTokenValid(token)) {
+      || !Csrf.verifySignedToken(token, secret)) {
       return new Response(
         JSON.stringify({ error: 'CSRF token validation failed' }),
         {
@@ -116,49 +155,18 @@ export default class Csrf {
     return getNodeCrypto().timingSafeEqual(bufA, bufB)
   }
 
-  private static storeToken(token: string): void {
-    if (Csrf.tokens.size >= MAX_TOKENS) {
-      // Evict the oldest issued token (Map preserves insertion order)
-      const oldest = Csrf.tokens.keys().next().value
-      if (oldest !== undefined) {
-        Csrf.tokens.delete(oldest)
-      }
-    }
-    Csrf.tokens.set(token, Date.now())
-  }
-
-  private static isTokenValid(token: string): boolean {
-    const issuedAt = Csrf.tokens.get(token)
-    if (issuedAt === undefined) {
-      return false
-    }
-    if (Date.now() - issuedAt > TOKEN_TTL_MS) {
-      Csrf.tokens.delete(token)
-      return false
-    }
-    return true
-  }
-
-  private generateToken(secret: string): string {
-    const { createHash, randomBytes } = getNodeCrypto()
-    const randomString = randomBytes(16).toString('hex')
-    return createHash('sha256')
-      .update(`${randomString}${secret}`)
-      .digest('hex')
-  }
-
   private parseCookies(req: Request): Record<string, string> {
     const cookieHeader = req.headers.get('cookie')
+    const cookies: Record<string, string> = Object.create(null)
     if (!cookieHeader)
-      return {}
+      return cookies
 
-    const cookies: Record<string, string> = {}
     for (const cookie of cookieHeader.split(';')) {
       const eqIndex = cookie.indexOf('=')
       if (eqIndex === -1)
         continue
       const name = cookie.slice(0, eqIndex).trim()
-      if (!name)
+      if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype')
         continue
       cookies[name] = cookie.slice(eqIndex + 1).trim()
     }

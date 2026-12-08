@@ -1,4 +1,5 @@
 import type { EnhancedRequest, NextFunction } from '../types'
+import process from 'node:process'
 import { config } from '../config'
 
 // Default CORS headers.
@@ -64,6 +65,11 @@ export default class Cors {
     const corsConfig = config.server?.cors
     const requestOrigin = req.headers.get('origin')
 
+    // Respect explicit disabled flag — never fall back to wildcard "*"
+    if (corsConfig && corsConfig.enabled === false) {
+      return {}
+    }
+
     if (corsConfig && corsConfig.enabled) {
       const credentials = Boolean(corsConfig.credentials)
       const { value: allowOrigin, vary } = this.resolveAllowOrigin(corsConfig.origin, credentials, requestOrigin)
@@ -71,7 +77,7 @@ export default class Cors {
       const headers: Record<string, string> = {
         'Access-Control-Allow-Methods': Array.isArray(corsConfig.methods) ? corsConfig.methods.join(', ') : DEFAULT_CORS_HEADERS['Access-Control-Allow-Methods'],
         'Access-Control-Allow-Headers': Array.isArray(corsConfig.allowedHeaders) ? corsConfig.allowedHeaders.join(', ') : DEFAULT_CORS_HEADERS['Access-Control-Allow-Headers'],
-        'Access-Control-Max-Age': String(corsConfig.maxAge || 86400),
+        'Access-Control-Max-Age': String(corsConfig.maxAge ?? 86400),
       }
 
       if (allowOrigin !== null) {
@@ -96,6 +102,12 @@ export default class Cors {
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
+    const corsConfig = config.server?.cors
+    if (corsConfig && corsConfig.enabled === false) {
+      const response = await next()
+      return response || new Response('Not Found', { status: 404 })
+    }
+
     const corsHeaders = this.getCorsHeaders(req)
 
     // Handle preflight OPTIONS request
@@ -103,13 +115,23 @@ export default class Cors {
       return new Response(null, { status: 204, headers: corsHeaders })
     }
 
-
-    // Helper to add CORS headers to any response
+    // Helper to add CORS headers to any response without clobbering Vary
     const addCorsHeaders = (response: Response): Response => {
       const newHeaders = new Headers(response.headers)
-      Object.entries(corsHeaders).forEach(([key, value]) => {
-        newHeaders.set(key, value)
-      })
+      for (const [key, value] of Object.entries(corsHeaders)) {
+        if (key.toLowerCase() === 'vary') {
+          const existing = newHeaders.get('Vary')
+          if (!existing) {
+            newHeaders.set('Vary', value)
+          }
+          else if (!existing.split(',').some(v => v.trim().toLowerCase() === value.toLowerCase())) {
+            newHeaders.set('Vary', `${existing}, ${value}`)
+          }
+        }
+        else {
+          newHeaders.set(key, value)
+        }
+      }
       return new Response(response.body, {
         status: response.status,
         statusText: response.statusText,
@@ -131,11 +153,12 @@ export default class Cors {
       return addCorsHeaders(response)
     }
     catch (error) {
-      // Error occurred - return error response WITH CORS headers
+      // Error occurred - return error response WITH CORS headers (redact message in production)
       console.error('[CORS] Error in middleware chain:', error)
+      const isProd = process.env.NODE_ENV === 'production'
       return new Response(JSON.stringify({
         error: 'Internal Server Error',
-        message: error instanceof Error ? error.message : String(error),
+        ...(isProd ? {} : { message: error instanceof Error ? error.message : String(error) }),
       }), {
         status: 500,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },

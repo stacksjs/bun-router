@@ -1,5 +1,6 @@
 import type { EnhancedRequest, NextFunction } from '../types'
 import { config } from '../config'
+import { getNodeCrypto } from '../crypto'
 
 export interface CSPDirectives {
   'default-src'?: string[]
@@ -81,19 +82,16 @@ export default class ContentSecurityPolicy {
   }
 
   private generateNonce(): string {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-    let result = ''
-    for (let i = 0; i < (this.options.nonceLength || 16); i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length))
-    }
-    return result
+    const length = Math.max(16, this.options.nonceLength || 16)
+    const byteLength = Math.ceil((length * 3) / 4)
+    return getNodeCrypto().randomBytes(byteLength).toString('base64url').slice(0, length)
   }
 
-  private buildCSPHeader(): string {
+  private buildCSPHeader(nonce?: string): string {
     const directives: string[] = []
     const dirs = this.options.directives || {}
 
-    // Handle regular directives
+    // Handle regular directives without mutating shared base arrays
     for (const [directive, values] of Object.entries(dirs)) {
       if (directive === 'upgrade-insecure-requests' || directive === 'block-all-mixed-content' || directive === 'disown-opener') {
         if (values === true) {
@@ -104,7 +102,10 @@ export default class ContentSecurityPolicy {
 
       if (Array.isArray(values) && values.length > 0) {
         const directiveName = directive.replace(/([A-Z])/g, '-$1').toLowerCase()
-        directives.push(`${directiveName} ${values.join(' ')}`)
+        const list = nonce && (directiveName === 'script-src' || directiveName === 'style-src')
+          ? [...values, `'nonce-${nonce}'`]
+          : values
+        directives.push(`${directiveName} ${list.join(' ')}`)
       }
     }
 
@@ -134,72 +135,56 @@ export default class ContentSecurityPolicy {
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
     const helmetConfig = (config.server?.security?.helmet || {}) as any
 
-    // If CSP is disabled, continue to next middleware
-    if (helmetConfig.contentSecurityPolicy === false) {
+    // If CSP is disabled globally and no explicit directives were passed, skip
+    if (helmetConfig.contentSecurityPolicy === false && !this.options.directives) {
       const response = await next()
       return response || new Response('Not Found', { status: 404 })
     }
 
-    // Generate nonce if needed
+    // Generate per-request CSPRNG nonce without mutating shared options
     let nonce: string | undefined
     if (this.options.useNonces) {
       nonce = this.generateNonce()
       this.nonces.set(req.url, nonce)
-
-      // Add nonce to script-src and style-src if they exist
-      if (this.options.directives?.['script-src']) {
-        this.options.directives['script-src'] = [
-          ...this.options.directives['script-src'],
-          `'nonce-${nonce}'`,
-        ]
-      }
-      if (this.options.directives?.['style-src']) {
-        this.options.directives['style-src'] = [
-          ...this.options.directives['style-src'],
-          `'nonce-${nonce}'`,
-        ]
-      }
-    }
-
-    // Add nonce to request context for use in templates
-    if (nonce) {
       req.nonce = nonce
     }
 
-    const response = await next()
-    if (!response) {
-      return new Response('Not Found', { status: 404 })
+    try {
+      const response = await next()
+      if (!response) {
+        return new Response('Not Found', { status: 404 })
+      }
+
+      const headers = new Headers(response.headers)
+      const cspHeader = this.buildCSPHeader(nonce)
+
+      if (cspHeader) {
+        const headerName = this.options.reportOnly
+          ? 'Content-Security-Policy-Report-Only'
+          : 'Content-Security-Policy'
+        headers.set(headerName, cspHeader)
+      }
+
+      // Set up reporting endpoint if specified
+      if (this.options.reportTo) {
+        headers.set('Report-To', JSON.stringify({
+          group: this.options.reportTo,
+          max_age: 10886400,
+          endpoints: [{ url: this.options.reportUri || '/csp-report' }],
+        }))
+      }
+
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      })
     }
-
-    const headers = new Headers(response.headers)
-    const cspHeader = this.buildCSPHeader()
-
-    if (cspHeader) {
-      const headerName = this.options.reportOnly
-        ? 'Content-Security-Policy-Report-Only'
-        : 'Content-Security-Policy'
-      headers.set(headerName, cspHeader)
+    finally {
+      if (nonce) {
+        this.nonces.delete(req.url)
+      }
     }
-
-    // Set up reporting endpoint if specified
-    if (this.options.reportTo) {
-      headers.set('Report-To', JSON.stringify({
-        group: this.options.reportTo,
-        max_age: 10886400,
-        endpoints: [{ url: this.options.reportUri || '/csp-report' }],
-      }))
-    }
-
-    // Clean up nonce after use
-    if (nonce) {
-      this.nonces.delete(req.url)
-    }
-
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers,
-    })
   }
 
   // Helper method to get nonce for templates

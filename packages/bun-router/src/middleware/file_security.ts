@@ -31,6 +31,9 @@ export default class FileSecurity {
       new Uint8Array([0x50, 0x4B, 0x05, 0x06]),
       new Uint8Array([0x50, 0x4B, 0x07, 0x08]),
     ],
+    'image/webp': [
+      new Uint8Array([0x52, 0x49, 0x46, 0x46]), // RIFF
+    ],
   }
 
   // Dangerous file extensions
@@ -43,6 +46,9 @@ export default class FileSecurity {
     '.scr',
     '.vbs',
     '.js',
+    '.mjs',
+    '.cjs',
+    '.ts',
     '.jar',
     '.app',
     '.deb',
@@ -52,6 +58,17 @@ export default class FileSecurity {
     '.ps1',
     '.msi',
     '.dll',
+    '.php',
+    '.phtml',
+    '.jsp',
+    '.asp',
+    '.aspx',
+    '.py',
+    '.rb',
+    '.html',
+    '.htm',
+    '.hta',
+    '.wasm',
   ]
 
   constructor(config: FileSecurityConfig = {}) {
@@ -73,18 +90,20 @@ export default class FileSecurity {
     }
 
     // Check for dangerous filename patterns (but don't reject if we're sanitizing)
+    const sanitizedName = this.sanitizeFilename(file.originalName)
     if (this.config.sanitizeFilenames) {
-      const sanitizedName = this.sanitizeFilename(file.originalName)
       // Only error if sanitization results in empty filename
       if (!sanitizedName || sanitizedName.length === 0) {
         errors.push('Filename is invalid or empty after sanitization')
       }
     }
 
-    // Check for executable files
+    // Check for executable files against BOTH original and post-sanitization names
+    // (prevents trailing-dot bypasses like "payload.exe.")
     if (this.config.preventExecutableUploads) {
-      const extension = this.getFileExtension(file.originalName).toLowerCase()
-      if (this.EXECUTABLE_EXTENSIONS.includes(extension)) {
+      const rawExtension = this.getFileExtension(file.originalName).toLowerCase()
+      const sanitizedExtension = this.getFileExtension(sanitizedName).toLowerCase()
+      if (this.EXECUTABLE_EXTENSIONS.includes(rawExtension) || this.EXECUTABLE_EXTENSIONS.includes(sanitizedExtension)) {
         errors.push('Executable files are not allowed')
       }
     }
@@ -112,13 +131,22 @@ export default class FileSecurity {
   }
 
   private validateFileSignature(file: UploadedFile): boolean {
-    const signatures = this.FILE_SIGNATURES[file.mimetype]
+    const normalizedMime = file.mimetype.split(';')[0].trim().toLowerCase()
+    const signatures = this.FILE_SIGNATURES[normalizedMime]
     if (!signatures) {
       // If we don't have signatures for this MIME type, allow it
       return true
     }
 
     const fileBuffer = new Uint8Array(file.buffer.slice(0, 16)) // Check first 16 bytes
+
+    if (normalizedMime === 'image/webp') {
+      // Must match RIFF....WEBP
+      if (fileBuffer.length < 12)
+        return false
+      return fileBuffer[0] === 0x52 && fileBuffer[1] === 0x49 && fileBuffer[2] === 0x46 && fileBuffer[3] === 0x46
+        && fileBuffer[8] === 0x57 && fileBuffer[9] === 0x45 && fileBuffer[10] === 0x42 && fileBuffer[11] === 0x50
+    }
 
     return signatures.some((signature) => {
       if (fileBuffer.length < signature.length)
@@ -133,10 +161,14 @@ export default class FileSecurity {
   }
 
   private sanitizeFilename(filename: string): string {
-    // Remove or replace dangerous characters
-    return filename
+    // Strip any directory components across POSIX and Windows separators first
+    const leaf = filename.replace(/\\/g, '/').split('/').pop() ?? ''
+
+    // Remove or replace ALL dangerous characters globally
+    return leaf
       // eslint-disable-next-line no-control-regex
-      .replace(/[<>:"/\\|?*\u0000-\u001F]/u, '_') // Replace dangerous chars with underscore
+      .replace(/[<>:"/\\|?*\u0000-\u001F\u007F]/gu, '_')
+      .replace(/\.\.+/g, '.') // Collapse consecutive dots
       .replace(/^\.+/, '') // Remove leading dots
       .replace(/\.+$/, '') // Remove trailing dots
       .replace(/\s+/g, '_') // Replace spaces with underscores
@@ -153,16 +185,16 @@ export default class FileSecurity {
     const buffer = new Uint8Array(file.buffer)
     const content = new TextDecoder('utf-8', { fatal: false }).decode(buffer)
 
-    // Check for common malware patterns (very basic)
+    // Stateless regexes (no /g flag with .test())
     const malwarePatterns = [
-      /eval\s*\(/gi,
-      /document\.write/gi,
-      /window\.location/gi,
-      /<script[^>]*>/gi,
-      /javascript:/gi,
-      /vbscript:/gi,
-      /onload\s*=/gi,
-      /onerror\s*=/gi,
+      /eval\s*\(/i,
+      /document\.write/i,
+      /window\.location/i,
+      /<script[^>]*>/i,
+      /javascript:/i,
+      /vbscript:/i,
+      /onload\s*=/i,
+      /onerror\s*=/i,
     ]
 
     return malwarePatterns.some(pattern => pattern.test(content))

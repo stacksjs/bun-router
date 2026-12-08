@@ -166,71 +166,71 @@ export default class Security {
   }
 
   private initializePatterns(): void {
-    // Suspicious request patterns
+    // Suspicious request patterns (stateless: NO /g flag with .test())
     this.suspiciousPatterns = [
-      /\.\.\//g, // Path traversal
-      /\.\.\\/g, // Windows path traversal
-      /%2e%2e%2f/gi, // URL encoded path traversal
-      /%2e%2e%5c/gi, // URL encoded Windows path traversal
-      /\/etc\/passwd/gi,
-      /\/proc\/self\/environ/gi,
-      /cmd\.exe/gi,
-      /powershell/gi,
-      /<script/gi,
-      /javascript:/gi,
-      /vbscript:/gi,
-      /onload=/gi,
-      /onerror=/gi,
+      /\.\.\//, // Path traversal
+      /\.\.\\/, // Windows path traversal
+      /%2e%2e%2f/i, // URL encoded path traversal
+      /%2e%2e%5c/i, // URL encoded Windows path traversal
+      /\/etc\/passwd/i,
+      /\/proc\/self\/environ/i,
+      /cmd\.exe/i,
+      /powershell/i,
+      /<script/i,
+      /javascript:/i,
+      /vbscript:/i,
+      /onload=/i,
+      /onerror=/i,
     ]
 
-    // SQL injection patterns
+    // SQL injection patterns (stateless, linear-time bounded patterns to avoid ReDoS)
     this.sqlInjectionPatterns = [
-      /(\bunion\b.+\bselect\b)|(\bselect\b.+\bunion\b)/gi,
-      /\b(select|insert|update|delete|drop|create|alter|exec|execute)\b.+\b(from|into|set|where|table|database|schema)\b/gi,
+      /\bunion\b[^]{0,120}\bselect\b/i,
+      /\b(select|insert|update|delete|drop|create|alter|exec|execute)\b[^]{0,120}\b(from|into|set|where|table|database|schema)\b/i,
       // eslint-disable-next-line quotes -- regex pattern needs both quote types
-      /(\bor\b|\band\b).+['"]\s*=\s*['"]|['"]\s*=\s*['"].+(\bor\b|\band\b)/gi,
-      /\b(sleep|benchmark|waitfor)\s*\(/gi,
-      /\b(information_schema|sys\.databases|sysobjects)\b/gi,
-      /('|(\\')).+(or|and)\s+(?:\S.*|[\t\v\f \xA0\u1680\u2000-\u200A\u202F\u205F\u3000\uFEFF])[=><]/gi,
-      /\b(concat|group_concat|load_file|into\s+outfile)\b/gi,
+      /\b(or|and)\b\s+(?:['"]?\w+['"]?\s*=\s*['"]?\w+['"]?|\d+\s*=\s*\d+)/i,
+      /\b(sleep|benchmark|waitfor)\s*\(/i,
+      /\b(information_schema|sys\.databases|sysobjects)\b/i,
+      /['"]\s*(?:or|and)\s+[^\s=<>]{1,40}\s*[=<>]/i,
+      /\b(concat|group_concat|load_file|into\s+outfile)\b/i,
     ]
 
-    // XSS patterns
+    // XSS patterns (stateless, no catastrophic backtracking)
     this.xssPatterns = [
-      /<script[^>]*>.*?<\/script>/gi,
-      /<iframe[^>]*>.*?<\/iframe>/gi,
-      /<object[^>]*>.*?<\/object>/gi,
-      /<embed[^>]*>/gi,
-      /<link[^>]*>/gi,
-      /<meta[^>]*>/gi,
-      /javascript:/gi,
-      /vbscript:/gi,
-      /on\w+\s*=/gi,
-      /<[^>]*\son\w+\s*=.*?>/gi,
-      /expression\s*\(/gi,
-      /url\s*\(\s*javascript:/gi,
+      /<script\b[^>]{0,200}>/i,
+      /<iframe\b[^>]{0,200}>/i,
+      /<object\b[^>]{0,200}>/i,
+      /<embed\b[^>]{0,200}>/i,
+      /<link\b[^>]{0,200}>/i,
+      /<meta\b[^>]{0,200}>/i,
+      /javascript:/i,
+      /vbscript:/i,
+      /\bon[a-z]{2,20}\s*=/i,
+      /expression\s*\(/i,
+      /url\s*\(\s*javascript:/i,
     ]
 
-    // Path traversal patterns
+    // Path traversal patterns (stateless)
     this.pathTraversalPatterns = [
-      /\.\.\//g,
-      /\.\.\\/g,
-      /%2e%2e%2f/gi,
-      /%2e%2e%5c/gi,
-      /\.\.%2f/gi,
-      /\.\.%5c/gi,
-      /%252e%252e%252f/gi,
-      /\.\/%2e%2e%2f/gi,
+      /\.\.\//,
+      /\.\.\\/,
+      /%2e%2e%2f/i,
+      /%2e%2e%5c/i,
+      /\.\.%2f/i,
+      /\.\.%5c/i,
+      /%252e%252e%252f/i,
+      /\.\/%2e%2e%2f/i,
     ]
 
-    // Command injection patterns
+    // Command injection patterns (stateless; avoids blocking legitimate HTTP header punctuation)
     this.commandInjectionPatterns = [
-      /[;&|`${}[\]]/g, // Removed parentheses to avoid false positives with user agents
-      /\b(cat|ls|pwd|id|whoami|uname|ps|netstat|ifconfig|ping|nslookup|dig|curl|wget)\s/gi,
-      /\b(cmd|powershell|bash|sh|zsh|fish)\s/gi,
-      /\b(exec|system|shell_exec|passthru|eval)\s*\(/gi,
-      /\$\{.*\}/g, // Template injection
-      /#\{.*\}/g, // Ruby template injection
+      /[|`]/,
+      /\$\([^)]{0,200}\)/,
+      /\b(cat|ls|pwd|id|whoami|uname|ps|netstat|ifconfig|ping|nslookup|dig|curl|wget)\s/i,
+      /\b(cmd|powershell|bash|sh|zsh|fish)\s/i,
+      /\b(exec|system|shell_exec|passthru|eval)\s*\(/i,
+      /\$\{[^}]{1,200}\}/, // Template injection
+      /#\{[^}]{1,200}\}/, // Ruby template injection
     ]
   }
 
@@ -408,8 +408,13 @@ export default class Security {
         }
       }
 
-      // Validate query parameters
+      // Validate query parameters (both keys and values)
       for (const [key, value] of url.searchParams.entries()) {
+        const keyValidation = this.validateInput(key)
+        if (!keyValidation.isValid) {
+          console.warn(`Security threat detected in query param name ${key}:`, keyValidation.threats)
+          return new Response(`Security threat detected: ${keyValidation.threats.join(', ')}`, { status: 400 })
+        }
         const validation = this.validateInput(value)
         if (!validation.isValid) {
           console.warn(`Security threat detected in query param ${key}:`, validation.threats)

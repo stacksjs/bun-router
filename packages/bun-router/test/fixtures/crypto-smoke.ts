@@ -29,7 +29,7 @@ switch (process.argv[3]) {
       const issued = await csrf.handle(request(), next)
       const cookie = issued.headers.get('set-cookie')!.split(';')[0]
       const token = cookie.slice(cookie.indexOf('=') + 1)
-      assert.match(token, /^[0-9a-f]{64}$/)
+      assert.match(token, /^[0-9a-f]{32}\.[0-9a-z]+\.[0-9a-f]{64}$/)
       tokens.add(token)
       const valid = await csrf.handle(request({ method: 'POST', headers: { cookie, 'X-CSRF-TOKEN': token } }), next)
       assert.equal(valid.status, 200)

@@ -1,7 +1,8 @@
 import type { EnhancedRequest, NextFunction } from '../types'
 import type { FileSecurityConfig } from './file_security'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { existsSync, mkdirSync } from 'node:fs'
+import { unlink, writeFile } from 'node:fs/promises'
+import { basename, extname, resolve, sep } from 'node:path'
 import { getNodeCrypto } from '../crypto'
 import FileSecurity from './file_security'
 
@@ -24,6 +25,7 @@ export interface FileUploadConfig extends FileSecurityConfig {
   preserveOriginalName?: boolean
   generateUniqueFilename?: boolean
   createDestination?: boolean
+  fieldName?: string | string[]
 }
 
 export interface FileUploadOptions extends FileUploadConfig {
@@ -31,7 +33,8 @@ export interface FileUploadOptions extends FileUploadConfig {
 }
 
 export default class FileUpload {
-  private config: Required<FileUploadConfig>
+  private config: Required<Omit<FileUploadConfig, 'fieldName'>> & { fieldName?: string | string[] }
+  private resolvedDestination: string
 
   private fileSecurity: FileSecurity
 
@@ -50,14 +53,20 @@ export default class FileUpload {
       sanitizeFilenames: config.sanitizeFilenames ?? true,
       preventExecutableUploads: config.preventExecutableUploads ?? true,
       maxFilenameLength: config.maxFilenameLength ?? 255,
+      fieldName: config.fieldName,
     }
 
+    this.resolvedDestination = resolve(this.config.destination)
     this.fileSecurity = new FileSecurity(config)
 
     // Create destination directory if it doesn't exist
-    if (this.config.createDestination && !existsSync(this.config.destination)) {
-      mkdirSync(this.config.destination, { recursive: true })
+    if (this.config.createDestination && !existsSync(this.resolvedDestination)) {
+      mkdirSync(this.resolvedDestination, { recursive: true })
     }
+  }
+
+  private async cleanupWrittenFiles(paths: string[]): Promise<void> {
+    await Promise.all(paths.map(p => unlink(p).catch(() => {})))
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
@@ -68,30 +77,52 @@ export default class FileUpload {
       return response || new Response('Not Found', { status: 404 })
     }
 
+    // Reject oversized multipart payloads before buffering when Content-Length is known
+    const contentLengthHeader = req.headers.get('content-length')
+    if (contentLengthHeader) {
+      const contentLength = Number.parseInt(contentLengthHeader, 10)
+      const maxTotalBytes = this.config.maxFileSize * this.config.maxFiles + 1024 * 1024
+      if (Number.isFinite(contentLength) && contentLength > maxTotalBytes) {
+        return this.createErrorResponse('Upload payload exceeds maximum allowed size', 413)
+      }
+    }
+
+    const uploadedFiles: UploadedFile[] = []
+    const writtenPaths: string[] = []
+    const fields: Record<string, any> = Object.create(null)
+    const allowedFields = this.config.fieldName
+      ? (Array.isArray(this.config.fieldName) ? this.config.fieldName : [this.config.fieldName])
+      : null
+
     try {
       const formData = await req.formData()
-      const uploadedFiles: UploadedFile[] = []
-      const fields: Record<string, any> = {}
 
       for (const [key, value] of (formData as any).entries()) {
         if (value instanceof File) {
+          if (allowedFields && !allowedFields.includes(key)) {
+            continue
+          }
+
           // Validate file count
           if (uploadedFiles.length >= this.config.maxFiles) {
+            await this.cleanupWrittenFiles(writtenPaths)
             return this.createErrorResponse(`Maximum ${this.config.maxFiles} files allowed`, 400)
           }
 
           // Validate file size
           if (value.size > this.config.maxFileSize) {
+            await this.cleanupWrittenFiles(writtenPaths)
             return this.createErrorResponse(
               `File ${value.name} exceeds maximum size of ${this.formatBytes(this.config.maxFileSize)}`,
               413,
             )
           }
 
-          // Validate MIME type
+          // Normalize MIME type (strip charset/parameters)
+          const baseType = value.type.split(';')[0].trim().toLowerCase()
           if (this.config.allowedMimeTypes.length > 0) {
-            const baseType = value.type.split(';')[0] // Remove charset info
             if (!this.config.allowedMimeTypes.includes(baseType)) {
+              await this.cleanupWrittenFiles(writtenPaths)
               return this.createErrorResponse(
                 `File type ${baseType} not allowed. Allowed types: ${this.config.allowedMimeTypes.join(', ')}`,
                 415,
@@ -99,20 +130,30 @@ export default class FileUpload {
             }
           }
 
-          // Validate file extension
-          const fileExtension = extname(value.name).toLowerCase()
+          // Generate safe filename and enforce destination containment
+          const filename = this.generateFilename(value.name)
+          if (!filename) {
+            await this.cleanupWrittenFiles(writtenPaths)
+            return this.createErrorResponse('Invalid filename', 400)
+          }
+
+          // Validate extension against sanitized filename
+          const fileExtension = extname(filename).toLowerCase()
           if (this.config.allowedExtensions.length > 0 && !this.config.allowedExtensions.includes(fileExtension)) {
+            await this.cleanupWrittenFiles(writtenPaths)
             return this.createErrorResponse(
               `File extension ${fileExtension} not allowed. Allowed extensions: ${this.config.allowedExtensions.join(', ')}`,
               415,
             )
           }
 
-          // Generate filename
-          const filename = this.generateFilename(value.name)
-          const filePath = join(this.config.destination, filename)
+          const filePath = resolve(this.resolvedDestination, filename)
+          if (!filePath.startsWith(this.resolvedDestination + sep)) {
+            await this.cleanupWrittenFiles(writtenPaths)
+            return this.createErrorResponse('Invalid destination path', 400)
+          }
 
-          // Convert file to buffer and save
+          // Convert file to buffer
           const buffer = await value.arrayBuffer()
 
           const uploadedFile: UploadedFile = {
@@ -121,25 +162,30 @@ export default class FileUpload {
             filename,
             path: filePath,
             size: value.size,
-            mimetype: value.type,
+            mimetype: baseType,
             buffer,
           }
 
           // Validate file security
           const securityCheck = this.fileSecurity.validateFile(uploadedFile)
           if (!securityCheck.isValid) {
+            await this.cleanupWrittenFiles(writtenPaths)
             return this.createErrorResponse(
               `Security validation failed: ${securityCheck.errors.join(', ')}`,
               400,
             )
           }
 
-          writeFileSync(filePath, new Uint8Array(buffer))
+          await writeFile(filePath, new Uint8Array(buffer))
+          writtenPaths.push(filePath)
           uploadedFiles.push(uploadedFile)
         }
         else {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            continue
+          }
           // Handle regular form fields
-          if (fields[key]) {
+          if (Object.hasOwn(fields, key)) {
             // Convert to array if multiple values
             if (Array.isArray(fields[key])) {
               fields[key].push(value)
@@ -153,42 +199,41 @@ export default class FileUpload {
           }
         }
       }
-
-      // Attach files and fields to request
-      Object.defineProperty(req, 'files', {
-        value: uploadedFiles,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      })
-
-      // Typed lookup by form field name. Mirrors Laravel's
-      // `$request->file('avatar')` ergonomics: returns the matching
-      // UploadedFile or null. See stacksjs/stacks#1856.
-      Object.defineProperty(req, 'file', {
-        value: (fieldName: string): UploadedFile | null =>
-          uploadedFiles.find(f => f.fieldName === fieldName) ?? null,
-        writable: true,
-        enumerable: false,
-        configurable: true,
-      })
-
-      Object.defineProperty(req, 'formBody', {
-        value: fields,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      })
-
-      const response = await next()
-      return response || new Response('Not Found', { status: 404 })
     }
     catch (error) {
+      await this.cleanupWrittenFiles(writtenPaths)
       return this.createErrorResponse(
         `File upload failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
         500,
       )
     }
+
+    // Attach files and fields to request
+    Object.defineProperty(req, 'files', {
+      value: uploadedFiles,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    })
+
+    Object.defineProperty(req, 'file', {
+      value: (fieldName: string): UploadedFile | null =>
+        uploadedFiles.find(f => f.fieldName === fieldName) ?? null,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    })
+
+    Object.defineProperty(req, 'formBody', {
+      value: fields,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    })
+
+    // Run downstream handler OUTSIDE upload try/catch so route errors propagate normally
+    const response = await next()
+    return response || new Response('Not Found', { status: 404 })
   }
 
   private generateFilename(originalName: string): string {
@@ -238,26 +283,32 @@ export function fileUpload(config: FileUploadConfig = {}): FileUpload {
 }
 
 // Specialized factory functions
-export function singleFileUpload(_fieldName: string, config: FileUploadConfig = {}): FileUpload {
-  return new FileUpload({ ...config, maxFiles: 1 })
+export function singleFileUpload(fieldName: string, config: FileUploadConfig = {}): FileUpload {
+  return new FileUpload({ ...config, fieldName, maxFiles: 1 })
 }
 
 export function multipleFileUpload(maxFiles: number = 10, config: FileUploadConfig = {}): FileUpload {
   return new FileUpload({ ...config, maxFiles })
 }
 
-export function imageUpload(config: FileUploadConfig = {}): FileUpload {
+export function imageUpload(config: FileUploadConfig & { allowSvg?: boolean } = {}): FileUpload {
+  const { allowSvg = false, ...rest } = config
+  const mimeTypes = [
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+  ]
+  const extensions = ['.jpg', '.jpeg', '.png', '.gif', '.webp']
+  if (allowSvg) {
+    mimeTypes.push('image/svg+xml')
+    extensions.push('.svg')
+  }
   return new FileUpload({
-    ...config,
-    allowedMimeTypes: [
-      'image/jpeg',
-      'image/jpg',
-      'image/png',
-      'image/gif',
-      'image/webp',
-      'image/svg+xml',
-    ],
-    allowedExtensions: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'],
+    ...rest,
+    allowedMimeTypes: rest.allowedMimeTypes ?? mimeTypes,
+    allowedExtensions: rest.allowedExtensions ?? extensions,
   })
 }
 

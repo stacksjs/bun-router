@@ -32,12 +32,15 @@ describe('Middleware', () => {
     // The CORS policy is process-wide config; a test that sets one restores
     // it, or every later preflight in the run answers with this one.
     let originalCors: unknown
+    let originalSecurity: unknown
     beforeEach(() => {
       originalCors = (config.server as any)?.cors
+      originalSecurity = (config.server as any)?.security
     })
     afterEach(() => {
       if (config.server) {
         ;(config.server as any).cors = originalCors
+        ;(config.server as any).security = originalSecurity
       }
     })
 
@@ -215,7 +218,12 @@ describe('Middleware', () => {
         getAll: jest.fn().mockReturnValue({}),
       }
 
-      await sessionMiddleware.handle(req as unknown as EnhancedRequest, nextMock)
+      const sessionNext = jest.fn(async () => {
+        ;(req.session as any)?.set('initialized', true)
+        return new Response('OK')
+      })
+
+      await sessionMiddleware.handle(req as unknown as EnhancedRequest, sessionNext)
 
       // Should create a new session
       expect(req.session).toBeDefined()
@@ -223,7 +231,7 @@ describe('Middleware', () => {
       expect(req._cookiesToSet).toBeDefined()
       expect(req._cookiesToSet).toHaveLength(1)
       expect(req._cookiesToSet![0].name).toBe('session')
-      expect(nextMock).toHaveBeenCalled()
+      expect(sessionNext).toHaveBeenCalled()
     })
   })
 })

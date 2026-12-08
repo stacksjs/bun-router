@@ -121,21 +121,36 @@ export default class Helmet {
     // Content Security Policy
     if (this.options.contentSecurityPolicy) {
       const csp = this.options.contentSecurityPolicy
-      if (typeof csp === 'object' && csp.directives) {
-        const directives = Object.entries(csp.directives)
-          .map(([key, values]) => `${key} ${values.join(' ')}`)
-          .join('; ')
+      const defaultCspDirectives: Record<string, string[]> = {
+        'default-src': ['\'self\''],
+        'script-src': ['\'self\''],
+        'style-src': ['\'self\''],
+        'img-src': ['\'self\'', 'data:', 'https:'],
+        'object-src': ['\'none\''],
+        'frame-ancestors': ['\'none\''],
+        'base-uri': ['\'self\''],
+      }
+      const directiveMap = typeof csp === 'object' && csp.directives ? csp.directives : defaultCspDirectives
+      const parts = Object.entries(directiveMap)
+        .map(([key, values]) => `${key} ${values.join(' ')}`)
+      if (typeof csp === 'object' && csp.upgradeInsecureRequests) {
+        parts.push('upgrade-insecure-requests')
+      }
+      if (typeof csp === 'object' && csp.blockAllMixedContent) {
+        parts.push('block-all-mixed-content')
+      }
 
-        const headerName = csp.reportOnly ? 'Content-Security-Policy-Report-Only' : 'Content-Security-Policy'
-        headers.set(headerName, directives)
+      const headerName = typeof csp === 'object' && csp.reportOnly
+        ? 'Content-Security-Policy-Report-Only'
+        : 'Content-Security-Policy'
+      headers.set(headerName, parts.join('; '))
 
-        if (csp.reportUri) {
-          headers.set('Report-To', JSON.stringify({
-            group: 'csp-endpoint',
-            max_age: 10886400,
-            endpoints: [{ url: csp.reportUri }],
-          }))
-        }
+      if (typeof csp === 'object' && csp.reportUri) {
+        headers.set('Report-To', JSON.stringify({
+          group: 'csp-endpoint',
+          max_age: 10886400,
+          endpoints: [{ url: csp.reportUri }],
+        }))
       }
     }
 
@@ -174,11 +189,14 @@ export default class Helmet {
         const parts = []
         if (expectCt.enforce)
           parts.push('enforce')
-        if (expectCt.maxAge)
+        if (expectCt.maxAge !== undefined)
           parts.push(`max-age=${expectCt.maxAge}`)
         if (expectCt.reportUri)
           parts.push(`report-uri="${expectCt.reportUri}"`)
         headers.set('Expect-CT', parts.join(', '))
+      }
+      else {
+        headers.set('Expect-CT', 'max-age=86400')
       }
     }
 
@@ -192,6 +210,9 @@ export default class Helmet {
           : action.toUpperCase()
         headers.set('X-Frame-Options', value)
       }
+      else {
+        headers.set('X-Frame-Options', 'DENY')
+      }
     }
 
     // Hide X-Powered-By
@@ -203,12 +224,15 @@ export default class Helmet {
     if (this.options.hsts) {
       const hsts = this.options.hsts
       if (typeof hsts === 'object') {
-        const parts = [`max-age=${hsts.maxAge || 31536000}`]
+        const parts = [`max-age=${hsts.maxAge ?? 31536000}`]
         if (hsts.includeSubDomains)
           parts.push('includeSubDomains')
         if (hsts.preload)
           parts.push('preload')
         headers.set('Strict-Transport-Security', parts.join('; '))
+      }
+      else {
+        headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
       }
     }
 
