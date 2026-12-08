@@ -4,8 +4,12 @@
  * Advanced TypeScript utilities for inferring route parameter types from URL patterns
  */
 
-/** Strip an inline constraint from a brace parameter: `id:[0-9]+` → `id` */
-type StripInlineConstraint<T extends string> = T extends `${infer Name}:${string}` ? Name : T
+/** Parse a brace parameter token: split inline constraint `:` BEFORE checking optional `?`
+ * so non-greedy regexes like `{id:[a-z]+?}` stay required while `{id?}` and `{id?:[0-9]+}` are optional. */
+type ParseBraceParamToken<Param extends string> =
+  Param extends `${infer Name}:${string}`
+    ? (Name extends `${infer Clean}?` ? { [K in Clean]?: string } : { [K in Name]: string })
+    : (Param extends `${infer Clean}?` ? { [K in Clean]?: string } : { [K in Param]: string })
 
 // Base types for route parameter extraction.
 //
@@ -15,18 +19,18 @@ type StripInlineConstraint<T extends string> = T extends `${infer Name}:${string
 // backward compatibility with code written against the colon syntax.
 export type ExtractRouteParams<T extends string> =
   T extends `${string}{${infer Param}}${infer Rest}`
-    ? (Param extends `${infer Inner}?`
-        ? { [K in StripInlineConstraint<Inner>]?: string }
-        : { [K in StripInlineConstraint<Param>]: string }) & ExtractRouteParams<Rest>
-    : T extends `${infer _Start}:${infer Param}/${infer Rest}`
-      ? { [K in Param]: string } & ExtractRouteParams<`/${Rest}`>
-      : T extends `${infer _Start}:${infer Param}?${infer Rest}`
-        ? { [K in Param]?: string } & ExtractRouteParams<Rest>
-        : T extends `${infer _Start}:${infer Param}`
-          ? { [K in Param]: string }
-          : T extends `${infer _Start}*${infer Rest}`
-            ? { '*': string } & ExtractRouteParams<Rest>
-            : Record<string, never>
+    ? ParseBraceParamToken<Param> & ExtractRouteParams<Rest>
+    : T extends `${string}/:${infer ColonSeg}/${infer Rest}`
+      ? (ColonSeg extends `${infer Inner}?`
+          ? { [K in Inner]?: string }
+          : { [K in ColonSeg]: string }) & ExtractRouteParams<`/${Rest}`>
+      : T extends `${string}/:${infer ColonSeg}`
+        ? (ColonSeg extends `${infer Inner}?`
+            ? { [K in Inner]?: string }
+            : { [K in ColonSeg]: string })
+        : T extends `${string}*${string}`
+          ? { wildcard: string }
+          : object
 
 // Advanced parameter extraction with type constraints
 // Supports canonical brace syntax (`{id}`, `{id?}`, `{id:regex}`, `{id<number>}`, `{id<number>?}`),
@@ -37,20 +41,20 @@ export type ExtractTypedParams<T extends string> =
         ? { [K in Name]?: ParseParamType<Type> }
         : Param extends `${infer Name}<${infer Type}>`
           ? { [K in Name]: ParseParamType<Type> }
-          : Param extends `${infer Inner}?`
-            ? { [K in StripInlineConstraint<Inner>]?: string }
-            : { [K in StripInlineConstraint<Param>]: string }) & ExtractTypedParams<Rest>
-    : T extends `${infer _Start}:${infer Param}<${infer Type}>${infer Rest}`
+          : ParseBraceParamToken<Param>) & ExtractTypedParams<Rest>
+    : T extends `${string}/:${infer Param}<${infer Type}>${infer Rest}`
       ? { [K in Param]: ParseParamType<Type> } & ExtractTypedParams<Rest>
-      : T extends `${infer _Start}:${infer Param}/${infer Rest}`
-        ? { [K in Param]: string } & ExtractTypedParams<`/${Rest}`>
-        : T extends `${infer _Start}:${infer Param}?${infer Rest}`
-          ? { [K in Param]?: string } & ExtractTypedParams<Rest>
-          : T extends `${infer _Start}:${infer Param}`
-            ? { [K in Param]: string }
-            : T extends `${infer _Start}*${infer Rest}`
-              ? { '*': string } & ExtractTypedParams<Rest>
-              : Record<string, never>
+      : T extends `${string}/:${infer ColonSeg}/${infer Rest}`
+        ? (ColonSeg extends `${infer Inner}?`
+            ? { [K in Inner]?: string }
+            : { [K in ColonSeg]: string }) & ExtractTypedParams<`/${Rest}`>
+        : T extends `${string}/:${infer ColonSeg}`
+          ? (ColonSeg extends `${infer Inner}?`
+              ? { [K in Inner]?: string }
+              : { [K in ColonSeg]: string })
+          : T extends `${string}*${string}`
+            ? { wildcard: string }
+            : object
 
 // Type parsing for parameter constraints
 export type ParseParamType<T extends string> =
@@ -240,16 +244,16 @@ export interface RouteGroup<TPrefix extends string = '', TContext = Record<strin
   routes: TypedRoute<any, any, any, TContext>[]
 }
 
-// Middleware type (forward declaration — the canonical definition lives in
-// middleware-types.ts; this one mirrors its exact generic parameter order
-// and narrow defaults so the two cannot drift apart silently)
+// Middleware type (forward declaration — mirrors middleware-types.ts including
+// the structural `__context` phantom brand so `TContext` is never erased)
 export interface TypedMiddleware<
   TRequest = Request,
   TResponse = Response,
-  _TContext = Record<string, never>,
+  TContext = Record<string, never>,
   TNext = () => Promise<TResponse>,
 > {
   (request: TRequest, next: TNext): Promise<TResponse> | TResponse
+  readonly __context?: () => TContext
 }
 
 // Route builder helper types

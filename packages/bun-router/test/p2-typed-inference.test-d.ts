@@ -68,7 +68,7 @@ type _CheckInvoiceOutput = Expect<Equal<InvoiceOutput, { invoiceId: string }>>
 // ExtractTypedParams supports brace syntax
 type _CheckBraceTyped = Expect<Equal<
   ExtractTypedParams<'/users/{id<number>}/posts/{slug?}'>,
-  { id: number } & { slug?: string } & Record<string, never>
+  { id: number } & { slug?: string } & object
 >>
 
 export async function p2TypedChecks(): Promise<void> {

@@ -230,19 +230,27 @@ export interface TraceAttributes {
 }
 
 /**
- * Trace span interface
+ * Trace span interface (compatible with both OpenTelemetry-style and RequestTracer spans)
  */
 export interface TraceSpan {
-  name: string
+  name?: string
+  operationName?: string
   traceId: string
   spanId: string
   parentSpanId?: string
   startTime: number
   endTime?: number
   duration?: number
-  status: 'OK' | 'ERROR' | 'UNSET'
-  attributes: TraceAttributes
+  status: 'OK' | 'ERROR' | 'UNSET' | 'ok' | 'error' | 'timeout'
+  attributes?: TraceAttributes
+  tags?: Record<string, unknown>
   events?: TraceEvent[]
+  logs?: Array<{
+    timestamp: number
+    level: 'debug' | 'info' | 'warn' | 'error'
+    message: string
+    fields?: Record<string, unknown>
+  }>
 }
 
 /**
@@ -530,10 +538,10 @@ export interface CacheStats {
 // ============================================================================
 
 /**
- * JWT Header - replaces `header?: Record<string, any>`
+ * JWT Header (forbids insecure `'none'` algorithm)
  */
 export interface JwtHeader {
-  alg: 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512' | 'PS256' | 'PS384' | 'PS512' | 'none'
+  alg: 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512' | 'PS256' | 'PS384' | 'PS512'
   typ: 'JWT'
   kid?: string
   x5u?: string
@@ -541,11 +549,11 @@ export interface JwtHeader {
   x5t?: string
   cty?: string
   crit?: string[]
-  [key: string]: string | string[] | undefined
+  [key: string]: unknown
 }
 
 /**
- * JWT Payload - replaces index signature with `any`
+ * JWT Payload (supports standard registered claims plus arbitrary JSON custom claims)
  */
 export interface JwtPayload {
   iss?: string
@@ -555,7 +563,7 @@ export interface JwtPayload {
   nbf?: number
   iat?: number
   jti?: string
-  [key: string]: string | number | boolean | string[] | undefined
+  [key: string]: unknown
 }
 
 // ============================================================================

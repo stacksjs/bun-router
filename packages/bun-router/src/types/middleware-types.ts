@@ -10,16 +10,19 @@ import type { RouteHandler, TypedRequest } from './route-inference'
 // the narrowest types that hold for every middleware (`Request` in,
 // `Response` out via an async `next`) — `any` defaults let unconstrained
 // middleware slip through composition unchecked.
+// `readonly __context?: () => TContext` structurally anchors `TContext` so
+// TypeScript does not erase it during assignability checks or `infer`.
 export interface TypedMiddleware<
   TInput = Request,
   TOutput = Response,
-  _TContext = Record<string, never>,
+  TContext = Record<string, never>,
   TNext = () => Promise<TOutput>,
 > {
   (
     request: TInput,
     next: TNext
   ): Promise<TOutput> | TOutput
+  readonly __context?: () => TContext
 }
 
 // Middleware context augmentation
@@ -28,7 +31,7 @@ export type AugmentContext<TBase, TAddition> = TBase & TAddition
 // Request augmentation through middleware
 export type AugmentRequest<TRequest, TAugmentation> = TRequest & TAugmentation
 
-// Middleware chain type inference
+// Middleware chain type inference (supports arbitrarily long middleware tuples)
 export type MiddlewareChain<T extends readonly any[]> = T extends readonly [
   infer First,
   ...infer Rest,
@@ -36,8 +39,8 @@ export type MiddlewareChain<T extends readonly any[]> = T extends readonly [
   ? First extends TypedMiddleware<infer Input, infer Output, infer Context, any>
     ? Rest extends readonly []
       ? TypedMiddleware<Input, Output, Context, any>
-      : Rest extends readonly TypedMiddleware<Output, any, any, any>[]
-        ? MiddlewareChain<Rest> extends TypedMiddleware<Output, infer FinalOutput, infer RestContext, any>
+      : Rest extends readonly TypedMiddleware<any, any, any, any>[]
+        ? MiddlewareChain<Rest> extends TypedMiddleware<any, infer FinalOutput, infer RestContext, any>
           ? TypedMiddleware<Input, FinalOutput, Context & RestContext, any>
           : never
         : never
@@ -48,8 +51,8 @@ export type MiddlewareChain<T extends readonly any[]> = T extends readonly [
 export type ComposeMiddleware<
   TFirst extends TypedMiddleware<any, any, any, any>,
   TSecond extends TypedMiddleware<any, any, any, any>,
-> = TFirst extends TypedMiddleware<infer Input1, infer Output1, infer Context1, any>
-  ? TSecond extends TypedMiddleware<Output1, infer Output2, infer Context2, any>
+> = TFirst extends TypedMiddleware<infer Input1, any, infer Context1, any>
+  ? TSecond extends TypedMiddleware<any, infer Output2, infer Context2, any>
     ? TypedMiddleware<Input1, Output2, Context1 & Context2, any>
     : never
   : never
@@ -67,7 +70,7 @@ export interface UnauthenticatedRequest {
 
 export type AuthMiddleware<TUser = any> = TypedMiddleware<
   Request,
-  Request & AuthenticatedRequest<TUser>,
+  Response,
   { auth: { user: TUser } },
   any
 >
@@ -80,7 +83,7 @@ export interface AuthorizedRequest<TPermissions extends string = string> {
 
 export type AuthzMiddleware<TPermissions extends string = string> = TypedMiddleware<
   Request & AuthenticatedRequest,
-  Request & AuthenticatedRequest & AuthorizedRequest<TPermissions>,
+  Response,
   { authz: { permissions: TPermissions[] } },
   any
 >
@@ -94,7 +97,7 @@ export interface ValidatedRequest<TParams = any, TQuery = any, TBody = any> {
 
 export type ValidationMiddleware<TParams = any, TQuery = any, TBody = any> = TypedMiddleware<
   Request,
-  Request & ValidatedRequest<TParams, TQuery, TBody>,
+  Response,
   { validation: { params: TParams, query: TQuery, body: TBody } },
   any
 >
@@ -110,7 +113,7 @@ export interface RateLimitedRequest {
 
 export type RateLimitMiddleware = TypedMiddleware<
   Request,
-  Request & RateLimitedRequest,
+  Response,
   { rateLimit: RateLimitedRequest['rateLimit'] },
   any
 >
@@ -126,7 +129,7 @@ export interface CachedRequest {
 
 export type CacheMiddleware = TypedMiddleware<
   Request,
-  Request & CachedRequest,
+  Response,
   { cache: CachedRequest['cache'] },
   any
 >
@@ -144,7 +147,7 @@ export interface LoggedRequest {
 
 export type LoggingMiddleware = TypedMiddleware<
   Request,
-  Request & LoggedRequest,
+  Response,
   { logging: { requestId: string, logger: LoggedRequest['logger'] } },
   any
 >
@@ -161,7 +164,7 @@ export interface CORSRequest {
 
 export type CORSMiddleware = TypedMiddleware<
   Request,
-  Request & CORSRequest,
+  Response,
   { cors: CORSRequest['cors'] },
   any
 >
@@ -174,7 +177,7 @@ export interface FileUploadRequest<TFiles extends Record<string, any> = Record<s
 
 export type FileUploadMiddleware<TFiles extends Record<string, any> = Record<string, File>> = TypedMiddleware<
   Request,
-  Request & FileUploadRequest<TFiles>,
+  Response,
   { upload: { files: TFiles } },
   any
 >
@@ -191,7 +194,7 @@ export interface SessionRequest<TSession = any> {
 
 export type SessionMiddleware<TSession = any> = TypedMiddleware<
   Request,
-  Request & SessionRequest<TSession>,
+  Response,
   { session: SessionRequest<TSession>['session'] },
   any
 >
@@ -321,13 +324,19 @@ export interface MiddlewareHooks<TContext = object> {
   onError?: (context: MiddlewareExecutionContext<TContext>, error: Error) => Promise<Response> | Response
 }
 
-// Async middleware types
-export type AsyncMiddleware<
-  TInput = any,
-  TOutput = TInput,
-  TContext = object,
-  TNext = any,
-> = TypedMiddleware<TInput, Promise<TOutput>, TContext, TNext>
+// Async middleware types (returns Promise<TOutput> directly without double-wrapping Promise<Promise<TOutput>>)
+export interface AsyncMiddleware<
+  TInput = Request,
+  TOutput = Response,
+  TContext = Record<string, never>,
+  TNext = () => Promise<TOutput>,
+> {
+  (
+    request: TInput,
+    next: TNext
+  ): Promise<TOutput>
+  readonly __context?: () => TContext
+}
 
 // Middleware metadata
 export interface MiddlewareMetadata {
@@ -371,7 +380,7 @@ export type Compose<T extends readonly TypedMiddleware<any, any, any, any>[]> =
       ? Rest extends readonly TypedMiddleware<any, any, any, any>[]
         ? Rest extends readonly []
           ? TypedMiddleware<Input, Output, Context, any>
-          : Compose<Rest> extends TypedMiddleware<Output, infer FinalOutput, infer RestContext, any>
+          : Compose<Rest> extends TypedMiddleware<any, infer FinalOutput, infer RestContext, any>
             ? TypedMiddleware<Input, FinalOutput, Context & RestContext, any>
             : never
         : never

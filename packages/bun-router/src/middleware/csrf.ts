@@ -136,9 +136,12 @@ export default class Csrf {
     }
 
     // For unsafe methods, verify the CSRF token from headers, jsonBody, or formBody
+    const jsonObj = req.jsonBody && typeof req.jsonBody === 'object' && !Array.isArray(req.jsonBody)
+      ? req.jsonBody as Record<string, unknown>
+      : null
     const rawToken = req.headers.get('X-CSRF-TOKEN')
-      || req.jsonBody?.csrf_token
-      || req.jsonBody?._token
+      || jsonObj?.csrf_token
+      || jsonObj?._token
       || req.formBody?.csrf_token
       || req.formBody?._token
       || null

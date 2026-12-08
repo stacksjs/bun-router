@@ -5,6 +5,54 @@ import { mock } from 'bun:test'
 import process from 'node:process'
 import { createMockRequest } from './test-request'
 
+function computeTimingStats(times: number[]): {
+  totalTime: number
+  averageTime: number
+  minTime: number
+  maxTime: number
+  p50: number
+  p95: number
+  p99: number
+} {
+  if (times.length === 0) {
+    return { totalTime: 0, averageTime: 0, minTime: 0, maxTime: 0, p50: 0, p95: 0, p99: 0 }
+  }
+
+  let totalTime = 0
+  let minTime = Infinity
+  let maxTime = -Infinity
+  for (let i = 0; i < times.length; i++) {
+    const t = times[i]
+    totalTime += t
+    if (t < minTime)
+      minTime = t
+    if (t > maxTime)
+      maxTime = t
+  }
+
+  const sorted = [...times].sort((a, b) => a - b)
+  const pct = (p: number): number => sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p))]
+
+  return {
+    totalTime,
+    averageTime: totalTime / times.length,
+    minTime,
+    maxTime,
+    p50: pct(0.5),
+    p95: pct(0.95),
+    p99: pct(0.99),
+  }
+}
+
+function triggerGarbageCollection(): void {
+  if (typeof Bun !== 'undefined' && typeof Bun.gc === 'function') {
+    Bun.gc(true)
+  }
+  else if (typeof globalThis.gc === 'function') {
+    globalThis.gc()
+  }
+}
+
 /** Route handler benchmark result */
 export interface RouteHandlerBenchmarkResult {
   averageTime: number
@@ -12,6 +60,9 @@ export interface RouteHandlerBenchmarkResult {
   maxTime: number
   totalTime: number
   throughput: number
+  p50: number
+  p95: number
+  p99: number
 }
 
 /** Middleware benchmark result */
@@ -20,6 +71,9 @@ export interface MiddlewareBenchmarkResult {
   minTime: number
   maxTime: number
   totalTime: number
+  p50: number
+  p95: number
+  p99: number
 }
 
 /** JSON serialization benchmark result */
@@ -29,6 +83,9 @@ export interface JsonBenchmarkResult {
   maxTime: number
   totalTime: number
   dataSize: number
+  p50: number
+  p95: number
+  p99: number
 }
 
 /** URL parsing benchmark result */
@@ -164,14 +221,25 @@ export class PerformanceTester {
       return { averageHeapUsed: 0, maxHeapUsed: 0, averageRSS: 0, maxRSS: 0 }
     }
 
-    const heapUsed = this.metrics.map(m => m.memoryUsage.heapUsed)
-    const rss = this.metrics.map(m => m.memoryUsage.rss)
+    let heapSum = 0
+    let maxHeap = -Infinity
+    let rssSum = 0
+    let maxRss = -Infinity
+    for (let i = 0; i < this.metrics.length; i++) {
+      const m = this.metrics[i].memoryUsage
+      heapSum += m.heapUsed
+      if (m.heapUsed > maxHeap)
+        maxHeap = m.heapUsed
+      rssSum += m.rss
+      if (m.rss > maxRss)
+        maxRss = m.rss
+    }
 
     return {
-      averageHeapUsed: heapUsed.reduce((sum, val) => sum + val, 0) / heapUsed.length,
-      maxHeapUsed: Math.max(...heapUsed),
-      averageRSS: rss.reduce((sum, val) => sum + val, 0) / rss.length,
-      maxRSS: Math.max(...rss),
+      averageHeapUsed: heapSum / this.metrics.length,
+      maxHeapUsed: maxHeap,
+      averageRSS: rssSum / this.metrics.length,
+      maxRSS: maxRss,
     }
   }
 
@@ -210,6 +278,11 @@ export class LoadTester {
       successfulRequests: number
       failedRequests: number
       averageResponseTime: number
+      minResponseTime: number
+      maxResponseTime: number
+      p50: number
+      p95: number
+      p99: number
       requestsPerSecond: number
       errors: Array<{ error: string, count: number }>
     }> {
@@ -218,6 +291,11 @@ export class LoadTester {
       successfulRequests: 0,
       failedRequests: 0,
       averageResponseTime: 0,
+      minResponseTime: 0,
+      maxResponseTime: 0,
+      p50: 0,
+      p95: 0,
+      p99: 0,
       requestsPerSecond: 0,
       errors: [] as Array<{ error: string, count: number }>,
     }
@@ -225,19 +303,32 @@ export class LoadTester {
     const responseTimes: number[] = []
     const errorCounts = new Map<string, number>()
     const startTime = Date.now()
+    const deadline = this.config.duration > 0 ? startTime + this.config.duration : Infinity
 
-    const totalRequests = this.config.maxRequests
+    const plannedRequests = this.config.maxRequests
       || Math.max(1, Math.floor((this.config.duration / 1000) * (this.config.requestsPerSecond || this.config.concurrency)))
     const maxConcurrency = Math.max(1, this.config.concurrency || 1)
 
     const inFlight = new Set<Promise<void>>()
 
-    for (let i = 0; i < totalRequests; i++) {
+    for (let i = 0; i < plannedRequests; i++) {
+      // Enforce duration budget once at least one request has been issued (unless maxRequests was explicitly set with duration <= 0)
+      if (i > 0 && Date.now() >= deadline) {
+        break
+      }
+
       let trackedPromise: Promise<void>
       trackedPromise = this.makeRequest(path, method, requestOptions)
-        .then((responseTime) => {
-          responseTimes.push(responseTime)
-          results.successfulRequests++
+        .then(({ elapsedMs, ok, status }) => {
+          responseTimes.push(elapsedMs)
+          if (ok) {
+            results.successfulRequests++
+          }
+          else {
+            const errMsg = `HTTP ${status}`
+            errorCounts.set(errMsg, (errorCounts.get(errMsg) || 0) + 1)
+            results.failedRequests++
+          }
         })
         .catch((error) => {
           const errorMessage = error instanceof Error ? error.message : 'Unknown error'
@@ -267,12 +358,16 @@ export class LoadTester {
 
     const endTime = Date.now()
     const totalTime = Math.max((endTime - startTime) / 1000, 0.001)
+    const stats = computeTimingStats(responseTimes)
 
-    results.totalRequests = totalRequests
-    results.averageResponseTime = responseTimes.length > 0
-      ? responseTimes.reduce((sum, time) => sum + time, 0) / responseTimes.length
-      : 0
-    results.requestsPerSecond = totalRequests / totalTime
+    results.totalRequests = results.successfulRequests + results.failedRequests
+    results.averageResponseTime = stats.averageTime
+    results.minResponseTime = stats.minTime
+    results.maxResponseTime = stats.maxTime
+    results.p50 = stats.p50
+    results.p95 = stats.p95
+    results.p99 = stats.p99
+    results.requestsPerSecond = results.totalRequests / totalTime
     results.errors = Array.from(errorCounts.entries()).map(([error, count]) => ({ error, count }))
 
     return results
@@ -282,17 +377,14 @@ export class LoadTester {
     path: string,
     method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     options: any,
-  ): Promise<number> {
+  ): Promise<{ elapsedMs: number, ok: boolean, status: number }> {
     const startTime = performance.now()
-
-    try {
-      await this.client.request(method, path, options)
-      const endTime = performance.now()
-      return endTime - startTime
-    }
-    catch (error) {
-      const _endTime = performance.now()
-      throw error
+    const response = await this.client.request(method, path, options)
+    const endTime = performance.now()
+    return {
+      elapsedMs: endTime - startTime,
+      ok: response.ok,
+      status: response.status,
     }
   }
 }
@@ -304,6 +396,9 @@ export interface RouteMatchingBenchmarkResult {
   maxTime: number
   totalTime: number
   matchRate: number
+  p50: number
+  p95: number
+  p99: number
 }
 
 /**
@@ -316,66 +411,50 @@ export const benchmarkTests: {
   routeMatching: (routes: Array<{ path: string, handler: any }>, testPaths: string[], iterations?: number) => Promise<RouteMatchingBenchmarkResult>
 } = {
   /**
-   * Benchmark route handler performance
+   * Benchmark route handler performance (creates a fresh Request per iteration so body/state is never stale)
    */
   routeHandler: async (
     handler: (req: EnhancedRequest) => Promise<Response>,
     iterations: number = 1000,
   ): Promise<RouteHandlerBenchmarkResult> => {
     const times: number[] = []
-    const request = createMockRequest()
 
     for (let i = 0; i < iterations; i++) {
+      const request = createMockRequest()
       const start = performance.now()
       await handler(request)
       const end = performance.now()
       times.push(end - start)
     }
 
-    const totalTime = times.reduce((sum, time) => sum + time, 0)
-    const averageTime = totalTime / iterations
-    const minTime = Math.min(...times)
-    const maxTime = Math.max(...times)
-    const throughput = (iterations / totalTime) * 1000 // requests per second
+    const stats = computeTimingStats(times)
+    const throughput = stats.totalTime > 0 ? (iterations / stats.totalTime) * 1000 : 0
 
     return {
-      averageTime,
-      minTime,
-      maxTime,
-      totalTime,
+      ...stats,
       throughput,
     }
   },
 
   /**
-   * Benchmark middleware performance
+   * Benchmark middleware performance (creates a fresh Request per iteration)
    */
   middleware: async (
     middleware: (req: EnhancedRequest, next: () => Promise<Response | null>) => Promise<Response | null>,
     iterations: number = 1000,
   ): Promise<MiddlewareBenchmarkResult> => {
     const times: number[] = []
-    const request = createMockRequest()
     const next = mock(async () => new Response('OK'))
 
     for (let i = 0; i < iterations; i++) {
+      const request = createMockRequest()
       const start = performance.now()
       await middleware(request, next)
       const end = performance.now()
       times.push(end - start)
     }
 
-    const totalTime = times.reduce((sum, time) => sum + time, 0)
-    const averageTime = totalTime / iterations
-    const minTime = Math.min(...times)
-    const maxTime = Math.max(...times)
-
-    return {
-      averageTime,
-      minTime,
-      maxTime,
-      totalTime,
-    }
+    return computeTimingStats(times)
   },
 
   /**
@@ -394,23 +473,17 @@ export const benchmarkTests: {
       times.push(end - start)
     }
 
-    const totalTime = times.reduce((sum, time) => sum + time, 0)
-    const averageTime = totalTime / iterations
-    const minTime = Math.min(...times)
-    const maxTime = Math.max(...times)
+    const stats = computeTimingStats(times)
     const dataSize = JSON.stringify(data).length
 
     return {
-      averageTime,
-      minTime,
-      maxTime,
-      totalTime,
+      ...stats,
       dataSize,
     }
   },
 
   /**
-   * Benchmark route matching
+   * Benchmark route matching (pre-compiles escaped route regexes outside the hot loop)
    */
   routeMatching: async (
     routes: Array<{ path: string, handler: any }>,
@@ -420,17 +493,20 @@ export const benchmarkTests: {
     const times: number[] = []
     let matches = 0
 
+    // Pre-compile escaped route matchers outside the hot loop
+    const compiled = routes.map((route) => {
+      const escaped = route.path
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\\\{[^}]+\\\}/g, '[^/]+')
+        .replace(/:[A-Za-z_]\w*/g, '[^/]+')
+      return { route, regex: new RegExp(`^${escaped}$`) }
+    })
+
     for (let i = 0; i < iterations; i++) {
       const testPath = testPaths[i % testPaths.length]
       const start = performance.now()
 
-      // Simple route matching simulation
-      const match = routes.find((route) => {
-        const pattern = route.path.replace(/:\w+/g, '[^/]+')
-        const regex = new RegExp(`^${pattern}$`)
-        return regex.test(testPath)
-      })
-
+      const match = compiled.find(entry => entry.regex.test(testPath))
       if (match)
         matches++
 
@@ -438,17 +514,11 @@ export const benchmarkTests: {
       times.push(end - start)
     }
 
-    const totalTime = times.reduce((sum, time) => sum + time, 0)
-    const averageTime = totalTime / iterations
-    const minTime = Math.min(...times)
-    const maxTime = Math.max(...times)
-    const matchRate = matches / iterations
+    const stats = computeTimingStats(times)
+    const matchRate = iterations > 0 ? matches / iterations : 0
 
     return {
-      averageTime,
-      minTime,
-      maxTime,
-      totalTime,
+      ...stats,
       matchRate,
     }
   },
@@ -462,7 +532,7 @@ export const memoryTests: {
   testRouteHandlerMemoryLeaks: (handler: (req: EnhancedRequest) => Promise<Response>, iterations?: number) => Promise<RouteHandlerMemoryLeakResult>
 } = {
   /**
-   * Test memory usage of a function
+   * Test memory usage of a function (uses Bun.gc(true) and executes fn exactly `iterations` times)
    */
   measureMemoryUsage: async <T>(
     fn: () => Promise<T> | T,
@@ -471,10 +541,8 @@ export const memoryTests: {
     const results: T[] = []
     const heapUsages: number[] = []
 
-    // Force garbage collection if available
-    if (globalThis.gc) {
-      globalThis.gc()
-    }
+    triggerGarbageCollection()
+    const initialHeap = process.memoryUsage().heapUsed
 
     for (let i = 0; i < iterations; i++) {
       const result = await fn()
@@ -483,34 +551,25 @@ export const memoryTests: {
       const memUsage = process.memoryUsage()
       heapUsages.push(memUsage.heapUsed)
 
-      // Periodic garbage collection
-      if (i % 10 === 0 && globalThis.gc) {
-        globalThis.gc()
+      if (i % 10 === 0) {
+        triggerGarbageCollection()
       }
     }
 
-    // Measure growth using a fresh pass that does not retain fn() return values
-    // so the test harness itself cannot trigger a false positive leak detection
-    if (globalThis.gc) {
-      globalThis.gc()
-    }
-    const probeInitialHeap = process.memoryUsage().heapUsed
-    for (let i = 0; i < iterations; i++) {
-      await fn()
-      if (i % 10 === 0 && globalThis.gc) {
-        globalThis.gc()
-      }
-    }
-    if (globalThis.gc) {
-      globalThis.gc()
-    }
-
+    triggerGarbageCollection()
     const finalHeap = process.memoryUsage().heapUsed
-    const averageHeapUsed = heapUsages.reduce((sum, usage) => sum + usage, 0) / heapUsages.length
-    const maxHeapUsed = Math.max(...heapUsages)
 
-    // Memory leak detection on non-retained execution
-    const memoryLeakDetected = (finalHeap - probeInitialHeap) > (1024 * 1024) // 1MB threshold
+    let heapSum = 0
+    let maxHeapUsed = 0
+    for (let i = 0; i < heapUsages.length; i++) {
+      heapSum += heapUsages[i]
+      if (heapUsages[i] > maxHeapUsed)
+        maxHeapUsed = heapUsages[i]
+    }
+    const averageHeapUsed = heapUsages.length > 0 ? heapSum / heapUsages.length : 0
+
+    // Memory leak detection threshold (5MB to account for retained `results` array overhead)
+    const memoryLeakDetected = (finalHeap - initialHeap) > (5 * 1024 * 1024)
 
     return {
       averageHeapUsed,
@@ -521,27 +580,25 @@ export const memoryTests: {
   },
 
   /**
-   * Test for memory leaks in route handlers
+   * Test for memory leaks in route handlers (uses Bun.gc(true))
    */
   testRouteHandlerMemoryLeaks: async (
     handler: (req: EnhancedRequest) => Promise<Response>,
     iterations: number = 1000,
   ): Promise<RouteHandlerMemoryLeakResult> => {
-    if (globalThis.gc)
-      globalThis.gc()
+    triggerGarbageCollection()
     const initialMemory = process.memoryUsage().heapUsed
 
     for (let i = 0; i < iterations; i++) {
       const request = createMockRequest()
       await handler(request)
 
-      if (i % 100 === 0 && globalThis.gc) {
-        globalThis.gc()
+      if (i % 100 === 0) {
+        triggerGarbageCollection()
       }
     }
 
-    if (globalThis.gc)
-      globalThis.gc()
+    triggerGarbageCollection()
     const finalMemory = process.memoryUsage().heapUsed
     const memoryGrowth = finalMemory - initialMemory
     const memoryLeakDetected = memoryGrowth > (5 * 1024 * 1024) // 5MB threshold
@@ -563,7 +620,7 @@ export const stressTests: {
   spikeTest: (client: TestClient, path: string, options: SpikeTestOptions) => Promise<SpikeTestResult>
 } = {
   /**
-   * Stress test with increasing load
+   * Stress test with increasing load (reaches exact endConcurrency on final step)
    */
   rampUpTest: async (
     client: TestClient,
@@ -574,10 +631,10 @@ export const stressTests: {
 
     const steps = 10
     const stepDuration = options.testDuration / steps
-    const concurrencyStep = (options.endConcurrency - options.startConcurrency) / steps
+    const concurrencyStep = steps > 1 ? (options.endConcurrency - options.startConcurrency) / (steps - 1) : 0
 
     for (let step = 0; step < steps; step++) {
-      const concurrency = Math.round(options.startConcurrency + (concurrencyStep * step))
+      const concurrency = Math.max(1, Math.round(options.startConcurrency + (concurrencyStep * step)))
 
       const loadTester = new LoadTester(client, {
         duration: stepDuration,
@@ -591,7 +648,7 @@ export const stressTests: {
         concurrency,
         requestsPerSecond: result.requestsPerSecond,
         averageResponseTime: result.averageResponseTime,
-        errorRate: result.failedRequests / result.totalRequests,
+        errorRate: result.totalRequests > 0 ? result.failedRequests / result.totalRequests : 0,
       })
     }
 

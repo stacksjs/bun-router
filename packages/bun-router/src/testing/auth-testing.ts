@@ -1,34 +1,13 @@
-import type { EnhancedRequest } from '../types'
+import type { EnhancedRequest, JwtHeader, JwtPayload } from '../types'
 import type { JWTTestOptions, SessionTestOptions, TestUser } from './types'
 import { mock } from 'bun:test'
+import { Buffer } from 'node:buffer'
+import { JWT } from '../auth'
 import { createInMemoryCookieAccessor } from '../request/cookie-accessor'
 import { createMockRequest } from './test-request'
 
-function base64UrlEncode(input: string | Uint8Array): string {
-  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input
-  let binary = ''
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i])
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-}
-
 function base64UrlDecode(segment: string): string {
-  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/')
-  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
-  const binary = atob(padded)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  return new TextDecoder().decode(bytes)
-}
-
-function hmacSign(algorithm: string, secret: string, data: string): string {
-  const hashAlg = algorithm === 'HS512' ? 'sha512' : algorithm === 'HS384' ? 'sha384' : 'sha256'
-  const hasher = new Bun.CryptoHasher(hashAlg, secret)
-  hasher.update(data)
-  return base64UrlEncode(hasher.digest())
+  return Buffer.from(segment, 'base64url').toString('utf8')
 }
 
 /**
@@ -36,6 +15,7 @@ function hmacSign(algorithm: string, secret: string, data: string): string {
  */
 export class AuthTester {
   private request: EnhancedRequest
+  private apiKeyHeaders = new Set<string>(['X-API-Key'])
 
   constructor(request?: EnhancedRequest) {
     this.request = request || createMockRequest()
@@ -69,37 +49,48 @@ export class AuthTester {
    * Set API key (preserves Request.prototype)
    */
   withApiKey(apiKey: string, headerName: string = 'X-API-Key'): AuthTester {
+    this.apiKeyHeaders.add(headerName)
     this.request.headers.set(headerName, apiKey)
     return this
   }
 
   /**
-   * Set basic auth credentials (preserves Request.prototype)
+   * Set basic auth credentials (UTF-8 safe via Buffer.from)
    */
   withBasicAuth(username: string, password: string): AuthTester {
-    const credentials = btoa(`${username}:${password}`)
+    const credentials = Buffer.from(`${username}:${password}`, 'utf8').toString('base64')
     this.request.headers.set('Authorization', `Basic ${credentials}`)
     return this
   }
 
   /**
-   * Set cookies for authentication
+   * Set cookies for authentication (synchronizes both req.cookies and Cookie header)
    */
   withAuthCookies(cookies: Record<string, string>): AuthTester {
     const existingCookies = this.request.cookies?.getAll() || {}
-    this.request.cookies = createInMemoryCookieAccessor({ ...existingCookies, ...cookies })
+    const merged = { ...existingCookies, ...cookies }
+    this.request.cookies = createInMemoryCookieAccessor(merged)
+    const cookieHeader = Object.entries(merged).map(([k, v]) => `${k}=${v}`).join('; ')
+    if (cookieHeader) {
+      this.request.headers.set('Cookie', cookieHeader)
+    }
     return this
   }
 
   /**
-   * Remove authentication
+   * Remove authentication (clears user, session, Authorization, API key headers, and cookies)
    */
   unauthenticated(): AuthTester {
     this.request.user = undefined
     this.request.session = undefined
     if (this.request.headers) {
       this.request.headers.delete('Authorization')
+      this.request.headers.delete('Cookie')
+      for (const headerName of this.apiKeyHeaders) {
+        this.request.headers.delete(headerName)
+      }
     }
+    this.request.cookies = createInMemoryCookieAccessor({})
     return this
   }
 
@@ -112,10 +103,11 @@ export class AuthTester {
 }
 
 /**
- * JWT testing utilities
+ * JWT testing utilities (delegates signing & verification to the real JWT implementation)
  */
 export class JWTTester {
   private options: JWTTestOptions
+  private jwt: JWT
 
   constructor(options: JWTTestOptions = {}) {
     this.options = {
@@ -124,57 +116,49 @@ export class JWTTester {
       algorithm: 'HS256',
       ...options,
     }
+    this.jwt = new JWT(this.options.secret || 'test-secret')
   }
 
   /**
-   * Generate a test JWT token
+   * Generate a real cryptographically signed test JWT token
    */
   generateToken(payload: Record<string, any> = {}): string {
-    const header = {
-      alg: this.options.algorithm,
-      typ: 'JWT',
-      ...this.options.headers,
-    }
-
-    const now = Math.floor(Date.now() / 1000)
-    const exp = now + this.parseExpiresIn(this.options.expiresIn || '1h')
-
-    const jwtPayload = {
-      iat: now,
-      exp,
+    const alg = (this.options.algorithm || 'HS256') as JwtHeader['alg']
+    const jwtPayload: JwtPayload = {
       ...this.options.payload,
       ...payload,
     }
-
-    // Real base64url + HMAC-SHA256/384/512 JWT compatible with cryptographic verifiers
-    const encodedHeader = base64UrlEncode(JSON.stringify(header))
-    const encodedPayload = base64UrlEncode(JSON.stringify(jwtPayload))
-    const signature = hmacSign(this.options.algorithm || 'HS256', this.options.secret || 'test-secret', `${encodedHeader}.${encodedPayload}`)
-
-    return `${encodedHeader}.${encodedPayload}.${signature}`
+    return this.jwt.sign(jwtPayload, {
+      algorithm: alg,
+      expiresIn: this.options.expiresIn || '1h',
+      header: this.options.headers,
+    })
   }
 
   /**
-   * Generate an expired token
+   * Generate an expired cryptographically signed JWT token
    */
   generateExpiredToken(payload: Record<string, any> = {}): string {
-    const header = {
-      alg: this.options.algorithm,
-      typ: 'JWT',
-    }
-
+    const alg = (this.options.algorithm || 'HS256') as JwtHeader['alg']
     const now = Math.floor(Date.now() / 1000)
-    const jwtPayload = {
+    const jwtPayload: JwtPayload = {
       iat: now - 7200, // 2 hours ago
       exp: now - 3600, // 1 hour ago (expired)
+      ...this.options.payload,
       ...payload,
     }
+    return this.jwt.sign(jwtPayload, {
+      algorithm: alg,
+      header: this.options.headers,
+    })
+  }
 
-    const encodedHeader = base64UrlEncode(JSON.stringify(header))
-    const encodedPayload = base64UrlEncode(JSON.stringify(jwtPayload))
-    const signature = hmacSign(this.options.algorithm || 'HS256', this.options.secret || 'test-secret', `${encodedHeader}.${encodedPayload}`)
-
-    return `${encodedHeader}.${encodedPayload}.${signature}`
+  /**
+   * Verify a JWT token with this tester's key & algorithm
+   */
+  verifyToken(token: string): JwtPayload | null {
+    const alg = (this.options.algorithm || 'HS256') as JwtHeader['alg']
+    return this.jwt.verify(token, { algorithms: [alg] })
   }
 
   /**
@@ -194,23 +178,6 @@ export class JWTTester {
       header: JSON.parse(base64UrlDecode(header)),
       payload: JSON.parse(base64UrlDecode(payload)),
       signature,
-    }
-  }
-
-  private parseExpiresIn(expiresIn: string): number {
-    const match = expiresIn.match(/^(\d+)([smhd])$/)
-    if (!match)
-      return 3600 // Default 1 hour
-
-    const value = Number.parseInt(match[1])
-    const unit = match[2]
-
-    switch (unit) {
-      case 's': return value
-      case 'm': return value * 60
-      case 'h': return value * 3600
-      case 'd': return value * 86400
-      default: return 3600
     }
   }
 }
@@ -259,7 +226,7 @@ export class SessionTester {
   generateSessionCookie(name: string = 'session'): string {
     const options = []
 
-    if (this.options.maxAge) {
+    if (this.options.maxAge !== undefined) {
       options.push(`Max-Age=${Math.floor(this.options.maxAge / 1000)}`)
     }
 

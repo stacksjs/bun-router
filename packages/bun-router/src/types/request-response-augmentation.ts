@@ -65,97 +65,46 @@ export type AccumulateContext<
     : object
   : object
 
-// Enhanced request with middleware augmentations
+// Conditional required fields added by each applied middleware augmentation
+export type AugmentedRequestFields<TAugmentations> =
+  (TAugmentations extends { auth: { user: infer TUser } } ? AuthenticatedRequest<TUser> : unknown)
+  & (TAugmentations extends { authz: { permissions: infer TPerms extends string[] } } ? AuthorizedRequest<TPerms[number]> : unknown)
+  & (TAugmentations extends { validation: { params: infer TParams, query: infer TQuery, body: infer TBody } } ? ValidatedRequest<TParams, TQuery, TBody> : unknown)
+  & (TAugmentations extends { rateLimit: infer TRateLimit } ? { rateLimit: TRateLimit } : unknown)
+  & (TAugmentations extends { cache: infer TCache } ? { cache: TCache } : unknown)
+  & (TAugmentations extends { logging: { requestId: string, logger: infer TLogger } } ? { requestId: string, logger: TLogger } : unknown)
+  & (TAugmentations extends { cors: infer TCors } ? { cors: TCors } : unknown)
+  & (TAugmentations extends { upload: { files: infer TFiles } } ? { files: TFiles } : unknown)
+  & (TAugmentations extends { session: infer TSession } ? { session: TSession } : unknown)
+
+// Enhanced request with middleware augmentations (augmented fields are required once their middleware is applied)
 export type EnhancedRequest<
   TPath extends string = string,
   TQuery extends Record<string, any> = object,
   TBody = unknown,
   TContext = object,
   TAugmentations = object,
-> = TypedRequest<TPath, TQuery, TBody, TContext> & {
+> = TypedRequest<TPath, TQuery, TBody, TContext & TAugmentations> & {
   // Core request properties
   params: ExtractTypedParams<TPath>
   query: ExtractQueryParams<TQuery>
   body: TBody
   context: TContext & TAugmentations
+} & AugmentedRequestFields<TAugmentations>
 
-  // Middleware augmentations (conditionally added)
-  user?: TAugmentations extends { auth: any }
-    ? TAugmentations['auth']['user']
-    : never
+export type AugmentedRequest<
+  TPath extends string = string,
+  TQuery extends Record<string, any> = object,
+  TBody = unknown,
+  TContext = object,
+  TAugmentations = object,
+> = EnhancedRequest<TPath, TQuery, TBody, TContext, TAugmentations>
 
-  isAuthenticated?: TAugmentations extends { auth: any }
-    ? boolean
-    : never
-
-  permissions?: TAugmentations extends { authz: any }
-    ? TAugmentations['authz']['permissions']
-    : never
-
-  hasPermission?: TAugmentations extends { authz: any }
-    ? (_permission: string) => boolean
-    : never
-
-  validatedParams?: TAugmentations extends { validation: any }
-    ? TAugmentations['validation']['params']
-    : never
-
-  validatedQuery?: TAugmentations extends { validation: any }
-    ? TAugmentations['validation']['query']
-    : never
-
-  validatedBody?: TAugmentations extends { validation: any }
-    ? TAugmentations['validation']['body']
-    : never
-
-  rateLimit?: TAugmentations extends { rateLimit: any }
-    ? TAugmentations['rateLimit']
-    : never
-
-  cache?: TAugmentations extends { cache: any }
-    ? TAugmentations['cache']
-    : never
-
-  requestId?: TAugmentations extends { logging: any }
-    ? string
-    : never
-
-  logger?: TAugmentations extends { logging: any }
-    ? TAugmentations['logging']['logger']
-    : never
-
-  cors?: TAugmentations extends { cors: any }
-    ? TAugmentations['cors']
-    : never
-
-  files?: TAugmentations extends { upload: any }
-    ? TAugmentations['upload']['files']
-    : never
-
-  session?: TAugmentations extends { session: any }
-    ? TAugmentations['session']
-    : never
-}
-
-// Enhanced response with middleware augmentations
-export interface EnhancedResponse<TAugmentations = object> extends Response {
-  // Middleware-added properties
-  cached?: TAugmentations extends { cache: any }
-    ? boolean
-    : never
-
-  rateLimited?: TAugmentations extends { rateLimit: any }
-    ? boolean
-    : never
-
-  requestId?: TAugmentations extends { logging: any }
-    ? string
-    : never
-
-  executionTime?: TAugmentations extends { logging: any }
-    ? number
-    : never
-}
+// Enhanced response with middleware augmentations (augmented fields are required once their middleware is applied)
+export type EnhancedResponse<TAugmentations = object> = Response
+  & (TAugmentations extends { cache: any } ? { cached: boolean } : unknown)
+  & (TAugmentations extends { rateLimit: any } ? { rateLimited: boolean } : unknown)
+  & (TAugmentations extends { logging: any } ? { requestId: string, executionTime: number } : unknown)
 
 // Middleware-aware route handler
 export type AugmentedRouteHandler<

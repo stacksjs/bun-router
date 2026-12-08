@@ -146,13 +146,13 @@ export type ControllerMethodParams<T> = T extends (
   ? TParams
   : never
 
-// Validate controller method parameters
+// Validate controller method parameters (avoids template-interpolating symbols or non-stringifiable types)
 export type ValidateControllerParams<T extends any[]> = {
   [K in keyof T]: T[K] extends TypedRequest<any, any, any, any>
     ? T[K]
     : T[K] extends string | number | boolean | object
       ? T[K]
-      : `Invalid parameter type at index ${K}: ${T[K]}`
+      : `Invalid parameter type at index ${Extract<K, string | number>}`
 }
 
 // Controller dependency injection

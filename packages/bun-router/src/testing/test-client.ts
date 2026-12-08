@@ -18,11 +18,10 @@ export class TestClient {
     this.config = {
       baseUrl: 'http://localhost:3000',
       timeout: 5000,
-      followRedirects: true,
-      validateStatus: (status: number) => status >= 200 && status < 300,
+      followRedirects: false,
       ...config,
     }
-    this.defaultHeaders = config.defaultHeaders || {}
+    this.defaultHeaders = { ...(config.defaultHeaders || {}) }
   }
 
   /**
@@ -78,34 +77,76 @@ export class TestClient {
    * Make a request with custom method
    */
   async request(method: string, path: string, options: TestRequestOptions = {}): Promise<TestResponseWrapper> {
-    // Merge default headers
-    const headers = { ...this.defaultHeaders, ...options.headers }
-    const requestOptions = { ...options, headers }
+    const baseUrl = this.config.baseUrl || 'http://localhost:3000'
+    const timeoutMs = options.timeout ?? this.config.timeout
+    const followRedirects = options.followRedirects ?? this.config.followRedirects ?? false
+    const maxRedirects = 10
 
-    // Build the test request with configured baseUrl
-    const request = new TestRequestBuilder(method, path, requestOptions, this.config.baseUrl || 'http://localhost:3000').build()
+    const executeSingle = async (reqMethod: string, reqPath: string, reqOpts: TestRequestOptions): Promise<Response> => {
+      const headers = { ...this.defaultHeaders, ...reqOpts.headers }
+      const requestOptions = { ...reqOpts, headers }
+      const request = new TestRequestBuilder(reqMethod, reqPath, requestOptions, baseUrl).build()
 
-    let timeoutId: ReturnType<typeof setTimeout> | undefined
-    try {
-      const timeoutMs = this.config.timeout
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       const responsePromise = this.handleRequest(request)
-      const response = timeoutMs && timeoutMs > 0
-        ? await Promise.race([
+      try {
+        if (timeoutMs && timeoutMs > 0) {
+          // Attach a noop rejection handler so a late rejection after timeout never triggers unhandledRejection
+          responsePromise.catch(() => {})
+          return await Promise.race([
             responsePromise,
             new Promise<never>((_resolve, reject) => {
               timeoutId = setTimeout(() => reject(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs)
             }),
           ])
-        : await responsePromise
+        }
+        return await responsePromise
+      }
+      finally {
+        if (timeoutId !== undefined)
+          clearTimeout(timeoutId)
+      }
+    }
 
-      return await createTestResponse(response)
+    try {
+      let currentMethod = method.toUpperCase()
+      let currentPath = path
+      let currentOptions = options
+      let response = await executeSingle(currentMethod, currentPath, currentOptions)
+      let hops = 0
+
+      while (
+        followRedirects
+        && hops < maxRedirects
+        && (response.status === 301 || response.status === 302 || response.status === 303 || response.status === 307 || response.status === 308)
+      ) {
+        const location = response.headers.get('location')
+        if (!location)
+          break
+
+        const resolvedUrl = new URL(location, new URL(currentPath, baseUrl))
+        currentPath = `${resolvedUrl.pathname}${resolvedUrl.search}`
+        if (response.status === 301 || response.status === 302 || response.status === 303) {
+          currentMethod = 'GET'
+          const { body: _droppedBody, files: _droppedFiles, ...restOpts } = currentOptions
+          currentOptions = restOpts
+        }
+        hops++
+        response = await executeSingle(currentMethod, currentPath, currentOptions)
+      }
+
+      if (this.config.validateStatus && !this.config.validateStatus(response.status)) {
+        throw new Error(`Request failed with status code ${response.status}`)
+      }
+
+      const wrapped = await createTestResponse(response)
+      if (hops > 0) {
+        wrapped.redirected = true
+      }
+      return wrapped
     }
     catch (error) {
       throw new Error(`Test request failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
-    }
-    finally {
-      if (timeoutId !== undefined)
-        clearTimeout(timeoutId)
     }
   }
 
@@ -118,10 +159,19 @@ export class TestClient {
       if (response.status !== 404) {
         return response
       }
-      // Fall back to :param matching if router registered Express-style :param routes
+
+      // Only run Express-style `:param` fallback when the router did NOT match any route itself
+      // (prevents double-executing middleware & handlers when a matched `{param}` route legitimately returns 404!)
       const url = new URL(request.url)
+      if (typeof (this.router as any).matchRoute === 'function') {
+        const nativeMatch = (this.router as any).matchRoute(url.pathname, request.method, url.hostname)
+        if (nativeMatch) {
+          return response
+        }
+      }
+
       const colonMatch = this.findMatchingRoute(request.method, url.pathname)
-      if (!colonMatch) {
+      if (!colonMatch || !colonMatch.route?.path?.includes(':')) {
         return response
       }
       request.params = { ...request.params, ...colonMatch.params }
@@ -279,7 +329,11 @@ export class TestClient {
    * Create a new test client with additional configuration
    */
   withConfig(config: Partial<TestClientConfig>): TestClient {
-    return new TestClient(this.router, { ...this.config, ...config })
+    return new TestClient(this.router, {
+      ...this.config,
+      ...config,
+      defaultHeaders: { ...this.defaultHeaders, ...(config.defaultHeaders || {}) },
+    })
   }
 
   /**

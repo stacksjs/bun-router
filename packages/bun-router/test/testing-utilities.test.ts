@@ -45,7 +45,7 @@ describe('Testing Utilities', () => {
 
     test('makes POST request with JSON body', async () => {
       router.post('/users', async (req: EnhancedRequest) => {
-        const body = req.jsonBody
+        const body = (req.jsonBody || {}) as Record<string, unknown>
         return new Response(JSON.stringify({ id: 1, ...body }), {
           status: 201,
           headers: { 'Content-Type': 'application/json' },
@@ -306,7 +306,7 @@ describe('Testing Utilities', () => {
       })
 
       router.post('/api/users', async (req: EnhancedRequest) => {
-        const body = req.jsonBody
+        const body = (req.jsonBody || {}) as Record<string, unknown>
         return new Response(JSON.stringify({
           id: 2,
           ...body,

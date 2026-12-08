@@ -70,8 +70,21 @@ export type MiddlewareReference =
   | KnownMiddlewareName
   | `${KnownMiddlewareName}:${string}`
 
+/**
+ * Read a string-valued map out of `RouterTypeRegistry` (supports both TypeScript `interface`
+ * declarations, which lack an implicit index signature, and `type` / `Record<string, string>` aliases).
+ */
+export type FromRegistryStringMap<TKey extends string, TFallback>
+  = TKey extends keyof RouterTypeRegistry
+    ? (RouterTypeRegistry[TKey] extends object
+        ? (RouterTypeRegistry[TKey][keyof RouterTypeRegistry[TKey]] extends string
+            ? RouterTypeRegistry[TKey]
+            : TFallback)
+        : TFallback)
+    : TFallback
+
 /** The named routes this application registers, as `name → path`. */
-export type KnownRoutes = FromRegistry<'routes', Record<string, string>, Record<string, string>>
+export type KnownRoutes = FromRegistryStringMap<'routes', Record<string, string>>
 
 /** The names of those routes, or any string when none are declared. */
 export type KnownRouteName = keyof KnownRoutes extends never ? string : Extract<keyof KnownRoutes, string>

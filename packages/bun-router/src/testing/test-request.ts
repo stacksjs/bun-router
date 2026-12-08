@@ -2,12 +2,23 @@ import type { EnhancedRequest, UploadedFile } from '../types'
 import type { TestFile, TestRequestOptions } from './types'
 import { createInMemoryCookieAccessor } from '../request/cookie-accessor'
 
+type BodyMode = 'none' | 'json' | 'form' | 'multipart' | 'raw'
+
+function sanitizeUploadFilename(filename: string): string {
+  const normalized = filename.replace(/\\/g, '/')
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1)
+  const cleaned = base.replace(/\.\./g, '').replace(/[^a-zA-Z0-9._-]/g, '_')
+  return cleaned || 'upload.bin'
+}
+
 /**
  * Creates a mock EnhancedRequest for testing
  */
 export class TestRequestBuilder {
   private request: Partial<EnhancedRequest>
   private url: URL
+  private bodyMode: BodyMode = 'none'
+  private rawBody?: RequestInit['body']
 
   constructor(method: string, path: string, options: TestRequestOptions = {}, baseUrl = 'http://localhost:3000') {
     this.url = new URL(path, baseUrl)
@@ -31,12 +42,12 @@ export class TestRequestBuilder {
       params: {},
       query: this.parseQuery(this.url.searchParams),
       jsonBody: undefined,
-      formBody: options.body && typeof options.body === 'object' ? options.body : undefined,
+      formBody: undefined,
       files: options.files ? this.convertTestFiles(options.files) : undefined,
       session: options.session,
       user: options.user,
       context: options.context || {},
-      requestId: `test-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      requestId: `test-${crypto.randomUUID()}`,
       // A function, because that is what a real request carries: `ip` is a
       // macro on the server. A string here made every test request a shape
       // production never produces.
@@ -44,11 +55,15 @@ export class TestRequestBuilder {
       userAgent: () => 'BunRouter-TestClient/1.0',
       cookies: createInMemoryCookieAccessor(options.cookies || {}),
       startTime: Date.now(),
-      traceId: `trace-${Date.now()}`,
-      spanId: `span-${Date.now()}`,
+      traceId: crypto.randomUUID(),
+      spanId: crypto.randomUUID().slice(0, 16),
     }
 
-    // Handle body based on content type
+    if (options.files && options.files.length > 0) {
+      this.bodyMode = 'multipart'
+    }
+
+    // Handle body based on content type (preserves falsy values like "", 0, false)
     this.handleBody(options.body)
   }
 
@@ -91,11 +106,12 @@ export class TestRequestBuilder {
         arrayBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer
       }
 
+      const safeName = sanitizeUploadFilename(file.filename)
       return {
         fieldName: file.fieldName,
         originalName: file.filename,
-        filename: `test-${Date.now()}-${file.filename}`,
-        path: `/tmp/test-uploads/${file.filename}`,
+        filename: `test-${Date.now()}-${safeName}`,
+        path: `/tmp/test-uploads/${safeName}`,
         size: arrayBuffer.byteLength,
         mimetype: file.mimetype || 'application/octet-stream',
         buffer: arrayBuffer,
@@ -104,20 +120,85 @@ export class TestRequestBuilder {
   }
 
   private handleBody(body: any): void {
-    if (!body)
+    if (body === undefined || body === null)
       return
 
-    const contentType = this.request.headers?.get('content-type') || ''
+    const contentType = (this.request.headers?.get('content-type') || '').toLowerCase()
 
-    if (contentType.includes('application/json') || typeof body === 'object') {
+    if (contentType.includes('application/x-www-form-urlencoded')) {
+      this.bodyMode = 'form'
+      this.request.jsonBody = undefined
+      if (typeof body === 'string') {
+        this.rawBody = body
+        this.request.formBody = Object.fromEntries(new URLSearchParams(body).entries())
+      }
+      else if (body instanceof URLSearchParams) {
+        this.rawBody = body.toString()
+        this.request.formBody = Object.fromEntries(body.entries())
+      }
+      else {
+        this.request.formBody = body
+      }
+      return
+    }
+
+    if (contentType.includes('multipart/form-data') || body instanceof FormData) {
+      this.bodyMode = 'multipart'
+      this.request.jsonBody = undefined
+      if (body instanceof FormData) {
+        this.rawBody = body
+      }
+      else if (typeof body === 'object') {
+        this.request.formBody = body
+      }
+      return
+    }
+
+    if (contentType.includes('application/json')) {
+      this.bodyMode = 'json'
+      this.request.formBody = undefined
+      if (typeof body === 'string') {
+        // Do not double-stringify an already serialized JSON string
+        this.rawBody = body
+        try {
+          this.request.jsonBody = JSON.parse(body)
+        }
+        catch {
+          this.request.jsonBody = undefined
+        }
+      }
+      else {
+        this.request.jsonBody = body
+      }
+      return
+    }
+
+    if (
+      typeof body === 'object'
+      && !(body instanceof ArrayBuffer)
+      && !ArrayBuffer.isView(body)
+      && !(body instanceof Blob)
+      && !(body instanceof URLSearchParams)
+      && !(body instanceof ReadableStream)
+    ) {
+      if (this.bodyMode === 'multipart') {
+        this.request.formBody = body
+        return
+      }
+      this.bodyMode = 'json'
       this.request.jsonBody = body
+      this.request.formBody = undefined
       if (!this.request.headers?.has('content-type')) {
         this.request.headers?.set('content-type', 'application/json')
       }
+      return
     }
-    else if (contentType.includes('application/x-www-form-urlencoded')) {
-      this.request.formBody = body
-    }
+
+    // Raw body (string, number, boolean, Uint8Array, ArrayBuffer, Blob, URLSearchParams, ReadableStream)
+    this.bodyMode = 'raw'
+    this.request.jsonBody = undefined
+    this.request.formBody = undefined
+    this.rawBody = (typeof body === 'number' || typeof body === 'boolean') ? String(body) : body
   }
 
   /**
@@ -183,7 +264,10 @@ export class TestRequestBuilder {
    * Set JSON body
    */
   json(data: any): TestRequestBuilder {
+    this.bodyMode = 'json'
     this.request.jsonBody = data
+    this.request.formBody = undefined
+    this.rawBody = undefined
     this.request.headers?.set('content-type', 'application/json')
     return this
   }
@@ -192,17 +276,24 @@ export class TestRequestBuilder {
    * Set form body
    */
   form(data: Record<string, any>): TestRequestBuilder {
+    this.bodyMode = 'form'
     this.request.formBody = data
+    this.request.jsonBody = undefined
+    this.rawBody = undefined
     this.request.headers?.set('content-type', 'application/x-www-form-urlencoded')
     return this
   }
 
   /**
-   * Add uploaded files
+   * Add uploaded files (builds a real FormData payload in build() with proper multipart boundary)
    */
   files(files: TestFile[]): TestRequestBuilder {
+    this.bodyMode = 'multipart'
     this.request.files = this.convertTestFiles(files)
-    this.request.headers?.set('content-type', 'multipart/form-data')
+    this.request.jsonBody = undefined
+    this.rawBody = undefined
+    // Remove boundary-less content-type so Fetch/Request generates the proper boundary header
+    this.request.headers?.delete('content-type')
     return this
   }
 
@@ -239,10 +330,23 @@ export class TestRequestBuilder {
     const method = (this.request.method || 'GET').toUpperCase()
     const headers = new Headers(this.request.headers)
 
-    // Serialize cookies into Cookie header if not already set
+    // Always synchronize Cookie header with the cookie accessor so .cookies() overrides stay in sync
     const cookieEntries = Object.entries(this.request.cookies?.getAll() || {})
-    if (cookieEntries.length > 0 && !headers.has('cookie')) {
-      headers.set('cookie', cookieEntries.map(([k, v]) => `${k}=${v}`).join('; '))
+    if (cookieEntries.length > 0) {
+      const existingHeader = headers.get('cookie')
+      const merged = new Map<string, string>()
+      if (existingHeader) {
+        for (const pair of existingHeader.split(';')) {
+          const eqIdx = pair.indexOf('=')
+          if (eqIdx > 0) {
+            merged.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim())
+          }
+        }
+      }
+      for (const [k, v] of cookieEntries) {
+        merged.set(k, v)
+      }
+      headers.set('cookie', Array.from(merged.entries()).map(([k, v]) => `${k}=${v}`).join('; '))
     }
 
     const init: RequestInit = {
@@ -252,27 +356,53 @@ export class TestRequestBuilder {
 
     // Fetch API forbids request body on GET and HEAD
     if (method !== 'GET' && method !== 'HEAD') {
-      if (this.request.jsonBody !== undefined) {
-        init.body = JSON.stringify(this.request.jsonBody)
+      if (this.bodyMode === 'json') {
+        init.body = this.rawBody !== undefined ? this.rawBody : JSON.stringify(this.request.jsonBody)
       }
-      else if (this.request.formBody) {
-        const ct = headers.get('content-type') || ''
-        if (ct.includes('application/x-www-form-urlencoded')) {
+      else if (this.bodyMode === 'form') {
+        if (this.rawBody !== undefined) {
+          init.body = this.rawBody
+        }
+        else if (this.request.formBody) {
           const params = new URLSearchParams()
           Object.entries(this.request.formBody).forEach(([key, value]) => {
-            params.append(key, String(value))
+            if (Array.isArray(value)) {
+              value.forEach(v => params.append(key, String(v)))
+            }
+            else if (value !== undefined) {
+              params.append(key, String(value))
+            }
           })
           init.body = params.toString()
         }
+      }
+      else if (this.bodyMode === 'multipart') {
+        if (this.rawBody instanceof FormData) {
+          headers.delete('content-type')
+          init.body = this.rawBody
+        }
         else {
           const formData = new FormData()
-          Object.entries(this.request.formBody).forEach(([key, value]) => {
-            formData.append(key, String(value))
-          })
+          if (this.request.formBody) {
+            Object.entries(this.request.formBody).forEach(([key, value]) => {
+              if (value !== undefined) {
+                formData.append(key, String(value))
+              }
+            })
+          }
+          if (this.request.files) {
+            for (const f of this.request.files) {
+              const blob = new File([f.buffer], f.originalName, { type: f.mimetype })
+              formData.append(f.fieldName, blob)
+            }
+          }
           // Let Fetch set the multipart boundary header automatically
           headers.delete('content-type')
           init.body = formData
         }
+      }
+      else if (this.bodyMode === 'raw' && this.rawBody !== undefined) {
+        init.body = this.rawBody
       }
     }
 

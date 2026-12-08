@@ -837,7 +837,11 @@ export interface EnhancedRequest extends Request, Omit<RequestMacroMethods, 'coo
    * with optional default-value handling, matching the Laravel-style
    * `$request->route('name')` ergonomics.
    */
-  getParam: <T = string>(name: string, defaultValue?: T) => T | undefined
+  getParam: {
+    (name: string): string | undefined
+    <T = string>(name: string, defaultValue: T): T
+    <T = string>(name: string, defaultValue?: T): T | undefined
+  }
   /**
    * Read a route parameter as a safe integer. Missing, fractional, and
    * otherwise invalid numeric values return null.
@@ -848,9 +852,9 @@ export interface EnhancedRequest extends Request, Omit<RequestMacroMethods, 'coo
    */
   query: Record<string, string | string[]>
   /**
-   * Parsed JSON body (if Content-Type is application/json)
+   * Parsed JSON body (supports JSON objects, arrays, and primitives)
    */
-  jsonBody?: Record<string, unknown>
+  jsonBody?: JsonBodyData
   /**
    * Raw unparsed request body cache, populated on first `rawBody()` read (or up
    * front by a framework body parser). Kept so webhook signature checks get the
@@ -1037,7 +1041,7 @@ export type ControllerMethod<
  * Action class constructor with typed handle method
  */
 export interface TypedActionHandlerClass<TPath extends string = string> {
-  handle: (request: EnhancedRequest & { params: ExtractRouteParams<TPath> }) => Promise<Response>
+  handle: (request: RequestFor<TPath>) => Promise<Response> | Response
 }
 
 /**
@@ -1082,7 +1086,7 @@ export interface ConditionalMiddleware<T extends BuiltInMiddleware = BuiltInMidd
  */
 export interface MiddlewareGroup {
   name: string
-  middleware: (BuiltInMiddleware | MiddlewareWithParams<BuiltInMiddleware>)[]
+  middleware: (MiddlewareReference | MiddlewareHandler)[]
   priority: number
   description?: string
 }
@@ -1189,14 +1193,19 @@ export type Compressor =
   | '128KB'
   | '256KB'
 
-export interface ServerOptions<T extends WebSocketData = WebSocketData> extends Partial<Omit<Server<T>, 'websocket' | 'development'>> {
+export interface ServerOptions<T extends WebSocketData = WebSocketData> {
   port?: number
   hostname?: string
+  unix?: string
+  id?: string
   idleTimeout?: number
   maxRequestBodySize?: number
   reusePort?: boolean
   tls?: any
   websocket?: WebSocketConfig<T>
+  error?: (error: Error) => Response | Promise<Response> | void | Promise<void>
+  fetch?: (request: Request, server: Server<T>) => Response | Promise<Response> | undefined | Promise<undefined>
+  routes?: Record<string, any>
   /**
    * Pre-computed static responses served by Bun's native static dispatch.
    * These bypass the fetch handler entirely for zero-allocation serving (~15% faster).
@@ -1259,7 +1268,7 @@ export interface RouteDefinition<
   /**
    * Optional array of middleware to be executed before the handler
    */
-  middleware?: (BuiltInMiddleware | MiddlewareWithParams<BuiltInMiddleware> | MiddlewareHandler)[]
+  middleware?: (MiddlewareReference | MiddlewareHandler)[]
   /**
    * Optional route type to distinguish between API and web routes
    */
@@ -1420,12 +1429,22 @@ export type ExtractParamName<T extends string> =
   T extends `${infer Name}:${string}` ? Name : T
 
 /**
+ * Parse a brace parameter token: split inline constraint `:` BEFORE checking optional `?`
+ * so non-greedy regexes like `{id:[a-z]+?}` stay required while `{id?}` and `{id?:[0-9]+}` are optional.
+ */
+type ParseBraceParam<Param extends string> =
+  Param extends `${infer Name}:${string}`
+    ? (Name extends `${infer Clean}?` ? { [K in Clean]?: string } : { [K in Name]: string })
+    : (Param extends `${infer Clean}?` ? { [K in Clean]?: string } : { [K in Param]: string })
+
+/**
  * Extract parameters from a route path into a narrowly-typed object.
  *
  * Handles the full parameter grammar:
  * - `{id}` → `{ id: string }`
  * - `{id?}` (optional) → `{ id?: string }`
- * - `{id:[0-9]+}` (inline constraint) → `{ id: string }`
+ * - `{id:[0-9]+}` / `{id:[a-z]+?}` (inline constraint, including non-greedy `?`) → `{ id: string }`
+ * - `{id?:[0-9]+}` (optional constrained) → `{ id?: string }`
  * - trailing `*` wildcard → `{ wildcard: string }`
  *
  * @example
@@ -1434,9 +1453,7 @@ export type ExtractParamName<T extends string> =
  */
 export type ExtractRouteParams<T extends string> =
   T extends `${string}{${infer Param}}${infer Rest}`
-    ? (Param extends `${infer Inner}?`
-        ? { [K in ExtractParamName<Inner>]?: string }
-        : { [K in ExtractParamName<Param>]: string }) & ExtractRouteParams<Rest>
+    ? ParseBraceParam<Param> & ExtractRouteParams<Rest>
     : T extends `${string}/:${infer ColonSeg}/${infer Rest}`
       ? (ColonSeg extends `${infer Inner}?`
           ? { [K in Inner]?: string }
@@ -1568,7 +1585,7 @@ export type TypedRouteDefinition<TPath extends string = string> =
 export interface RouteValidation<TPath extends string> {
   path: TPath
   params: ExtractRouteParams<TPath>
-  validate: (req: EnhancedRequest) => req is EnhancedRequest & { params: ExtractRouteParams<TPath> }
+  validate: (req: EnhancedRequest) => req is EnhancedRequest & RequestFor<TPath>
 }
 
 /**
@@ -1877,7 +1894,7 @@ export interface ResourceConfig {
   controller: string
   only?: ('index' | 'show' | 'create' | 'store' | 'edit' | 'update' | 'destroy')[]
   except?: ('index' | 'show' | 'create' | 'store' | 'edit' | 'update' | 'destroy')[]
-  middleware?: (BuiltInMiddleware | MiddlewareWithParams<BuiltInMiddleware>)[]
+  middleware?: (MiddlewareReference | MiddlewareHandler)[]
   bindings?: Record<string, string>
   names?: Partial<Record<'index' | 'show' | 'create' | 'store' | 'edit' | 'update' | 'destroy', string>>
 }
@@ -1887,7 +1904,7 @@ export interface ResourceConfig {
  */
 export interface StreamRouteHandler<TPath extends string = string> {
   (
-    req: EnhancedRequest & { params: ExtractRouteParams<TPath> },
+    req: RequestFor<TPath>,
     writer: StreamWriter
   ): Promise<void> | void
 }
@@ -1897,7 +1914,7 @@ export interface StreamRouteHandler<TPath extends string = string> {
  */
 export interface SSERouteHandler<TPath extends string = string> {
   (
-    req: EnhancedRequest & { params: ExtractRouteParams<TPath> }
+    req: RequestFor<TPath>
   ): SSEGenerator | AsyncGenerator<SSEEvent, void, unknown>
 }
 
@@ -2195,7 +2212,7 @@ export interface RequestMacroMethods {
  */
 export type StreamGeneratorSync<T = string | Uint8Array> = () => Generator<T, void, unknown>
 export type AsyncStreamGenerator<T = string | Uint8Array> = () => AsyncGenerator<T, void, unknown>
-export type StreamCallbackGenerator<T = string | Uint8Array> = StreamGenerator<T> | AsyncStreamGenerator<T>
+export type StreamCallbackGenerator<T = string | Uint8Array> = StreamGeneratorSync<T> | StreamGenerator<T> | AsyncStreamGenerator<T>
 
 /**
  * SSE Event generator with strict typing

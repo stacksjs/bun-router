@@ -1,16 +1,36 @@
-import type { EnhancedRequest, MiddlewareHandler, NextFunction } from '../types'
+import type { EnhancedRequest, Middleware, MiddlewareHandler, NextFunction } from '../types'
 import type { MiddlewareTestContext } from './types'
 import { mock } from 'bun:test'
 import { createMockRequest } from './test-request'
+
+export type TestableMiddleware = MiddlewareHandler | Middleware | (new () => Middleware)
+
+function invokeTestableMiddleware(
+  middleware: TestableMiddleware,
+  req: EnhancedRequest,
+  next: NextFunction,
+): Promise<Response | null> | Response | null {
+  if (typeof middleware === 'function') {
+    if (middleware.prototype && typeof middleware.prototype.handle === 'function') {
+      const instance = new (middleware as new () => Middleware)()
+      return instance.handle(req, next)
+    }
+    return (middleware as MiddlewareHandler)(req, next)
+  }
+  if (middleware && typeof middleware.handle === 'function') {
+    return middleware.handle(req, next)
+  }
+  throw new TypeError('Invalid middleware: expected a function or object with handle() method')
+}
 
 /**
  * Middleware testing utilities
  */
 export class MiddlewareTester {
-  private middleware: MiddlewareHandler
+  private middleware: TestableMiddleware
   private context: MiddlewareTestContext
 
-  constructor(middleware: MiddlewareHandler) {
+  constructor(middleware: TestableMiddleware) {
     this.middleware = middleware
     this.context = this.createContext()
   }
@@ -50,14 +70,18 @@ export class MiddlewareTester {
   }
 
   /**
-   * Execute the middleware and return the result
+   * Execute the middleware and return the result (clears stale error and stores response)
    */
   async execute(): Promise<Response | null> {
+    this.context.error = undefined
+    this.context.response = undefined
     try {
-      return await this.middleware(this.context.request, this.context.next)
+      const result = await invokeTestableMiddleware(this.middleware, this.context.request, this.context.next)
+      this.context.response = result ?? undefined
+      return result
     }
     catch (error) {
-      this.context.error = error as Error
+      this.context.error = error instanceof Error ? error : new Error(String(error))
       throw error
     }
   }
@@ -114,7 +138,7 @@ export class MiddlewareTester {
 /**
  * Create a middleware tester
  */
-export function testMiddleware(middleware: MiddlewareHandler): MiddlewareTester {
+export function testMiddleware(middleware: TestableMiddleware): MiddlewareTester {
   return new MiddlewareTester(middleware)
 }
 
@@ -200,12 +224,12 @@ export const mockMiddleware = {
  * Middleware chain tester
  */
 export class MiddlewareChainTester {
-  private middlewares: MiddlewareHandler[]
+  private middlewares: TestableMiddleware[]
   private request: EnhancedRequest
   private finalHandler: () => Promise<Response>
   private executedOrder: number[] = []
 
-  constructor(middlewares: MiddlewareHandler[]) {
+  constructor(middlewares: TestableMiddleware[]) {
     this.middlewares = middlewares
     this.request = createMockRequest()
     this.finalHandler = mock(async () => new Response('Final handler', { status: 200 }))
@@ -228,25 +252,28 @@ export class MiddlewareChainTester {
   }
 
   /**
-   * Execute the middleware chain and record actual executed middleware indices
+   * Execute the middleware chain and record actual executed middleware indices (guards against double next())
    */
   async execute(): Promise<Response | null> {
     this.executedOrder = []
-    let index = 0
 
-    const next = async (): Promise<Response | null> => {
+    const dispatch = async (index: number): Promise<Response | null> => {
       if (index < this.middlewares.length) {
-        const currentIndex = index++
-        this.executedOrder.push(currentIndex)
-        const middleware = this.middlewares[currentIndex]
-        return await middleware(this.request, next)
+        this.executedOrder.push(index)
+        let called = false
+        const next: NextFunction = async () => {
+          if (called) {
+            throw new Error(`next() called multiple times in middleware at index ${index}`)
+          }
+          called = true
+          return await dispatch(index + 1)
+        }
+        return await invokeTestableMiddleware(this.middlewares[index], this.request, next)
       }
-      else {
-        return await this.finalHandler()
-      }
+      return await this.finalHandler()
     }
 
-    return await next()
+    return await dispatch(0)
   }
 
   /**
@@ -260,15 +287,15 @@ export class MiddlewareChainTester {
 /**
  * Create a middleware chain tester
  */
-export function testMiddlewareChain(middlewares: MiddlewareHandler[]): MiddlewareChainTester {
+export function testMiddlewareChain(middlewares: TestableMiddleware[]): MiddlewareChainTester {
   return new MiddlewareChainTester(middlewares)
 }
 
 /**
  * Wrap a middleware in a callable spy that tracks invocations and forwards execution
  */
-export function spyOnMiddleware(middleware: MiddlewareHandler): ReturnType<typeof mock<MiddlewareHandler>> {
-  return mock((req: EnhancedRequest, next: NextFunction) => middleware(req, next))
+export function spyOnMiddleware(middleware: TestableMiddleware): ReturnType<typeof mock<MiddlewareHandler>> {
+  return mock((req: EnhancedRequest, next: NextFunction) => invokeTestableMiddleware(middleware, req, next))
 }
 
 /**
@@ -288,39 +315,43 @@ export function createMiddlewareSpy(): {
   }
 }
 
+export interface BenchmarkMiddlewareResult {
+  averageTime: number
+  minTime: number
+  maxTime: number
+  totalTime: number
+}
+
 /**
  * Test middleware performance
  */
-// eslint-disable-next-line pickier/no-unused-vars
 export async function benchmarkMiddleware(
-  middleware: MiddlewareHandler,
+  middleware: TestableMiddleware,
   iterations: number = 1000,
-): Promise<{
-    averageTime: number
-    minTime: number
-    maxTime: number
-    totalTime: number
-  }> {
-  const times: number[] = []
-  const request = createMockRequest()
+): Promise<BenchmarkMiddlewareResult> {
+  let totalTime = 0
+  let minTime = Infinity
+  let maxTime = -Infinity
   const next = mock(async () => new Response('OK'))
 
   for (let i = 0; i < iterations; i++) {
+    const request = createMockRequest()
     const start = performance.now()
-    await middleware(request, next)
-    const end = performance.now()
-    times.push(end - start)
+    await invokeTestableMiddleware(middleware, request, next)
+    const elapsed = performance.now() - start
+    totalTime += elapsed
+    if (elapsed < minTime)
+      minTime = elapsed
+    if (elapsed > maxTime)
+      maxTime = elapsed
   }
 
-  const totalTime = times.reduce((sum, time) => sum + time, 0)
-  const averageTime = totalTime / iterations
-  const minTime = Math.min(...times)
-  const maxTime = Math.max(...times)
+  const averageTime = iterations > 0 ? totalTime / iterations : 0
 
   return {
     averageTime,
-    minTime,
-    maxTime,
+    minTime: iterations > 0 ? minTime : 0,
+    maxTime: iterations > 0 ? maxTime : 0,
     totalTime,
   }
 }

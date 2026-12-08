@@ -7,6 +7,7 @@ import { mock } from 'bun:test'
  */
 export class WebSocketTester {
   private messages: WSTestMessage[] = []
+  private receivedMessages: WSTestMessage[] = []
   private isConnected: boolean = false
   private readyState: number = 0 // CONNECTING
   private eventHandlers: Map<string, ((..._args: any[]) => any)[]> = new Map()
@@ -68,12 +69,13 @@ export class WebSocketTester {
       throw new Error('WebSocket is not connected')
     }
 
-    const _message: WSTestMessage = {
+    const message: WSTestMessage = {
       type: typeof data === 'string' ? 'text' : 'binary',
       data,
       timestamp: Date.now(),
     }
 
+    this.receivedMessages.push(message)
     this.emit('message', { type: 'message', data })
     return this
   }
@@ -126,11 +128,15 @@ export class WebSocketTester {
   }
 
   /**
-   * Emit event
+   * Emit event (iterates over a snapshot so calling off() during emit never skips listeners)
    */
   private emit(event: string, data: any): void {
-    const handlers = this.eventHandlers.get(event) || []
-    handlers.forEach(handler => handler(data))
+    const handlers = this.eventHandlers.get(event)
+    if (!handlers || handlers.length === 0)
+      return
+    for (const handler of [...handlers]) {
+      handler(data)
+    }
   }
 
   /**
@@ -138,6 +144,13 @@ export class WebSocketTester {
    */
   getSentMessages(): WSTestMessage[] {
     return [...this.messages]
+  }
+
+  /**
+   * Get all received messages
+   */
+  getReceivedMessages(): WSTestMessage[] {
+    return [...this.receivedMessages]
   }
 
   /**
@@ -152,6 +165,7 @@ export class WebSocketTester {
    */
   clearMessages(): WebSocketTester {
     this.messages = []
+    this.receivedMessages = []
     return this
   }
 
@@ -195,6 +209,7 @@ export class MockServerWebSocket {
   private tester: WebSocketTester
   private _data: any
   private subscribedTopics = new Set<string>()
+  private publishedMessages = new Map<string, WSTestMessage[]>()
 
   constructor(data: any = {}, autoConnect = true) {
     this.tester = new WebSocketTester()
@@ -225,8 +240,31 @@ export class MockServerWebSocket {
     this.tester.pong(data)
   }
 
-  publish(_topic: string, message: string | ArrayBuffer | Uint8Array): void {
+  publish(topic: string, message: string | ArrayBuffer | Uint8Array): void {
+    const entry: WSTestMessage = {
+      type: typeof message === 'string' ? 'text' : 'binary',
+      data: message,
+      timestamp: Date.now(),
+    }
+    const existing = this.publishedMessages.get(topic)
+    if (existing) {
+      existing.push(entry)
+    }
+    else {
+      this.publishedMessages.set(topic, [entry])
+    }
     this.tester.send(message)
+  }
+
+  getPublishedMessages(topic?: string): WSTestMessage[] {
+    if (topic !== undefined) {
+      return [...(this.publishedMessages.get(topic) || [])]
+    }
+    const all: WSTestMessage[] = []
+    for (const msgs of this.publishedMessages.values()) {
+      all.push(...msgs)
+    }
+    return all
   }
 
   subscribe(topic: string): void {
@@ -379,13 +417,14 @@ export const wsTestScenarios = {
   },
 
   /**
-   * Test connection timeout
+   * Test connection timeout (unrefs timer so it never keeps the event loop alive)
    */
   connectionTimeout: (): WebSocketTester => {
     const tester = new WebSocketTester()
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       tester.disconnect(1006, 'Connection timeout')
     }, 100)
+    timer.unref?.()
     return tester
   },
 }
@@ -600,12 +639,12 @@ export const wsTestUtils = {
   },
 
   /**
-   * Simulate packet loss
+   * Simulate packet loss (lossRate <= 0 never drops; lossRate >= 1 always drops)
    */
   withPacketLoss: (tester: WebSocketTester, lossRate: number): WebSocketTester => {
     const originalSend = tester.send.bind(tester)
     tester.send = (data: string | ArrayBuffer | Uint8Array) => {
-      if (Math.random() > lossRate) {
+      if (lossRate <= 0 || (lossRate < 1 && Math.random() >= lossRate)) {
         originalSend(data)
       }
       return tester

@@ -3,6 +3,13 @@ import type { TestFile } from './types'
 import { mock } from 'bun:test'
 import { createMockRequest } from './test-request'
 
+function sanitizeStoredFilename(filename: string): string {
+  const normalized = filename.replace(/\\/g, '/')
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1)
+  const cleaned = base.replace(/\.\./g, '').replace(/[^a-zA-Z0-9._-]/g, '_')
+  return cleaned || 'upload.bin'
+}
+
 /**
  * File upload testing utilities
  */
@@ -34,11 +41,12 @@ export class FileUploadTester {
       arrayBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer
     }
 
+    const safeFilename = sanitizeStoredFilename(testFile.filename)
     const uploadedFile: UploadedFile = {
       fieldName: testFile.fieldName,
       originalName: testFile.filename,
-      filename: `test-${Date.now()}-${testFile.filename}`,
-      path: `/tmp/test-uploads/${testFile.filename}`,
+      filename: `test-${Date.now()}-${safeFilename}`,
+      path: `/tmp/test-uploads/${safeFilename}`,
       size: arrayBuffer.byteLength,
       mimetype: testFile.mimetype || this.detectMimeType(testFile.filename),
       buffer: arrayBuffer,
@@ -209,12 +217,17 @@ export class FileValidationTester {
    */
   static testFilename(file: UploadedFile): boolean {
     const filename = file.originalName
+    // Reject empty, whitespace-only, ".", or ".."
+    if (!filename || filename.trim().length === 0 || filename === '.' || filename === '..') {
+      return false
+    }
     // Check for path traversal attempts
     if (filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
       return false
     }
-    // Check for null bytes
-    if (filename.includes('\0')) {
+    // Check for NUL, CR, LF, and other C0/DEL control characters
+    // eslint-disable-next-line no-control-regex
+    if (/[\x00-\x1F\x7F]/.test(filename)) {
       return false
     }
     // Check for reserved names (Windows)
@@ -286,12 +299,47 @@ export interface ImageUploadMiddlewareOptions {
   maxHeight?: number
 }
 
+function createStorageServiceMock(): FileStorageService {
+  return {
+    store: mock(async (file: UploadedFile, path?: string): Promise<string> => {
+      const storagePath = path || `/uploads/${Date.now()}-${sanitizeStoredFilename(file.filename)}`
+      return storagePath
+    }),
+
+    delete: mock(async (_path: string): Promise<void> => {
+      // Mock file deletion
+    }),
+
+    exists: mock(async (path: string): Promise<boolean> => {
+      return !path.includes('not-found')
+    }),
+
+    getUrl: mock((path: string): string => {
+      return `https://example.com/storage${path}`
+    }),
+  }
+}
+
+function createVirusScannerMock(): VirusScanner {
+  return {
+    scan: mock(async (file: UploadedFile): Promise<VirusScanResult> => {
+      // Mock virus scanning - mark .exe files as threats
+      if (file.originalName.endsWith('.exe') || file.mimetype === 'application/x-executable') {
+        return { clean: false, threat: 'Potentially malicious executable' }
+      }
+      return { clean: true }
+    }),
+  }
+}
+
 /**
  * File upload mock factories
  */
 export const fileUploadMocks: {
   validationMiddleware: (options?: ValidationMiddlewareOptions) => MiddlewareFn
   imageUploadMiddleware: (options?: ImageUploadMiddlewareOptions) => MiddlewareFn
+  createStorageService: () => FileStorageService
+  createVirusScanner: () => VirusScanner
   storageService: FileStorageService
   virusScanner: VirusScanner
 } = {
@@ -355,38 +403,27 @@ export const fileUploadMocks: {
   },
 
   /**
-   * Mock file storage service
+   * Create a fresh isolated mock file storage service
    */
-  storageService: {
-    store: mock(async (file: UploadedFile, path?: string): Promise<string> => {
-      const storagePath = path || `/uploads/${Date.now()}-${file.filename}`
-      return storagePath
-    }),
+  createStorageService: createStorageServiceMock,
 
-    delete: mock(async (_path: string): Promise<void> => {
-      // Mock file deletion
-    }),
+  /**
+   * Create a fresh isolated mock virus scanner
+   */
+  createVirusScanner: createVirusScannerMock,
 
-    exists: mock(async (path: string): Promise<boolean> => {
-      return !path.includes('not-found')
-    }),
-
-    getUrl: mock((path: string): string => {
-      return `https://example.com/storage${path}`
-    }),
+  /**
+   * Mock file storage service (returns a fresh isolated instance per access to avoid cross-test spy pollution)
+   */
+  get storageService(): FileStorageService {
+    return createStorageServiceMock()
   },
 
   /**
-   * Mock virus scanner
+   * Mock virus scanner (returns a fresh isolated instance per access to avoid cross-test spy pollution)
    */
-  virusScanner: {
-    scan: mock(async (file: UploadedFile): Promise<VirusScanResult> => {
-      // Mock virus scanning - mark .exe files as threats
-      if (file.originalName.endsWith('.exe') || file.mimetype === 'application/x-executable') {
-        return { clean: false, threat: 'Potentially malicious executable' }
-      }
-      return { clean: true }
-    }),
+  get virusScanner(): VirusScanner {
+    return createVirusScannerMock()
   },
 }
 
@@ -415,11 +452,11 @@ export const fileUploadScenarios = {
   },
 
   /**
-   * Test file size limit exceeded
+   * Test file size limit exceeded (configurable size in MB to avoid unnecessary 50MB allocations)
    */
-  fileSizeExceeded: (): FileUploadTester => {
+  fileSizeExceeded: (sizeInMB: number = 50): FileUploadTester => {
     return new FileUploadTester()
-      .addLargeFile('file', 50) // 50MB file
+      .addLargeFile('file', sizeInMB)
   },
 
   /**
@@ -489,12 +526,21 @@ export const fileUploadAssertions = {
   },
 
   /**
-   * Assert file properties
+   * Assert file properties (compares ArrayBuffer/TypedArray buffers by byte contents)
    */
   fileMatches: (file: UploadedFile, expected: Partial<UploadedFile>): void => {
     Object.entries(expected).forEach(([key, value]) => {
-      if (file[key as keyof UploadedFile] !== value) {
-        throw new Error(`Expected file.${key} to be '${value}', got '${file[key as keyof UploadedFile]}'`)
+      const actual = file[key as keyof UploadedFile]
+      if (value instanceof ArrayBuffer && actual instanceof ArrayBuffer) {
+        const a = new Uint8Array(actual)
+        const b = new Uint8Array(value)
+        if (a.byteLength !== b.byteLength || a.some((byte, idx) => byte !== b[idx])) {
+          throw new Error(`Expected file.${key} bytes to match (${b.byteLength} bytes vs ${a.byteLength} bytes)`)
+        }
+        return
+      }
+      if (actual !== value) {
+        throw new Error(`Expected file.${key} to be '${value}', got '${actual}'`)
       }
     })
   },

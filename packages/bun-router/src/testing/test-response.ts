@@ -1,4 +1,5 @@
 import type { TestResponse } from './types'
+import { expect } from 'bun:test'
 
 /**
  * Test response wrapper with assertion helpers
@@ -11,6 +12,7 @@ export class TestResponseWrapper implements TestResponse {
   public text: string
   public json: any
   public cookies: Record<string, string>
+  public cookieAttributes: Record<string, Record<string, string | boolean>>
   public redirected: boolean
   public url: string
   public ok: boolean
@@ -23,13 +25,15 @@ export class TestResponseWrapper implements TestResponse {
     this.status = response.status
     this.statusText = response.statusText
     this.headers = this.parseHeaders(response.headers)
-    this.cookies = this.parseCookies(response.headers)
+    const parsedCookies = this.parseCookiesWithAttributes(response.headers)
+    this.cookies = parsedCookies.values
+    this.cookieAttributes = parsedCookies.attributes
     this.redirected = response.redirected
     this.url = response.url
     this.ok = response.ok
     this.type = response.type
     this.body = body
-    this.text = typeof body === 'string' ? body : JSON.stringify(body)
+    this.text = typeof body === 'string' ? body : (body === undefined || body === null ? '' : JSON.stringify(body))
 
     try {
       this.json = typeof body === 'string' ? JSON.parse(body) : body
@@ -47,7 +51,10 @@ export class TestResponseWrapper implements TestResponse {
     return result
   }
 
-  private parseCookies(headers: Headers): Record<string, string> {
+  private parseCookiesWithAttributes(headers: Headers): {
+    values: Record<string, string>
+    attributes: Record<string, Record<string, string | boolean>>
+  } {
     const setCookies: string[] = typeof (headers as any).getSetCookie === 'function'
       ? (headers as any).getSetCookie()
       : (() => {
@@ -58,20 +65,36 @@ export class TestResponseWrapper implements TestResponse {
           return raw.split(/,(?=\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/)
         })()
 
-    const cookies: Record<string, string> = Object.create(null)
+    const values: Record<string, string> = Object.create(null)
+    const attributes: Record<string, Record<string, string | boolean>> = Object.create(null)
+
     for (const cookie of setCookies) {
-      const semiIdx = cookie.indexOf(';')
-      const nameValue = (semiIdx === -1 ? cookie : cookie.slice(0, semiIdx)).trim()
+      const parts = cookie.split(';')
+      const nameValue = parts[0].trim()
       const eqIdx = nameValue.indexOf('=')
       if (eqIdx > 0) {
         const name = nameValue.slice(0, eqIdx).trim()
         const value = nameValue.slice(eqIdx + 1).trim()
         if (name && name !== '__proto__' && name !== 'constructor' && name !== 'prototype') {
-          cookies[name] = value
+          values[name] = value
+          const attrs: Record<string, string | boolean> = Object.create(null)
+          for (let i = 1; i < parts.length; i++) {
+            const part = parts[i].trim()
+            if (!part)
+              continue
+            const attrEq = part.indexOf('=')
+            if (attrEq === -1) {
+              attrs[part.toLowerCase()] = true
+            }
+            else {
+              attrs[part.slice(0, attrEq).trim().toLowerCase()] = part.slice(attrEq + 1).trim()
+            }
+          }
+          attributes[name] = attrs
         }
       }
     }
-    return cookies
+    return { values, attributes }
   }
 
   /**
@@ -109,6 +132,20 @@ export class TestResponseWrapper implements TestResponse {
   }
 
   /**
+   * Assert response header matches a RegExp pattern
+   */
+  expectHeaderMatches(name: string, pattern: RegExp): TestResponseWrapper {
+    const headerValue = this.headers[name.toLowerCase()]
+    if (headerValue === undefined) {
+      throw new Error(`Expected header '${name}' to be present`)
+    }
+    if (!pattern.test(headerValue)) {
+      throw new Error(`Expected header '${name}' (${headerValue}) to match ${pattern}`)
+    }
+    return this
+  }
+
+  /**
    * Assert response body matches
    */
   expectBody(expectedBody: any): TestResponseWrapper {
@@ -136,26 +173,41 @@ export class TestResponseWrapper implements TestResponse {
   }
 
   /**
-   * Assert response JSON contains specific properties
+   * Assert response JSON contains specific properties (recursive partial object match)
    */
   expectJsonContains(properties: Record<string, any>): TestResponseWrapper {
     if (typeof this.json !== 'object' || this.json === null) {
       throw new Error('Response is not a JSON object')
     }
 
-    Object.entries(properties).forEach(([key, expectedValue]) => {
-      const actualValue = this.json[key]
-
-      if (typeof expectedValue === 'object' && expectedValue !== null
-        && typeof actualValue === 'object' && actualValue !== null) {
-        if (!Bun.deepEquals(actualValue, expectedValue)) {
-          throw new Error(`Expected JSON property '${key}' to be ${JSON.stringify(expectedValue)}, got ${JSON.stringify(actualValue)}`)
+    const assertPartialMatch = (actual: any, expected: any, path: string): void => {
+      if (expected !== null && typeof expected === 'object' && !Array.isArray(expected)) {
+        if (actual === null || typeof actual !== 'object' || Array.isArray(actual)) {
+          throw new Error(`Expected JSON property '${path}' to be an object, got ${JSON.stringify(actual)}`)
+        }
+        for (const [k, v] of Object.entries(expected)) {
+          if (!Object.hasOwn(actual, k)) {
+            throw new Error(`Expected JSON property '${path}.${k}' to be present`)
+          }
+          assertPartialMatch(actual[k], v, `${path}.${k}`)
         }
       }
-      else if (actualValue !== expectedValue) {
-        throw new Error(`Expected JSON property '${key}' to be '${expectedValue}', got '${actualValue}'`)
+      else if (Array.isArray(expected)) {
+        if (!Bun.deepEquals(actual, expected)) {
+          throw new Error(`Expected JSON property '${path}' to be ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+        }
       }
-    })
+      else if (!Object.is(actual, expected)) {
+        throw new Error(`Expected JSON property '${path}' to be '${expected}', got '${actual}'`)
+      }
+    }
+
+    for (const [key, expectedValue] of Object.entries(properties)) {
+      if (!Object.hasOwn(this.json, key)) {
+        throw new Error(`Expected JSON property '${key}' to be present`)
+      }
+      assertPartialMatch(this.json[key], expectedValue, key)
+    }
 
     return this
   }
@@ -170,6 +222,29 @@ export class TestResponseWrapper implements TestResponse {
     }
     if (value !== undefined && cookieValue !== value) {
       throw new Error(`Expected cookie '${name}' to be '${value}', got '${cookieValue}'`)
+    }
+    return this
+  }
+
+  /**
+   * Assert response cookie has specific Set-Cookie attributes (e.g. `{ httponly: true, secure: true, samesite: 'Lax', path: '/' }`)
+   */
+  expectCookieAttributes(name: string, expected: Record<string, string | boolean>): TestResponseWrapper {
+    const attrs = this.cookieAttributes[name]
+    if (!attrs) {
+      throw new Error(`Expected cookie '${name}' to be present`)
+    }
+    for (const [attrKey, expectedVal] of Object.entries(expected)) {
+      const lowerKey = attrKey.toLowerCase()
+      const actualVal = attrs[lowerKey]
+      if (typeof expectedVal === 'boolean') {
+        if (Boolean(actualVal) !== expectedVal) {
+          throw new Error(`Expected cookie '${name}' attribute '${attrKey}' to be ${expectedVal}, got ${actualVal}`)
+        }
+      }
+      else if (String(actualVal ?? '').toLowerCase() !== expectedVal.toLowerCase()) {
+        throw new Error(`Expected cookie '${name}' attribute '${attrKey}' to be '${expectedVal}', got '${actualVal}'`)
+      }
     }
     return this
   }
@@ -254,30 +329,59 @@ export class TestResponseWrapper implements TestResponse {
   }
 
   private validateStructure(data: any, structure: any, path: string): void {
-    // Handle expect.any() matchers - they have a $$typeof property
-    if (structure && typeof structure === 'object' && structure.$$typeof) {
-      // This is an expect.any() matcher, skip validation
+    // Evaluate Jest-style asymmetric matchers ({ asymmetricMatch })
+    if (structure && typeof structure === 'object' && typeof structure.asymmetricMatch === 'function') {
+      if (!structure.asymmetricMatch(data)) {
+        throw new Error(`Expected ${path} (${JSON.stringify(data)}) to match asymmetric matcher ${structure.toString?.() ?? ''}`)
+      }
       return
+    }
+
+    // Evaluate Bun native asymmetric matchers (ExpectAny, ExpectStringContaining, etc.)
+    if (structure && typeof structure === 'object') {
+      const tag = Object.prototype.toString.call(structure)
+      if (tag.startsWith('[object Expect') || structure.$$typeof) {
+        try {
+          expect(data).toEqual(structure)
+        }
+        catch {
+          throw new Error(`Expected ${path} (${JSON.stringify(data)}) to match ${tag}`)
+        }
+        return
+      }
     }
 
     if (Array.isArray(structure)) {
       if (!Array.isArray(data)) {
         throw new TypeError(`Expected ${path} to be an array`)
       }
-      if (structure.length > 0 && data.length > 0) {
-        this.validateStructure(data[0], structure[0], `${path}[0]`)
+      if (structure.length === 1) {
+        for (let i = 0; i < data.length; i++) {
+          this.validateStructure(data[i], structure[0], `${path}[${i}]`)
+        }
+      }
+      else if (structure.length > 1) {
+        if (data.length < structure.length) {
+          throw new Error(`Expected ${path} to have at least ${structure.length} elements, got ${data.length}`)
+        }
+        for (let i = 0; i < structure.length; i++) {
+          this.validateStructure(data[i], structure[i], `${path}[${i}]`)
+        }
       }
     }
     else if (typeof structure === 'object' && structure !== null) {
-      if (typeof data !== 'object' || data === null) {
+      if (typeof data !== 'object' || data === null || Array.isArray(data)) {
         throw new Error(`Expected ${path} to be an object`)
       }
       Object.keys(structure).forEach((key) => {
-        if (!(key in data)) {
+        if (!Object.hasOwn(data, key)) {
           throw new Error(`Expected ${path} to have property '${key}'`)
         }
         this.validateStructure(data[key], structure[key], `${path}.${key}`)
       })
+    }
+    else if (!Object.is(data, structure)) {
+      throw new Error(`Expected ${path} to equal ${JSON.stringify(structure)}, got ${JSON.stringify(data)}`)
     }
   }
 
@@ -308,10 +412,11 @@ export class TestResponseWrapper implements TestResponse {
 }
 
 /**
- * Create a test response from a Response object
+ * Create a test response from a Response object (clones before reading so original Response stays readable)
  */
 export async function createTestResponse(response: Response): Promise<TestResponseWrapper> {
-  const body = await response.text()
+  const readable = typeof response.clone === 'function' ? response.clone() : response
+  const body = await readable.text()
   return new TestResponseWrapper(response, body)
 }
 

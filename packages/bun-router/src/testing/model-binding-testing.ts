@@ -1,6 +1,7 @@
 import type { EnhancedRequest } from '../types'
 import type { ModelBindingTestOptions } from './types'
 import { mock } from 'bun:test'
+import { ModelNotFoundError } from '../model-binding'
 import { createMockRequest } from './test-request'
 
 /**
@@ -167,44 +168,81 @@ export class ModelBindingTester {
   }
 
   /**
-   * Test model resolution
+   * Test model resolution (honors routeKey, params fallback, constraints, and throws ModelNotFoundError)
    */
-  async testResolution(paramValue: string): Promise<any> {
+  async testResolution(paramValue?: string): Promise<any> {
+    const routeKey = this.options.routeKey || 'id'
+    const value = paramValue ?? this.request.params?.[routeKey] ?? this.request.params?.id
+    if (value === undefined || value === null || value === '') {
+      throw new ModelNotFoundError(this.options.modelClass?.modelName || this.options.modelClass?.name || 'Model', String(value ?? ''))
+    }
+
+    let resolved: any
+
     if (this.options.customResolver) {
-      const resolved = await this.options.customResolver(paramValue)
+      resolved = await this.options.customResolver(value)
       if (resolved === null || resolved === undefined) {
-        throw new Error('Model not found')
+        throw new ModelNotFoundError(this.options.modelClass?.modelName || this.options.modelClass?.name || 'Model', value)
       }
-      return resolved
     }
-
-    if (this.options.modelClass) {
+    else if (this.options.modelClass) {
       const ModelClass = this.options.modelClass as any
-      if (typeof ModelClass.find === 'function') {
-        const found = await ModelClass.find(paramValue)
-        if (!found) {
-          throw new Error('Model not found')
-        }
-        return found
+      const modelName = ModelClass.modelName || ModelClass.name || 'Model'
+      if (routeKey !== 'id' && typeof ModelClass.where === 'function') {
+        const matches = await ModelClass.where({ [routeKey]: value })
+        resolved = Array.isArray(matches) ? matches[0] : matches
       }
-      return new ModelClass({ id: paramValue })
+      else if (typeof ModelClass.find === 'function') {
+        resolved = await ModelClass.find(value)
+      }
+      else {
+        resolved = new ModelClass({ [routeKey]: value })
+      }
+      if (!resolved) {
+        throw new ModelNotFoundError(modelName, value)
+      }
+    }
+    else {
+      resolved = { [routeKey]: value }
     }
 
-    return { id: paramValue }
+    // Enforce configured constraints (both predicate functions and equality values)
+    if (this.options.constraints) {
+      for (const [key, expected] of Object.entries(this.options.constraints)) {
+        if (typeof expected === 'function') {
+          const passed = await expected(resolved, this.request)
+          if (!passed) {
+            throw new ModelNotFoundError(this.options.modelClass?.modelName || this.options.modelClass?.name || 'Model', value)
+          }
+        }
+        else {
+          const actual = resolved && typeof resolved === 'object' ? resolved[key] : undefined
+          if (actual === undefined || actual !== expected) {
+            throw new ModelNotFoundError(this.options.modelClass?.modelName || this.options.modelClass?.name || 'Model', value)
+          }
+        }
+      }
+    }
+
+    return resolved
   }
 
   /**
    * Test model not found scenario
    */
-  async testNotFound(paramValue: string): Promise<void> {
+  async testNotFound(paramValue?: string): Promise<void> {
     try {
       await this.testResolution(paramValue)
       throw new Error('Expected model not found error')
     }
     catch (error) {
-      if (error instanceof Error && error.message !== 'Model not found') {
-        throw error
+      if (error instanceof ModelNotFoundError) {
+        return
       }
+      if (error instanceof Error && error.message === 'Model not found') {
+        return
+      }
+      throw error
     }
   }
 
@@ -351,7 +389,7 @@ export type SimpleModelConstraintFn = (_model: any) => Promise<boolean>
  * Model binding constraint helpers
  */
 export const constraintHelpers: {
-  belongsTo: (userIdField?: string) => ModelConstraintFn
+  belongsTo: (userIdField?: string, ownerKey?: string) => ModelConstraintFn
   belongsToUser: () => ModelConstraintFn
   published: () => SimpleModelConstraintFn
   visible: () => SimpleModelConstraintFn
@@ -359,23 +397,33 @@ export const constraintHelpers: {
   combine: (...constraints: ModelConstraintFn[]) => ModelConstraintFn
 } = {
   /**
-   * Create a belongsTo constraint
+   * Create a belongsTo constraint (fails closed when model, user, or ID fields are null/undefined)
    */
-  belongsTo: (userIdField: string = 'userId'): ModelConstraintFn => {
+  belongsTo: (userIdField: string = 'userId', ownerKey: string = 'id'): ModelConstraintFn => {
     const fn = async (model: any, request: EnhancedRequest): Promise<boolean> => {
-      if (!request.user)
+      if (!model || typeof model !== 'object' || !request.user || typeof request.user !== 'object')
         return false
-      return model[userIdField] === request.user.id
+      if (!Object.hasOwn(model, userIdField) || !Object.hasOwn(request.user, ownerKey))
+        return false
+      const modelOwnerId = model[userIdField]
+      const userId = (request.user as Record<string, any>)[ownerKey]
+      if (modelOwnerId === undefined || modelOwnerId === null || userId === undefined || userId === null)
+        return false
+      return modelOwnerId === userId
     }
     return mock(fn)
   },
 
   /**
-   * Create a belongsToUser constraint
+   * Create a belongsToUser constraint (fails closed on missing/null IDs)
    */
   belongsToUser: (): ModelConstraintFn => {
     const fn = async (model: any, request: EnhancedRequest): Promise<boolean> => {
-      if (!request.user)
+      if (!model || typeof model !== 'object' || !request.user || typeof request.user !== 'object')
+        return false
+      if (!Object.hasOwn(model, 'userId') || !Object.hasOwn(request.user, 'id'))
+        return false
+      if (model.userId === undefined || model.userId === null || request.user.id === undefined || request.user.id === null)
         return false
       return model.userId === request.user.id
     }
@@ -517,7 +565,7 @@ export const routeModelHelpers: {
   testBindingMiddleware: (bindings: Record<string, any>) => BindingMiddlewareFn
 } = {
   /**
-   * Test route with model binding
+   * Test route with model binding (writes to canonical req.models as well as req.context)
    */
   testRoute: async (
     path: string,
@@ -526,10 +574,12 @@ export const routeModelHelpers: {
   ): Promise<EnhancedRequest> => {
     const request = createMockRequest('GET', path)
     request.params = params
+    request.models = request.models || {}
+    request.context = request.context || {}
 
-    // Simulate model binding resolution
+    // Simulate model binding resolution on both canonical req.models and req.context
     for (const [key, model] of Object.entries(modelBindings)) {
-      request.context = request.context || {}
+      request.models[key] = model
       request.context[key] = model
     }
 
@@ -541,10 +591,12 @@ export const routeModelHelpers: {
    */
   createHandler: (expectedModels: string[]): RouteHandlerFn => {
     const fn = async (request: EnhancedRequest): Promise<Response> => {
+      const models = request.models || {}
       const context = request.context || {}
 
       for (const modelKey of expectedModels) {
-        if (!context[modelKey]) {
+        const resolved = Object.hasOwn(models, modelKey) ? models[modelKey] : context[modelKey]
+        if (!resolved) {
           return new Response(`Model ${modelKey} not found`, { status: 404 })
         }
       }
@@ -552,7 +604,7 @@ export const routeModelHelpers: {
       return new Response(JSON.stringify({
         params: request.params,
         models: Object.fromEntries(
-          expectedModels.map(key => [key, context[key]]),
+          expectedModels.map(key => [key, Object.hasOwn(models, key) ? models[key] : context[key]]),
         ),
       }), {
         headers: { 'Content-Type': 'application/json' },
@@ -566,18 +618,19 @@ export const routeModelHelpers: {
    */
   testBindingMiddleware: (bindings: Record<string, any>): BindingMiddlewareFn => {
     const fn = async (request: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
+      request.models = request.models || {}
       request.context = request.context || {}
 
       for (const [key, resolver] of Object.entries(bindings)) {
         const paramValue = request.params[key]
         if (paramValue) {
           try {
-            if (typeof resolver === 'function') {
-              request.context[key] = await resolver(paramValue)
+            const resolved = typeof resolver === 'function' ? await resolver(paramValue) : resolver
+            if (resolved === null || resolved === undefined) {
+              return new Response(`${key} not found`, { status: 404 })
             }
-            else {
-              request.context[key] = resolver
-            }
+            request.models[key] = resolved
+            request.context[key] = resolved
           }
           catch (error) {
             console.error(`Error resolving model ${key}:`, error)
@@ -606,8 +659,12 @@ export function createModelResolverTester(): ModelResolverTester {
 /** User scope constraint function */
 export type UserScopeConstraint = (_model: any, _user: any) => Promise<boolean>
 
-/** Default user scope constraint */
-const defaultUserScopeConstraint: UserScopeConstraint = async (m, u) => m.userId === u.id
+/** Default user scope constraint (fails closed on null/undefined IDs) */
+const defaultUserScopeConstraint: UserScopeConstraint = async (m, u) => {
+  if (!m || !u || m.userId === undefined || m.userId === null || u.id === undefined || u.id === null)
+    return false
+  return m.userId === u.id
+}
 
 /**
  * Test utilities for scoped model binding
