@@ -20,7 +20,11 @@ const [build] = await Promise.all([
       'src/testing/index.ts',
       'src/development/index.ts',
       'src/docs.ts',
+      'src/observability/index.ts',
+      'src/cache/index.ts',
+      'src/model-binding/index.ts',
     ],
+    root: './src',
     outdir: './dist',
     splitting: true,
     target: 'bun',
@@ -68,6 +72,9 @@ for (const entry of [
   './dist/container/decorators.js',
   './dist/development/index.js',
   './dist/docs.js',
+  './dist/observability/index.js',
+  './dist/cache/index.js',
+  './dist/model-binding/index.js',
 ]) {
   try {
     await import(entry)

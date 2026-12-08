@@ -40,6 +40,7 @@ export interface CorrelationContext {
 }
 
 export interface ServiceCall {
+  id?: string
   serviceName: string
   method: string
   url: string
@@ -51,6 +52,13 @@ export interface ServiceCall {
   status?: number
   error?: string
   metadata?: Record<string, any>
+}
+
+const LOG_LEVEL_PRIORITY: Record<'debug' | 'info' | 'warn' | 'error', number> = {
+  debug: 0,
+  info: 1,
+  warn: 2,
+  error: 3,
 }
 
 /**
@@ -269,11 +277,13 @@ export class CorrelationManager {
   }
 
   /**
-   * Record service call
+   * Record service call and return its unique call ID for accurate concurrent completion matching.
    */
-  recordServiceCall(call: Omit<ServiceCall, 'startTime'>): void {
+  recordServiceCall(call: Omit<ServiceCall, 'startTime'>): string {
+    const callId = call.id || this.generateUUID()
     const serviceCall: ServiceCall = {
       ...call,
+      id: callId,
       startTime: Date.now(),
     }
 
@@ -288,15 +298,18 @@ export class CorrelationManager {
     if (this.config.enableLogging) {
       this.log('debug', `Service call started: ${call.serviceName}`, {
         correlationId: call.correlationId,
+        callId,
         service: call.serviceName,
         method: call.method,
         url: call.url,
       })
     }
+
+    return callId
   }
 
   /**
-   * Complete service call
+   * Complete service call (matches by unique `callId` when provided to avoid concurrent collisions)
    */
   completeServiceCall(
     correlationId: string,
@@ -304,9 +317,12 @@ export class CorrelationManager {
     status: number,
     error?: string,
     metadata?: Record<string, any>,
+    callId?: string,
   ): void {
     const calls = this.serviceCalls.get(correlationId) || []
-    const call = calls.find(c => c.serviceName === serviceName && !c.endTime)
+    const call = callId
+      ? calls.find(c => c.id === callId && !c.endTime)
+      : calls.find(c => c.serviceName === serviceName && !c.endTime)
 
     if (call) {
       call.endTime = Date.now()
@@ -319,6 +335,7 @@ export class CorrelationManager {
         const level = status >= 400 ? 'warn' : 'debug'
         this.log(level, `Service call completed: ${serviceName}`, {
           correlationId,
+          callId: call.id,
           service: serviceName,
           status,
           duration: call.duration,
@@ -386,8 +403,8 @@ export class CorrelationManager {
         const isTrustedOrigin = Array.isArray(this.config.trustedOrigins)
           && this.config.trustedOrigins.includes(parsedTarget.origin)
 
-        // Record service call start
-        this.recordServiceCall({
+        // Record service call start with unique call ID
+        const callId = this.recordServiceCall({
           serviceName,
           method: options.method || 'GET',
           url,
@@ -418,7 +435,7 @@ export class CorrelationManager {
               : value
           })
 
-          // Record completion
+          // Record completion matched by unique callId
           this.completeServiceCall(
             correlationId,
             serviceName,
@@ -427,17 +444,20 @@ export class CorrelationManager {
             {
               responseHeaders: safeResponseHeaders,
             },
+            callId,
           )
 
           return response
         }
         catch (error) {
-          // Record error
+          // Record error matched by unique callId
           this.completeServiceCall(
             correlationId,
             serviceName,
             0,
             error instanceof Error ? error.message : String(error),
+            undefined,
+            callId,
           )
           throw error
         }
@@ -544,10 +564,14 @@ export class CorrelationManager {
   }
 
   /**
-   * Log with correlation context
+   * Log with correlation context (respects configured `logLevel`)
    */
-  private log(level: string, message: string, data: any): void {
+  private log(level: 'debug' | 'info' | 'warn' | 'error', message: string, data: any): void {
     if (!this.config.enableLogging)
+      return
+
+    const minLevel = this.config.logLevel ?? 'info'
+    if (LOG_LEVEL_PRIORITY[level] < LOG_LEVEL_PRIORITY[minLevel])
       return
 
     const logData = {

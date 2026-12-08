@@ -31,12 +31,20 @@ function escapePrometheusHelp(help: string): string {
     .replace(/\n/g, '\\n')
 }
 
+function sanitizePrometheusLabelName(name: string): string {
+  const cleaned = String(name).replace(/[^a-zA-Z0-9_]/g, '_')
+  if (!cleaned)
+    return '_label'
+  return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned
+}
+
 function formatPrometheusLabels(base: MetricLabels, extra: MetricLabels = {}): string {
   const merged = { ...base, ...extra }
   const entries = Object.entries(merged)
   if (entries.length === 0)
     return ''
   return entries
+    .map(([k, v]) => [sanitizePrometheusLabelName(k), v] as const)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}="${escapePrometheusLabelValue(v)}"`)
     .join(',')
@@ -82,6 +90,7 @@ export abstract class Metric {
  */
 export class Counter extends Metric {
   private value = 0
+  private hasUnlabeled = false
   private labeledCounters = new Map<string, number>()
   private readonly maxCardinality: number
 
@@ -95,6 +104,7 @@ export class Counter extends Metric {
       return
     if (Object.keys(labels).length === 0) {
       this.value += value
+      this.hasUnlabeled = true
     }
     else {
       const key = this.getLabelKey(labels)
@@ -113,6 +123,7 @@ export class Counter extends Metric {
 
   reset(): void {
     this.value = 0
+    this.hasUnlabeled = false
     this.labeledCounters.clear()
   }
 
@@ -125,16 +136,15 @@ export class Counter extends Metric {
     let output = `# HELP ${name} ${escapePrometheusHelp(this.help)}\n`
     output += `# TYPE ${name} counter\n`
 
-    if (this.labeledCounters.size === 0) {
+    if (this.hasUnlabeled || this.labeledCounters.size === 0) {
       const labelStr = Object.keys(this.labels).length > 0
         ? `{${this.getLabelKey(this.labels)}}`
         : ''
       output += `${name}${labelStr} ${this.value}\n`
     }
-    else {
-      for (const [labelKey, value] of this.labeledCounters.entries()) {
-        output += `${name}{${labelKey}} ${value}\n`
-      }
+
+    for (const [labelKey, value] of this.labeledCounters.entries()) {
+      output += `${name}{${labelKey}} ${value}\n`
     }
 
     return output
@@ -146,6 +156,7 @@ export class Counter extends Metric {
  */
 export class Gauge extends Metric {
   private value = 0
+  private hasUnlabeled = false
   private labeledGauges = new Map<string, number>()
   private readonly maxCardinality: number
 
@@ -159,6 +170,7 @@ export class Gauge extends Metric {
       return
     if (Object.keys(labels).length === 0) {
       this.value = value
+      this.hasUnlabeled = true
     }
     else {
       const key = this.getLabelKey(labels)
@@ -174,6 +186,7 @@ export class Gauge extends Metric {
       return
     if (Object.keys(labels).length === 0) {
       this.value += value
+      this.hasUnlabeled = true
     }
     else {
       const key = this.getLabelKey(labels)
@@ -194,6 +207,7 @@ export class Gauge extends Metric {
 
   reset(): void {
     this.value = 0
+    this.hasUnlabeled = false
     this.labeledGauges.clear()
   }
 
@@ -206,16 +220,15 @@ export class Gauge extends Metric {
     let output = `# HELP ${name} ${escapePrometheusHelp(this.help)}\n`
     output += `# TYPE ${name} gauge\n`
 
-    if (this.labeledGauges.size === 0) {
+    if (this.hasUnlabeled || this.labeledGauges.size === 0) {
       const labelStr = Object.keys(this.labels).length > 0
         ? `{${this.getLabelKey(this.labels)}}`
         : ''
       output += `${name}${labelStr} ${this.value}\n`
     }
-    else {
-      for (const [labelKey, value] of this.labeledGauges.entries()) {
-        output += `${name}{${labelKey}} ${value}\n`
-      }
+
+    for (const [labelKey, value] of this.labeledGauges.entries()) {
+      output += `${name}{${labelKey}} ${value}\n`
     }
 
     return output
@@ -807,9 +820,9 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
       return await next()
     }
 
-    const startTime = Date.now()
+    const startTime = performance.now()
     const resolveRouteLabel = (status: number): string => {
-      const matched = (req as any).routePattern ?? (req as any).routeName
+      const matched = (req as any).route?.path ?? (req as any).routePattern ?? (req as any).routeName
       if (typeof matched === 'string' && matched.length > 0)
         return matched
       return status === 404 ? '__unmatched__' : '__route__'
@@ -843,7 +856,7 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
       response = await next()
 
       // Record metrics keyed by route template (bounded cardinality)
-      const duration = (Date.now() - startTime) / 1000
+      const duration = (performance.now() - startTime) / 1000
       const labels = {
         method: req.method,
         status: response.status.toString(),
@@ -870,7 +883,7 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
     }
     catch (error) {
       // Record error metrics
-      const duration = (Date.now() - startTime) / 1000
+      const duration = (performance.now() - startTime) / 1000
       const labels = {
         method: req.method,
         status: '500',

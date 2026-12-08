@@ -23,13 +23,13 @@ import {
 import {
   createMetricsHandler,
   createMetricsMiddleware,
+  getMetricsRegistry,
   initializeMetrics,
-
 } from './metrics'
 import {
   createTracingMiddleware,
+  getTracer,
   initializeTracer,
-
 } from './tracing'
 
 export interface ObservabilityConfig {
@@ -91,9 +91,9 @@ export class ObservabilityManager {
       return
     }
 
-    // Initialize tracing
-    if (this.config.enableTracing && this.config.tracing) {
-      initializeTracer(this.config.tracing)
+    // Initialize tracing (defaults to serviceName 'bun-router' when enableTracing is true)
+    if (this.config.enableTracing) {
+      initializeTracer(this.config.tracing ?? { serviceName: 'bun-router' })
       console.log('✓ Distributed tracing initialized')
     }
 
@@ -222,6 +222,15 @@ export class ObservabilityManager {
       },
       endpoints: Object.keys(handlers),
     }
+  }
+
+  /**
+   * Gracefully shut down observability timers and flush buffered traces.
+   */
+  async shutdown(): Promise<void> {
+    getMetricsRegistry()?.stop()
+    await getTracer()?.shutdown()
+    this.initialized = false
   }
 }
 

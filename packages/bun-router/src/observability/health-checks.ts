@@ -12,6 +12,8 @@ export interface HealthCheckConfig {
   retries?: number
   interval?: number
   gracePeriod?: number
+  /** Optional TTL in ms to cache `checkHealth()` snapshots against probe bursts (default: 0 / disabled). */
+  cacheTtlMs?: number
   exposeDetails?: boolean
   dependencies?: DependencyConfig[]
   customChecks?: CustomHealthCheck[]
@@ -33,6 +35,7 @@ export interface CustomHealthCheck {
   check: () => Promise<HealthCheckResult>
   critical?: boolean
   timeout?: number
+  retries?: number
 }
 
 export interface HealthCheckResult {
@@ -68,14 +71,16 @@ export class HealthCheckManager {
   private dependencies: Map<string, DependencyConfig> = new Map()
   private customChecks: Map<string, CustomHealthCheck> = new Map()
   private lastResults: Map<string, HealthCheckResult> = new Map()
+  private cachedHealth: { status: HealthStatus, expiresAt: number } | null = null
   private startTime: number = Date.now()
 
   constructor(config: HealthCheckConfig = {}) {
     this.config = {
       timeout: 5000,
-      retries: 3,
+      retries: 1,
       interval: 30000,
       gracePeriod: 60000,
+      cacheTtlMs: 0,
       ...config,
     }
 
@@ -132,9 +137,14 @@ export class HealthCheckManager {
   }
 
   /**
-   * Perform all health checks
+   * Perform all health checks (with optional TTL caching when `cacheTtlMs > 0`)
    */
-  async checkHealth(): Promise<HealthStatus> {
+  async checkHealth(options?: { bypassCache?: boolean }): Promise<HealthStatus> {
+    const cacheTtl = this.config.cacheTtlMs ?? 0
+    if (cacheTtl > 0 && !options?.bypassCache && this.cachedHealth && Date.now() < this.cachedHealth.expiresAt) {
+      return this.cachedHealth.status
+    }
+
     const checks: Record<string, HealthCheckResult> = {}
     const dependencies: Record<string, HealthCheckResult> = {}
 
@@ -191,7 +201,7 @@ export class HealthCheckManager {
       overallStatus = 'degraded'
     }
 
-    return {
+    const healthStatus: HealthStatus = {
       status: overallStatus,
       timestamp: Date.now(),
       uptime: Math.floor((Date.now() - this.startTime) / 1000),
@@ -199,50 +209,74 @@ export class HealthCheckManager {
       dependencies,
       summary,
     }
+
+    if (cacheTtl > 0) {
+      this.cachedHealth = {
+        status: healthStatus,
+        expiresAt: Date.now() + cacheTtl,
+      }
+    }
+
+    return healthStatus
   }
 
   /**
-   * Check a specific dependency
+   * Check a specific dependency (with configured retry attempts)
    */
   private async checkDependency(config: DependencyConfig): Promise<HealthCheckResult> {
-    const startTime = Date.now()
+    const maxAttempts = Math.max(1, config.retries ?? this.config.retries ?? 1)
+    let lastResult: HealthCheckResult | null = null
 
-    try {
-      // Use custom check if provided
-      if (config.check) {
-        return await this.executeWithTimeout(config.check(), config.timeout || this.config.timeout!)
-      }
-
-      // Built-in dependency checks
-      switch (config.type) {
-        case 'http':
-          return await this.checkHttpDependency(config)
-        case 'database':
-          return await this.checkDatabaseDependency(config)
-        case 'redis':
-          return await this.checkRedisDependency(config)
-        case 'queue':
-          return await this.checkQueueDependency(config)
-        case 'file':
-          return await this.checkFileDependency(config)
-        default:
-          return {
-            status: 'unhealthy',
-            message: `Unknown dependency type: ${config.type}`,
-            duration: Date.now() - startTime,
-            timestamp: Date.now(),
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const startTime = Date.now()
+      try {
+        let result: HealthCheckResult
+        if (config.check) {
+          result = await this.executeWithTimeout(config.check(), config.timeout || this.config.timeout!)
+        }
+        else {
+          switch (config.type) {
+            case 'http':
+              result = await this.checkHttpDependency(config)
+              break
+            case 'database':
+              result = await this.checkDatabaseDependency(config)
+              break
+            case 'redis':
+              result = await this.checkRedisDependency(config)
+              break
+            case 'queue':
+              result = await this.checkQueueDependency(config)
+              break
+            case 'file':
+              result = await this.checkFileDependency(config)
+              break
+            default:
+              result = {
+                status: 'unhealthy',
+                message: `Unknown dependency type: ${config.type}`,
+                duration: Date.now() - startTime,
+                timestamp: Date.now(),
+              }
           }
+        }
+        if (result.status === 'healthy') {
+          return result
+        }
+        lastResult = result
+      }
+      catch (error) {
+        lastResult = {
+          status: 'unhealthy',
+          message: 'Dependency check failed',
+          error: error instanceof Error ? error.message : String(error),
+          duration: Date.now() - startTime,
+          timestamp: Date.now(),
+        }
       }
     }
-    catch (error) {
-      return {
-        status: 'unhealthy',
-        message: 'Dependency check failed',
-        error: error instanceof Error ? error.message : String(error),
-        duration: Date.now() - startTime,
-        timestamp: Date.now(),
-      }
-    }
+
+    return lastResult!
   }
 
   /**
@@ -401,27 +435,37 @@ export class HealthCheckManager {
   }
 
   /**
-   * Run custom health check
+   * Run custom health check (with configured retry attempts)
    */
   private async runCustomCheck(config: CustomHealthCheck): Promise<HealthCheckResult> {
-    const startTime = Date.now()
+    const maxAttempts = Math.max(1, config.retries ?? this.config.retries ?? 1)
+    let lastResult: HealthCheckResult | null = null
 
-    try {
-      const result = await this.executeWithTimeout(config.check(), config.timeout || this.config.timeout!)
-      return {
-        ...result,
-        duration: result.duration || (Date.now() - startTime),
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const startTime = Date.now()
+      try {
+        const result = await this.executeWithTimeout(config.check(), config.timeout || this.config.timeout!)
+        const normalized: HealthCheckResult = {
+          ...result,
+          duration: result.duration || (Date.now() - startTime),
+        }
+        if (normalized.status === 'healthy') {
+          return normalized
+        }
+        lastResult = normalized
+      }
+      catch (error) {
+        lastResult = {
+          status: 'unhealthy',
+          message: 'Custom check failed',
+          error: error instanceof Error ? error.message : String(error),
+          duration: Date.now() - startTime,
+          timestamp: Date.now(),
+        }
       }
     }
-    catch (error) {
-      return {
-        status: 'unhealthy',
-        message: 'Custom check failed',
-        error: error instanceof Error ? error.message : String(error),
-        duration: Date.now() - startTime,
-        timestamp: Date.now(),
-      }
-    }
+
+    return lastResult!
   }
 
   /**

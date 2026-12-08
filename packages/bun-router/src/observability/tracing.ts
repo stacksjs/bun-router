@@ -4,6 +4,7 @@
  * Enterprise-grade distributed tracing for request correlation and performance monitoring
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { EnhancedRequest } from '../types'
 import { clientAddress } from '../request/client-address'
 
@@ -20,6 +21,10 @@ export interface TraceConfig {
   enableOTLPExporter?: boolean
   jaegerEndpoint?: string
   otlpEndpoint?: string
+  /** Number of spans to batch before flushing OTLP export (default: 50; set 1 for immediate export). */
+  otlpBatchSize?: number
+  /** Periodic OTLP flush interval in milliseconds (default: 5000; set 0 to disable timer). */
+  otlpFlushIntervalMs?: number
   attributes?: Record<string, any>
 }
 
@@ -113,6 +118,9 @@ export class DistributedTracer {
   private activeSpans: Map<string, Span> = new Map()
   private traces: Map<string, TraceData> = new Map()
   private readonly maxTraces: number
+  private spanStorage = new AsyncLocalStorage<Span>()
+  private otlpBuffer: Span[] = []
+  private otlpFlushTimer?: ReturnType<typeof setInterval>
 
   constructor(config: TraceConfig) {
     this.config = {
@@ -120,9 +128,36 @@ export class DistributedTracer {
       environment: 'development',
       enableConsoleExporter: true,
       maxTraces: 5000,
+      otlpBatchSize: 50,
+      otlpFlushIntervalMs: 5000,
       ...config,
     }
     this.maxTraces = Math.max(1, this.config.maxTraces ?? 5000)
+
+    if (
+      this.config.enableOTLPExporter
+      && this.config.otlpEndpoint
+      && (this.config.otlpFlushIntervalMs ?? 5000) > 0
+    ) {
+      this.otlpFlushTimer = setInterval(() => {
+        void this.flush()
+      }, this.config.otlpFlushIntervalMs!)
+      this.otlpFlushTimer.unref?.()
+    }
+  }
+
+  /**
+   * Run `fn` with `span` bound as the active span in `AsyncLocalStorage`.
+   */
+  runWithSpan<T>(span: Span, fn: () => T): T {
+    return this.spanStorage.run(span, fn)
+  }
+
+  /**
+   * Return the active span bound in the current async execution context.
+   */
+  getActiveSpan(): Span | undefined {
+    return this.spanStorage.getStore()
   }
 
   /**
@@ -280,11 +315,12 @@ export class DistributedTracer {
   }
 
   /**
-   * Inject trace context into headers
+   * Inject trace context into headers (reflects trace-level sampled flag)
    */
   injectTraceContext(span: Span, headers: Record<string, string>): void {
-    // W3C Trace Context format
-    const traceParent = `00-${span.traceId}-${span.spanId}-01`
+    const trace = this.traces.get(span.traceId)
+    const sampledFlag = trace?.sampled === false ? '00' : '01'
+    const traceParent = `00-${span.traceId}-${span.spanId}-${sampledFlag}`
     headers.traceparent = traceParent
 
     // Add correlation ID
@@ -318,40 +354,56 @@ export class DistributedTracer {
   }
 
   /**
-   * Parse Jaeger trace header
+   * Parse Jaeger trace header (strictly validates hex format)
    */
   private parseJaegerTrace(jaegerTrace: string): SpanContext | null {
-    const parts = jaegerTrace.split(':')
+    const parts = jaegerTrace.trim().split(':')
     if (parts.length < 4)
       return null
 
     const [traceId, spanId, parentSpanId, flags] = parts
+    if (!/^[0-9a-f]{1,32}$/i.test(traceId) || /^0+$/.test(traceId))
+      return null
+    if (!/^[0-9a-f]{1,16}$/i.test(spanId) || /^0+$/.test(spanId))
+      return null
+    if (parentSpanId !== '0' && !/^[0-9a-f]{1,16}$/i.test(parentSpanId))
+      return null
+    if (!/^[0-9a-f]{1,2}$/i.test(flags))
+      return null
 
     return {
-      traceId: traceId.padStart(32, '0'),
-      spanId: spanId.padStart(16, '0'),
-      parentSpanId: parentSpanId !== '0' ? parentSpanId.padStart(16, '0') : undefined,
+      traceId: traceId.toLowerCase().padStart(32, '0'),
+      spanId: spanId.toLowerCase().padStart(16, '0'),
+      parentSpanId: parentSpanId !== '0' ? parentSpanId.toLowerCase().padStart(16, '0') : undefined,
       flags: Number.parseInt(flags, 16),
     }
   }
 
   /**
-   * Parse B3 trace headers
+   * Parse B3 trace headers (strictly validates hex format)
    */
   private parseB3Trace(headers: Headers): SpanContext | null {
-    const traceId = headers.get('x-b3-traceid')
-    const spanId = headers.get('x-b3-spanid')
-    const parentSpanId = headers.get('x-b3-parentspanid')
-    const flags = headers.get('x-b3-flags') || headers.get('x-b3-sampled')
+    const traceId = headers.get('x-b3-traceid')?.trim()
+    const spanId = headers.get('x-b3-spanid')?.trim()
+    const parentSpanId = headers.get('x-b3-parentspanid')?.trim()
+    const flags = (headers.get('x-b3-flags') || headers.get('x-b3-sampled'))?.trim()
 
     if (!traceId || !spanId)
       return null
+    if (!/^[0-9a-f]{16}$|^[0-9a-f]{32}$/i.test(traceId) || /^0+$/.test(traceId))
+      return null
+    if (!/^[0-9a-f]{16}$/i.test(spanId) || /^0+$/.test(spanId))
+      return null
+    if (parentSpanId && (!/^[0-9a-f]{16}$/i.test(parentSpanId) || /^0+$/.test(parentSpanId)))
+      return null
+
+    const parsedFlags = flags === '1' || flags === 'true' ? 1 : (flags && /^[0-9a-f]{1,2}$/i.test(flags) ? Number.parseInt(flags, 16) : 0)
 
     return {
-      traceId: traceId.padStart(32, '0'),
-      spanId: spanId.padStart(16, '0'),
-      parentSpanId: parentSpanId?.padStart(16, '0'),
-      flags: flags ? Number.parseInt(flags, 16) : 0,
+      traceId: traceId.toLowerCase().padStart(32, '0'),
+      spanId: spanId.toLowerCase().padStart(16, '0'),
+      parentSpanId: parentSpanId?.toLowerCase().padStart(16, '0'),
+      flags: parsedFlags,
     }
   }
 
@@ -380,8 +432,38 @@ export class DistributedTracer {
     }
 
     if (this.config.enableOTLPExporter && this.config.otlpEndpoint) {
-      this.exportToOTLP(span)
+      this.enqueueOTLPSpan(span)
     }
+  }
+
+  private enqueueOTLPSpan(span: Span): void {
+    this.otlpBuffer.push({ ...span })
+    const batchSize = Math.max(1, this.config.otlpBatchSize ?? 50)
+    if (this.otlpBuffer.length >= batchSize) {
+      void this.flush()
+    }
+  }
+
+  /**
+   * Flush all buffered spans to the configured OTLP endpoint in a single batch.
+   */
+  async flush(): Promise<void> {
+    if (this.otlpBuffer.length === 0 || !this.config.enableOTLPExporter || !this.config.otlpEndpoint) {
+      return
+    }
+    const batch = this.otlpBuffer.splice(0, this.otlpBuffer.length)
+    await this.exportBatchToOTLP(batch)
+  }
+
+  /**
+   * Stop background timers and flush any remaining buffered spans.
+   */
+  async shutdown(): Promise<void> {
+    if (this.otlpFlushTimer) {
+      clearInterval(this.otlpFlushTimer)
+      this.otlpFlushTimer = undefined
+    }
+    await this.flush()
   }
 
   /**
@@ -451,40 +533,44 @@ export class DistributedTracer {
   }
 
   /**
-   * Export to OTLP/HTTP JSON endpoint (OTLP v1 spec)
+   * Export a batch of spans to OTLP/HTTP JSON endpoint (OTLP v1 spec)
    */
-  private async exportToOTLP(span: Span): Promise<void> {
+  private async exportBatchToOTLP(spans: Span[]): Promise<void> {
+    if (spans.length === 0)
+      return
     try {
-      const startNano = (BigInt(Math.trunc(span.startTime)) * 1_000_000n).toString()
-      const endNano = (BigInt(Math.trunc(span.endTime || span.startTime)) * 1_000_000n).toString()
+      const otlpSpans = spans.map((span) => {
+        const startNano = (BigInt(Math.trunc(span.startTime)) * 1_000_000n).toString()
+        const endNano = (BigInt(Math.trunc(span.endTime || span.startTime)) * 1_000_000n).toString()
 
-      const otlpSpan = {
-        traceId: span.traceId,
-        spanId: span.spanId,
-        parentSpanId: span.parentSpanId || undefined,
-        name: span.operationName,
-        kind: 2, // SPAN_KIND_SERVER
-        startTimeUnixNano: startNano,
-        endTimeUnixNano: endNano,
-        attributes: Object.entries(span.tags).map(([key, value]) => ({
-          key,
-          value: {
-            stringValue: String(value),
-          },
-        })),
-        events: span.logs.map(log => ({
-          timeUnixNano: (BigInt(Math.trunc(log.timestamp)) * 1_000_000n).toString(),
-          name: 'log',
-          attributes: Object.entries(log.fields).map(([key, value]) => ({
+        return {
+          traceId: span.traceId,
+          spanId: span.spanId,
+          parentSpanId: span.parentSpanId || undefined,
+          name: span.operationName,
+          kind: 2, // SPAN_KIND_SERVER
+          startTimeUnixNano: startNano,
+          endTimeUnixNano: endNano,
+          attributes: Object.entries(span.tags).map(([key, value]) => ({
             key,
-            value: { stringValue: String(value) },
+            value: {
+              stringValue: String(value),
+            },
           })),
-        })),
-        status: {
-          code: span.status === 'ok' ? 1 : 2,
-          message: span.statusMessage,
-        },
-      }
+          events: span.logs.map(log => ({
+            timeUnixNano: (BigInt(Math.trunc(log.timestamp)) * 1_000_000n).toString(),
+            name: 'log',
+            attributes: Object.entries(log.fields).map(([key, value]) => ({
+              key,
+              value: { stringValue: String(value) },
+            })),
+          })),
+          status: {
+            code: span.status === 'ok' ? 1 : 2,
+            message: span.statusMessage,
+          },
+        }
+      })
 
       const res = await fetch(`${this.config.otlpEndpoint}/v1/traces`, {
         method: 'POST',
@@ -505,7 +591,7 @@ export class DistributedTracer {
                 name: 'bun-router',
                 version: '1.0.0',
               },
-              spans: [otlpSpan],
+              spans: otlpSpans,
             }],
           }],
         }),
@@ -602,7 +688,7 @@ export function createTracingMiddleware(_config?: Partial<TraceConfig>) {
 
     let response: Response
     try {
-      response = await next()
+      response = await tracer.runWithSpan(span, () => next())
 
       // Add response tags
       tracer.setSpanTags(span, {

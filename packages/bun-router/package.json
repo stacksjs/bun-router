@@ -57,6 +57,21 @@
       "types": "./dist/docs.d.ts",
       "bun": "./dist/docs.js",
       "import": "./dist/docs.js"
+    },
+    "./observability": {
+      "types": "./dist/observability/index.d.ts",
+      "bun": "./dist/observability/index.js",
+      "import": "./dist/observability/index.js"
+    },
+    "./cache": {
+      "types": "./dist/cache/index.d.ts",
+      "bun": "./dist/cache/index.js",
+      "import": "./dist/cache/index.js"
+    },
+    "./model-binding": {
+      "types": "./dist/model-binding/index.d.ts",
+      "bun": "./dist/model-binding/index.js",
+      "import": "./dist/model-binding/index.js"
     }
   },
   "publishConfig": {
@@ -95,6 +110,21 @@
         "types": "./dist/docs.d.ts",
         "bun": "./dist/docs.js",
         "import": "./dist/docs.js"
+      },
+      "./observability": {
+        "types": "./dist/observability/index.d.ts",
+        "bun": "./dist/observability/index.js",
+        "import": "./dist/observability/index.js"
+      },
+      "./cache": {
+        "types": "./dist/cache/index.d.ts",
+        "bun": "./dist/cache/index.js",
+        "import": "./dist/cache/index.js"
+      },
+      "./model-binding": {
+        "types": "./dist/model-binding/index.d.ts",
+        "bun": "./dist/model-binding/index.js",
+        "import": "./dist/model-binding/index.js"
       }
     }
   },
