@@ -60,21 +60,25 @@ export class ObservabilityManager {
   private initialized = false
 
   constructor(config: ObservabilityConfig = {}) {
+    const defaultEndpoints = {
+      metrics: '/metrics',
+      health: '/health',
+      ready: '/health/ready',
+      live: '/health/live',
+      startup: '/health/startup',
+      trace: '/trace',
+      correlationStats: '/correlation/stats',
+    }
     this.config = {
       enableTracing: true,
       enableMetrics: true,
       enableHealthChecks: true,
       enableCorrelation: true,
-      endpoints: {
-        metrics: '/metrics',
-        health: '/health',
-        ready: '/health/ready',
-        live: '/health/live',
-        startup: '/health/startup',
-        trace: '/trace',
-        correlationStats: '/correlation/stats',
-      },
       ...config,
+      endpoints: {
+        ...defaultEndpoints,
+        ...config.endpoints,
+      },
     }
   }
 
@@ -516,16 +520,25 @@ export const ObservabilityUtils = {
   validateConfig: (config: ObservabilityConfig): string[] => {
     const errors: string[] = []
 
-    if (config.tracing?.sampleRate && (config.tracing.sampleRate < 0 || config.tracing.sampleRate > 1)) {
-      errors.push('Tracing sample rate must be between 0 and 1')
+    if (config.tracing?.sampleRate !== undefined) {
+      const rate = config.tracing.sampleRate
+      if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+        errors.push('Tracing sample rate must be between 0 and 1')
+      }
     }
 
-    if (config.metrics?.collectInterval && config.metrics.collectInterval < 1000) {
-      errors.push('Metrics collect interval must be at least 1000ms')
+    if (config.metrics?.collectInterval !== undefined) {
+      const interval = config.metrics.collectInterval
+      if (!Number.isFinite(interval) || interval < 1000) {
+        errors.push('Metrics collect interval must be at least 1000ms')
+      }
     }
 
-    if (config.healthChecks?.timeout && config.healthChecks.timeout < 100) {
-      errors.push('Health check timeout must be at least 100ms')
+    if (config.healthChecks?.timeout !== undefined) {
+      const timeout = config.healthChecks.timeout
+      if (!Number.isFinite(timeout) || timeout < 100) {
+        errors.push('Health check timeout must be at least 100ms')
+      }
     }
 
     return errors

@@ -17,6 +17,14 @@ export interface WebSocketClusterConfig {
   closeOnBackpressureLimit?: boolean
   idleTimeout?: number
   maxPayloadLength?: number
+  /** Allow client sockets to send __cluster__ control frames (default: false) */
+  allowClientClusterCommands?: boolean
+  /** Optional authorization hook for client __cluster__ control frames */
+  authorizeClusterCommand?: (connection: WebSocketConnection, message: ClusterMessage) => boolean
+  /** Expose unauthenticated /ws/stats endpoint (default: false) */
+  exposeStatsEndpoint?: boolean
+  /** Optional authorization hook for /ws/stats */
+  authorizeStats?: (request: Request) => boolean
 }
 
 export interface ClusterMessage {
@@ -63,11 +71,11 @@ export interface ClusterStats {
  * WebSocket cluster manager for distributing connections across workers
  */
 export class WebSocketCluster {
-  private config: Required<WebSocketClusterConfig>
+  private config: Required<Omit<WebSocketClusterConfig, 'authorizeClusterCommand' | 'authorizeStats'>> & Pick<WebSocketClusterConfig, 'authorizeClusterCommand' | 'authorizeStats'>
   private workers = new Map<string, Worker>()
   private connections = new Map<string, WebSocketConnection>()
   private rooms = new Map<string, WebSocketRoom>()
-  private messageHandlers = new Map<string, (...args: any[]) => any>()
+  private workerStatsMap = new Map<string, { connections: number, rooms: number, memoryUsage: number, uptime: number }>()
   private stats: ClusterStats
   private heartbeatTimer?: ReturnType<typeof setInterval>
   private isMainWorker: boolean
@@ -75,15 +83,18 @@ export class WebSocketCluster {
 
   constructor(config: WebSocketClusterConfig = {}) {
     this.config = {
-      workers: config.workers || Math.max(1, Math.floor(navigator.hardwareConcurrency / 2)),
-      maxConnections: config.maxConnections || 10000,
-      heartbeatInterval: config.heartbeatInterval || 30000,
+      workers: config.workers ?? Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2)),
+      maxConnections: config.maxConnections ?? 10000,
+      heartbeatInterval: config.heartbeatInterval ?? 30000,
       compression: config.compression ?? true,
-      backpressureLimit: config.backpressureLimit || 64 * 1024,
+      backpressureLimit: config.backpressureLimit ?? 64 * 1024,
       closeOnBackpressureLimit: config.closeOnBackpressureLimit ?? false,
-      idleTimeout: config.idleTimeout || 120000,
-      maxPayloadLength: config.maxPayloadLength || 16 * 1024 * 1024,
-      ...config,
+      idleTimeout: config.idleTimeout ?? 120000,
+      maxPayloadLength: config.maxPayloadLength ?? 16 * 1024 * 1024,
+      allowClientClusterCommands: config.allowClientClusterCommands ?? false,
+      authorizeClusterCommand: config.authorizeClusterCommand,
+      exposeStatsEndpoint: config.exposeStatsEndpoint ?? false,
+      authorizeStats: config.authorizeStats,
     }
 
     this.workerId = this.generateWorkerId()
@@ -106,13 +117,17 @@ export class WebSocketCluster {
     onError?: (ws: ServerWebSocket<any>, error: Error) => void
   } = {}): any {
     const server = Bun.serve({
-      port: options.port || 3000,
+      port: options.port ?? 3000,
       hostname: options.hostname || 'localhost',
 
       fetch: (req, server) => {
         const url = new URL(req.url)
 
         if (url.pathname === '/ws') {
+          if (this.connections.size >= this.config.maxConnections) {
+            return new Response('Service Unavailable: max connections reached', { status: 503 })
+          }
+
           const success = server.upgrade(req, {
             data: {
               connectionId: this.generateConnectionId(),
@@ -120,6 +135,7 @@ export class WebSocketCluster {
               connectedAt: Date.now(),
               rooms: new Set<string>(),
               metadata: {},
+              request: req,
             } as any,
           })
 
@@ -131,6 +147,15 @@ export class WebSocketCluster {
         }
 
         if (url.pathname === '/ws/stats') {
+          if (this.config.authorizeStats) {
+            if (!this.config.authorizeStats(req)) {
+              return new Response('Forbidden', { status: 403 })
+            }
+            return Response.json(this.getStats())
+          }
+          if (!this.config.exposeStatsEndpoint) {
+            return new Response('Not Found', { status: 404 })
+          }
           return Response.json(this.getStats())
         }
 
@@ -138,86 +163,123 @@ export class WebSocketCluster {
       },
 
       websocket: {
+        maxPayloadLength: this.config.maxPayloadLength,
+        idleTimeout: Math.max(1, Math.min(960, Math.ceil(this.config.idleTimeout / 1000))),
+        backpressureLimit: this.config.backpressureLimit,
+        closeOnBackpressureLimit: this.config.closeOnBackpressureLimit,
+        perMessageDeflate: this.config.compression,
 
         open: (ws) => {
-          const connectionId = (ws.data as any).connectionId
-          const connection: WebSocketConnection = {
-            id: connectionId,
-            workerId: this.workerId,
-            socket: ws,
-            rooms: new Set(),
-            metadata: (ws.data as any).metadata || {},
-            lastHeartbeat: Date.now(),
-            connected: true,
+          try {
+            const connectionId = (ws.data as any).connectionId
+            const connection: WebSocketConnection = {
+              id: connectionId,
+              workerId: this.workerId,
+              socket: ws,
+              rooms: new Set(),
+              metadata: (ws.data as any).metadata || {},
+              lastHeartbeat: Date.now(),
+              connected: true,
+            }
+
+            this.connections.set(connectionId, connection)
+            this.stats.totalConnections++
+            this.updateWorkerStats()
+
+            // Notify other workers about new connection
+            this.broadcastToWorkers({
+              type: 'join',
+              workerId: this.workerId,
+              data: { connectionId, metadata: connection.metadata },
+              timestamp: Date.now(),
+            })
+
+            options.onConnection?.(ws, (ws.data as any).request)
           }
-
-          this.connections.set(connectionId, connection)
-          this.stats.totalConnections++
-          this.updateWorkerStats()
-
-          // Notify other workers about new connection
-          this.broadcastToWorkers({
-            type: 'join',
-            workerId: this.workerId,
-            data: { connectionId, metadata: connection.metadata },
-            timestamp: Date.now(),
-          })
-
-          options.onConnection?.(ws, (ws.data as any).request)
+          catch (err) {
+            options.onError?.(ws, err instanceof Error ? err : new Error(String(err)))
+          }
         },
 
         message: (ws, message) => {
-          const connectionId = (ws.data as any).connectionId
-          const connection = this.connections.get(connectionId)
+          try {
+            const connectionId = (ws.data as any).connectionId
+            const connection = this.connections.get(connectionId)
 
-          if (!connection)
-            return
+            if (!connection)
+              return
 
-          connection.lastHeartbeat = Date.now()
-          this.stats.messagesReceived++
-          this.stats.bytesTransferred += typeof message === 'string' ? message.length : message.byteLength
+            connection.lastHeartbeat = Date.now()
+            this.stats.messagesReceived++
+            this.stats.bytesTransferred += typeof message === 'string' ? message.length : message.byteLength
 
-          // Handle internal cluster messages
-          if (typeof message === 'string' && message.startsWith('__cluster__')) {
-            this.handleClusterMessage(connection, JSON.parse(message.slice(11)))
-            return
+            // Only process client __cluster__ control frames when explicitly opted in
+            if (this.config.allowClientClusterCommands && typeof message === 'string' && message.startsWith('__cluster__')) {
+              let parsed: ClusterMessage
+              try {
+                parsed = JSON.parse(message.slice(11))
+              }
+              catch (parseErr) {
+                options.onError?.(ws, parseErr instanceof Error ? parseErr : new Error('Invalid cluster message JSON'))
+                return
+              }
+
+              if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+                return
+              }
+
+              if (this.config.authorizeClusterCommand && !this.config.authorizeClusterCommand(connection, parsed)) {
+                return
+              }
+
+              this.handleClusterMessage(connection, parsed)
+              return
+            }
+
+            options.onMessage?.(ws, message)
           }
-
-          options.onMessage?.(ws, message)
+          catch (err) {
+            options.onError?.(ws, err instanceof Error ? err : new Error(String(err)))
+          }
         },
 
         close: (ws, code, reason) => {
-          const connectionId = (ws.data as any).connectionId
-          const connection = this.connections.get(connectionId)
+          try {
+            const connectionId = (ws.data as any).connectionId
+            const connection = this.connections.get(connectionId)
 
-          if (connection) {
-            connection.connected = false
+            if (connection) {
+              connection.connected = false
 
-            // Remove from all rooms
-            connection.rooms.forEach((roomId) => {
-              this.leaveRoom(connectionId, roomId)
-            })
+              // Remove from all rooms
+              Array.from(connection.rooms).forEach((roomId) => {
+                this.leaveRoom(connectionId, roomId)
+              })
 
-            this.connections.delete(connectionId)
-            this.stats.totalConnections--
-            this.updateWorkerStats()
+              this.connections.delete(connectionId)
+              this.stats.totalConnections = Math.max(0, this.stats.totalConnections - 1)
+              this.updateWorkerStats()
 
-            // Notify other workers about disconnection
-            this.broadcastToWorkers({
-              type: 'leave',
-              workerId: this.workerId,
-              data: { connectionId },
-              timestamp: Date.now(),
-            })
+              // Notify other workers about disconnection
+              this.broadcastToWorkers({
+                type: 'leave',
+                workerId: this.workerId,
+                data: { connectionId },
+                timestamp: Date.now(),
+              })
+            }
+
+            options.onClose?.(ws, code, reason)
           }
-
-          options.onClose?.(ws, code, reason)
+          catch (err) {
+            options.onError?.(ws, err instanceof Error ? err : new Error(String(err)))
+          }
         },
 
       },
     })
 
-    console.log(`WebSocket cluster worker ${this.workerId} listening on ${options.hostname || 'localhost'}:${options.port || 3000}`)
+    console.log(`WebSocket cluster worker ${this.workerId} listening on ${options.hostname || 'localhost'}:${server.port}`)
     return server
   }
 
@@ -317,12 +379,16 @@ export class WebSocketCluster {
       }
     })
 
-    // Broadcast to other workers
+    // Broadcast to other workers (preserve binary Uint8Array payloads without .toString() corruption)
+    const ipcPayload = typeof message === 'string'
+      ? message
+      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+
     this.broadcastToWorkers({
       type: 'broadcast',
       workerId: this.workerId,
       roomId,
-      data: { message: message.toString(), excludeConnectionId },
+      data: { message: ipcPayload, excludeConnectionId },
       timestamp: Date.now(),
     })
 
@@ -348,12 +414,16 @@ export class WebSocketCluster {
       }
     }
 
-    // Try to send via other workers
+    // Try to send via other workers (preserve binary payloads)
+    const ipcPayload = typeof message === 'string'
+      ? message
+      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+
     this.broadcastToWorkers({
       type: 'direct',
       workerId: this.workerId,
       targetId: connectionId,
-      data: { message: message.toString() },
+      data: { message: ipcPayload },
       timestamp: Date.now(),
     })
 
@@ -365,7 +435,10 @@ export class WebSocketCluster {
    */
   getStats(): ClusterStats {
     this.updateWorkerStats()
-    return { ...this.stats }
+    return {
+      ...this.stats,
+      workerStats: Object.fromEntries(this.workerStatsMap.entries()),
+    }
   }
 
   /**
@@ -431,14 +504,14 @@ export class WebSocketCluster {
    * Generate unique connection ID
    */
   private generateConnectionId(): string {
-    return `conn_${this.workerId}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+    return `conn_${this.workerId}_${crypto.randomUUID()}`
   }
 
   /**
    * Generate unique worker ID
    */
   private generateWorkerId(): string {
-    return process.env.BUN_WORKER_ID || `worker_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+    return process.env.BUN_WORKER_ID || `worker_${crypto.randomUUID()}`
   }
 
   /**
@@ -462,22 +535,41 @@ export class WebSocketCluster {
     if (this.isMainWorker) {
       // Main worker spawns additional workers
       for (let i = 1; i < this.config.workers; i++) {
+        const childWorkerId = `worker_${i}`
         const worker = new Worker(new URL(import.meta.url), {
-          env: { ...process.env, BUN_WORKER_ID: `worker_${i}` },
+          env: { ...process.env, BUN_WORKER_ID: childWorkerId },
         })
 
         worker.onmessage = (event) => {
-          this.handleWorkerMessage(event.data)
+          const msg = event.data as ClusterMessage
+          this.handleWorkerMessage(msg)
+          // Relay message to all sibling workers except the sender
+          this.workers.forEach((sibling, siblingId) => {
+            if (siblingId !== childWorkerId && siblingId !== msg?.workerId) {
+              sibling.postMessage(msg)
+            }
+          })
         }
 
-        this.workers.set(`worker_${i}`, worker)
+        this.workers.set(childWorkerId, worker)
       }
     }
     else {
-      // Worker listens for messages from main worker
-      process.on('message', (message) => {
-        this.handleWorkerMessage(message as ClusterMessage)
-      })
+      // Web Worker listens via globalThis.onmessage (matching main's Worker.postMessage)
+      const workerScope = globalThis as unknown as {
+        onmessage?: (event: MessageEvent) => void
+        postMessage?: (message: any) => void
+      }
+      if (typeof workerScope.postMessage === 'function') {
+        workerScope.onmessage = (event: MessageEvent) => {
+          this.handleWorkerMessage(event.data as ClusterMessage)
+        }
+      }
+      else if (typeof process.on === 'function') {
+        process.on('message', (message) => {
+          this.handleWorkerMessage(message as ClusterMessage)
+        })
+      }
     }
   }
 
@@ -485,9 +577,12 @@ export class WebSocketCluster {
    * Handle messages from other workers
    */
   private handleWorkerMessage(message: ClusterMessage): void {
+    if (!message || typeof message !== 'object')
+      return
+
     switch (message.type) {
       case 'broadcast':
-        if (message.roomId && message.data?.message) {
+        if (message.roomId && message.data?.message !== undefined) {
           const room = this.rooms.get(message.roomId)
           if (room) {
             room.connections.forEach((connectionId) => {
@@ -504,7 +599,7 @@ export class WebSocketCluster {
         break
 
       case 'direct':
-        if (message.targetId && message.data?.message) {
+        if (message.targetId && message.data?.message !== undefined) {
           const connection = this.connections.get(message.targetId)
           if (connection && connection.connected) {
             connection.socket.send(message.data.message)
@@ -539,38 +634,40 @@ export class WebSocketCluster {
         break
 
       case 'stats':
-        // Handle stats updates from other workers. Bounded: with worker
-        // churn the per-worker entries would otherwise accumulate forever.
+        // Handle stats updates from other workers using a Map (prototype-safe & bounded)
         if (message.data && message.workerId) {
-          const workerIds = Object.keys(this.stats.workerStats)
-          if (workerIds.length >= 1000 && !(message.workerId in this.stats.workerStats)) {
-            delete this.stats.workerStats[workerIds[0]]
+          if (this.workerStatsMap.size >= 1000 && !this.workerStatsMap.has(message.workerId)) {
+            const oldestKey = this.workerStatsMap.keys().next().value
+            if (oldestKey !== undefined) {
+              this.workerStatsMap.delete(oldestKey)
+            }
           }
-          this.stats.workerStats[message.workerId] = message.data
+          this.workerStatsMap.set(message.workerId, message.data)
         }
         break
     }
   }
 
   /**
-   * Handle cluster messages from connections
+   * Handle cluster messages from connections (only reachable when allowClientClusterCommands is enabled)
    */
   private handleClusterMessage(connection: WebSocketConnection, message: ClusterMessage): void {
     switch (message.type) {
       case 'join':
-        if (message.roomId) {
+        if (typeof message.roomId === 'string' && message.roomId.length > 0) {
           this.joinRoom(connection.id, message.roomId, message.data || {})
         }
         break
 
       case 'leave':
-        if (message.roomId) {
+        if (typeof message.roomId === 'string' && message.roomId.length > 0) {
           this.leaveRoom(connection.id, message.roomId)
         }
         break
 
       case 'broadcast':
-        if (message.roomId && message.data?.message) {
+        // Sender must belong to the room it is broadcasting to
+        if (typeof message.roomId === 'string' && connection.rooms.has(message.roomId) && message.data?.message !== undefined) {
           this.broadcastToRoom(message.roomId, message.data.message, connection.id)
         }
         break
@@ -595,7 +692,13 @@ export class WebSocketCluster {
       })
     }
     else {
-      process.send?.(message)
+      const workerScope = globalThis as unknown as { postMessage?: (msg: any) => void }
+      if (typeof workerScope.postMessage === 'function') {
+        workerScope.postMessage(message)
+      }
+      else {
+        process.send?.(message)
+      }
     }
   }
 
@@ -636,12 +739,12 @@ export class WebSocketCluster {
    * Update worker statistics
    */
   private updateWorkerStats(): void {
-    this.stats.workerStats[this.workerId] = {
+    this.workerStatsMap.set(this.workerId, {
       connections: this.connections.size,
       rooms: this.rooms.size,
       memoryUsage: process.memoryUsage().heapUsed,
       uptime: process.uptime(),
-    }
+    })
   }
 }
 

@@ -5,12 +5,14 @@
  */
 
 import type { EnhancedRequest } from '../types'
+import process from 'node:process'
 
 export interface HealthCheckConfig {
   timeout?: number
   retries?: number
   interval?: number
   gracePeriod?: number
+  exposeDetails?: boolean
   dependencies?: DependencyConfig[]
   customChecks?: CustomHealthCheck[]
 }
@@ -171,16 +173,18 @@ export class HealthCheckManager {
       degraded: allResults.filter(r => r.status === 'degraded').length,
     }
 
-    // Determine overall status
+    // Determine overall status using explicit per-check criticality (concurrency-safe)
     let overallStatus: 'healthy' | 'unhealthy' | 'degraded' = 'healthy'
 
-    // Check for critical failures
-    const criticalFailures = allResults.some((result) => {
-      const isCritical = this.isCriticalCheck(result)
-      return isCritical && result.status === 'unhealthy'
+    const hasCriticalFailure = Object.entries(dependencies).some(([name, result]) => {
+      const cfg = this.dependencies.get(name)
+      return cfg?.critical !== false && result.status === 'unhealthy'
+    }) || Object.entries(checks).some(([name, result]) => {
+      const cfg = this.customChecks.get(name)
+      return cfg?.critical !== false && result.status === 'unhealthy'
     })
 
-    if (criticalFailures) {
+    if (hasCriticalFailure) {
       overallStatus = 'unhealthy'
     }
     else if (summary.unhealthy > 0 || summary.degraded > 0) {
@@ -256,10 +260,10 @@ export class HealthCheckManager {
       }
     }
 
-    try {
-      const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), config.timeout || this.config.timeout!)
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), config.timeout || this.config.timeout!)
 
+    try {
       const response = await fetch(config.url, {
         method: 'GET',
         signal: controller.signal,
@@ -268,7 +272,7 @@ export class HealthCheckManager {
         },
       })
 
-      clearTimeout(timeoutId)
+      await response.body?.cancel?.()
       const duration = Date.now() - startTime
 
       if (response.ok) {
@@ -308,102 +312,44 @@ export class HealthCheckManager {
         timestamp: Date.now(),
       }
     }
+    finally {
+      clearTimeout(timeoutId)
+    }
   }
 
   /**
-   * Check database dependency
+   * Check database dependency (requires explicit check() callback; fails closed otherwise)
    */
   private async checkDatabaseDependency(config: DependencyConfig): Promise<HealthCheckResult> {
-    const startTime = Date.now()
-
-    try {
-      // This is a placeholder - in real implementation, you'd use actual database clients
-      // For now, we'll simulate a database check
-      await new Promise(resolve => setTimeout(resolve, 10))
-
-      return {
-        status: 'healthy',
-        message: 'Database connection successful',
-        duration: Date.now() - startTime,
-        metadata: {
-          type: 'database',
-          ...config.metadata,
-        },
-        timestamp: Date.now(),
-      }
-    }
-    catch (error) {
-      return {
-        status: 'unhealthy',
-        message: 'Database connection failed',
-        error: error instanceof Error ? error.message : String(error),
-        duration: Date.now() - startTime,
-        timestamp: Date.now(),
-      }
+    return {
+      status: 'unhealthy',
+      message: `Database dependency "${config.name}" requires a check() callback`,
+      duration: 0,
+      timestamp: Date.now(),
     }
   }
 
   /**
-   * Check Redis dependency
+   * Check Redis dependency (requires explicit check() callback; fails closed otherwise)
    */
   private async checkRedisDependency(config: DependencyConfig): Promise<HealthCheckResult> {
-    const startTime = Date.now()
-
-    try {
-      // Placeholder for Redis check
-      await new Promise(resolve => setTimeout(resolve, 5))
-
-      return {
-        status: 'healthy',
-        message: 'Redis connection successful',
-        duration: Date.now() - startTime,
-        metadata: {
-          type: 'redis',
-          ...config.metadata,
-        },
-        timestamp: Date.now(),
-      }
-    }
-    catch (error) {
-      return {
-        status: 'unhealthy',
-        message: 'Redis connection failed',
-        error: error instanceof Error ? error.message : String(error),
-        duration: Date.now() - startTime,
-        timestamp: Date.now(),
-      }
+    return {
+      status: 'unhealthy',
+      message: `Redis dependency "${config.name}" requires a check() callback`,
+      duration: 0,
+      timestamp: Date.now(),
     }
   }
 
   /**
-   * Check queue dependency
+   * Check queue dependency (requires explicit check() callback; fails closed otherwise)
    */
   private async checkQueueDependency(config: DependencyConfig): Promise<HealthCheckResult> {
-    const startTime = Date.now()
-
-    try {
-      // Placeholder for queue check
-      await new Promise(resolve => setTimeout(resolve, 8))
-
-      return {
-        status: 'healthy',
-        message: 'Queue connection successful',
-        duration: Date.now() - startTime,
-        metadata: {
-          type: 'queue',
-          ...config.metadata,
-        },
-        timestamp: Date.now(),
-      }
-    }
-    catch (error) {
-      return {
-        status: 'unhealthy',
-        message: 'Queue connection failed',
-        error: error instanceof Error ? error.message : String(error),
-        duration: Date.now() - startTime,
-        timestamp: Date.now(),
-      }
+    return {
+      status: 'unhealthy',
+      message: `Queue dependency "${config.name}" requires a check() callback`,
+      duration: 0,
+      timestamp: Date.now(),
     }
   }
 
@@ -500,25 +446,12 @@ export class HealthCheckManager {
   }
 
   /**
-   * Check if a result is from a critical check
+   * Whether detailed error/metadata info should be exposed in HTTP health responses
    */
-  private isCriticalCheck(result: HealthCheckResult): boolean {
-    // Find the check configuration to determine if it's critical
-    for (const [name, config] of this.dependencies.entries()) {
-      const depResult = this.lastResults.get(`dep_${name}`)
-      if (depResult === result) {
-        return config.critical !== false
-      }
-    }
-
-    for (const [name, config] of this.customChecks.entries()) {
-      const checkResult = this.lastResults.get(`check_${name}`)
-      if (checkResult === result) {
-        return config.critical !== false
-      }
-    }
-
-    return true // Default to critical if not found
+  shouldExposeDetails(): boolean {
+    if (this.config.exposeDetails !== undefined)
+      return this.config.exposeDetails
+    return process.env.NODE_ENV !== 'production'
   }
 
   /**
@@ -563,6 +496,25 @@ export function getHealthManager(): HealthCheckManager | null {
   return globalHealthManager
 }
 
+function redactHealthStatus(health: HealthStatus): HealthStatus {
+  const redactMap = (map: Record<string, HealthCheckResult>): Record<string, HealthCheckResult> => {
+    const out: Record<string, HealthCheckResult> = {}
+    for (const [name, res] of Object.entries(map)) {
+      out[name] = {
+        status: res.status,
+        duration: res.duration,
+        timestamp: res.timestamp,
+      }
+    }
+    return out
+  }
+  return {
+    ...health,
+    checks: redactMap(health.checks),
+    dependencies: redactMap(health.dependencies),
+  }
+}
+
 /**
  * Health check endpoint handlers
  */
@@ -585,8 +537,9 @@ export const HealthEndpoints = {
     try {
       const health = await manager.checkHealth()
       const status = health.status === 'healthy' ? 200 : health.status === 'degraded' ? 200 : 503
+      const payload = manager.shouldExposeDetails() ? health : redactHealthStatus(health)
 
-      return new Response(JSON.stringify(health, null, 2), {
+      return new Response(JSON.stringify(payload, null, 2), {
         status,
         headers: {
           'Content-Type': 'application/json',
@@ -595,10 +548,11 @@ export const HealthEndpoints = {
       })
     }
     catch (error) {
+      const expose = manager.shouldExposeDetails()
       return new Response(JSON.stringify({
         status: 'unhealthy',
         message: 'Health check failed',
-        error: error instanceof Error ? error.message : String(error),
+        ...(expose ? { error: error instanceof Error ? error.message : String(error) } : {}),
         timestamp: Date.now(),
       }), {
         status: 503,
@@ -608,7 +562,7 @@ export const HealthEndpoints = {
   },
 
   /**
-   * Readiness probe endpoint
+   * Readiness probe endpoint (fails only on critical dependency/check failures)
    */
   ready: async (_req: EnhancedRequest): Promise<Response> => {
     const manager = getHealthManager()
@@ -619,12 +573,7 @@ export const HealthEndpoints = {
     try {
       const health = await manager.checkHealth()
 
-      // Ready if all critical dependencies are healthy
-      const criticalFailures = Object.values(health.dependencies).some(dep =>
-        dep.status === 'unhealthy',
-      )
-
-      if (criticalFailures) {
+      if (health.status === 'unhealthy') {
         return new Response('Service not ready', { status: 503 })
       }
 
@@ -645,7 +594,7 @@ export const HealthEndpoints = {
   },
 
   /**
-   * Startup probe endpoint
+   * Startup probe endpoint (succeeds once service passes critical health checks)
    */
   startup: async (_req: EnhancedRequest): Promise<Response> => {
     const manager = getHealthManager()
@@ -653,15 +602,16 @@ export const HealthEndpoints = {
       return new Response('Service not started', { status: 503 })
     }
 
-    // Check if service has been running for at least the grace period
-    const uptime = manager.getUptime()
-    const gracePeriod = 60 // 60 seconds default grace period
-
-    if (uptime < gracePeriod) {
+    try {
+      const health = await manager.checkHealth()
+      if (health.status === 'unhealthy') {
+        return new Response('Service starting up', { status: 503 })
+      }
+      return new Response('OK', { status: 200 })
+    }
+    catch {
       return new Response('Service starting up', { status: 503 })
     }
-
-    return new Response('OK', { status: 200 })
   },
 }
 

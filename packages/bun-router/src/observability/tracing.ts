@@ -14,12 +14,59 @@ export interface TraceConfig {
   endpoint?: string
   headers?: Record<string, string>
   sampleRate?: number
+  maxTraces?: number
   enableConsoleExporter?: boolean
   enableJaegerExporter?: boolean
   enableOTLPExporter?: boolean
   jaegerEndpoint?: string
   otlpEndpoint?: string
   attributes?: Record<string, any>
+}
+
+const SENSITIVE_QUERY_KEYS = new Set([
+  'token',
+  'access_token',
+  'refresh_token',
+  'api_key',
+  'apikey',
+  'key',
+  'secret',
+  'password',
+  'passwd',
+  'pwd',
+  'auth',
+  'authorization',
+  'jwt',
+  'session',
+  'session_id',
+  'sid',
+])
+
+function redactUrlForSpan(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        parsed.searchParams.set(key, '[REDACTED]')
+      }
+    }
+    if (parsed.password)
+      parsed.password = 'REDACTED'
+    return parsed.toString()
+  }
+  catch {
+    return rawUrl.split('?')[0]
+  }
+}
+
+function randomHexBytes(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength)
+  crypto.getRandomValues(bytes)
+  let hex = ''
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0')
+  }
+  return hex
 }
 
 export interface SpanContext {
@@ -55,6 +102,7 @@ export interface TraceData {
   duration?: number
   serviceName: string
   environment: string
+  sampled?: boolean
 }
 
 /**
@@ -64,31 +112,31 @@ export class DistributedTracer {
   private config: TraceConfig
   private activeSpans: Map<string, Span> = new Map()
   private traces: Map<string, TraceData> = new Map()
-  private spanCounter = 0
+  private readonly maxTraces: number
 
   constructor(config: TraceConfig) {
     this.config = {
       sampleRate: 1.0,
       environment: 'development',
       enableConsoleExporter: true,
+      maxTraces: 5000,
       ...config,
     }
+    this.maxTraces = Math.max(1, this.config.maxTraces ?? 5000)
   }
 
   /**
-   * Generate trace ID
+   * Generate cryptographically random 16-byte (32-hex) trace ID
    */
   generateTraceId(): string {
-    return Array.from({ length: 32 }, () =>
-      Math.floor(Math.random() * 16).toString(16)).join('')
+    return randomHexBytes(16)
   }
 
   /**
-   * Generate span ID
+   * Generate cryptographically random 8-byte (16-hex) span ID
    */
   generateSpanId(): string {
-    return Array.from({ length: 16 }, () =>
-      Math.floor(Math.random() * 16).toString(16)).join('')
+    return randomHexBytes(8)
   }
 
   /**
@@ -116,14 +164,24 @@ export class DistributedTracer {
 
     this.activeSpans.set(spanId, span)
 
-    // Initialize trace data if not exists
+    // Initialize trace data if not exists (with bounded capacity)
     if (!this.traces.has(traceId)) {
+      if (this.traces.size >= this.maxTraces) {
+        const oldestKey = this.traces.keys().next().value
+        if (oldestKey !== undefined) {
+          this.traces.delete(oldestKey)
+        }
+      }
+      const sampled = parentContext !== undefined
+        ? (parentContext.flags & 1) === 1
+        : this.shouldSample()
       this.traces.set(traceId, {
         traceId,
         spans: [],
         startTime: Date.now(),
         serviceName: this.config.serviceName,
         environment: this.config.environment || 'development',
+        sampled,
       })
     }
 
@@ -134,10 +192,11 @@ export class DistributedTracer {
    * Start a child span
    */
   startChildSpan(operationName: string, parentSpan: Span): Span {
+    const parentTrace = this.traces.get(parentSpan.traceId)
     return this.startTrace(operationName, {
       traceId: parentSpan.traceId,
       spanId: parentSpan.spanId,
-      flags: 1,
+      flags: parentTrace?.sampled === false ? 0 : 1,
     })
   }
 
@@ -162,8 +221,9 @@ export class DistributedTracer {
 
     this.activeSpans.delete(span.spanId)
 
-    // Export span if sampling allows
-    if (this.shouldSample()) {
+    // Export span consistently with trace-level sampling decision
+    const isSampled = trace?.sampled ?? this.shouldSample()
+    if (isSampled) {
       this.exportSpan(span)
     }
   }
@@ -236,17 +296,23 @@ export class DistributedTracer {
    * Parse W3C traceparent header
    */
   private parseTraceParent(traceParent: string): SpanContext | null {
-    const parts = traceParent.split('-')
+    const parts = traceParent.trim().split('-')
     if (parts.length !== 4)
       return null
 
     const [version, traceId, spanId, flags] = parts
     if (version !== '00')
       return null
+    if (!/^[0-9a-f]{32}$/i.test(traceId) || /^0+$/.test(traceId))
+      return null
+    if (!/^[0-9a-f]{16}$/i.test(spanId) || /^0+$/.test(spanId))
+      return null
+    if (!/^[0-9a-f]{2}$/i.test(flags))
+      return null
 
     return {
-      traceId,
-      spanId,
+      traceId: traceId.toLowerCase(),
+      spanId: spanId.toLowerCase(),
       flags: Number.parseInt(flags, 16),
     }
   }
@@ -290,10 +356,15 @@ export class DistributedTracer {
   }
 
   /**
-   * Check if span should be sampled
+   * Check if trace should be sampled
    */
   private shouldSample(): boolean {
-    return Math.random() < (this.config.sampleRate || 1.0)
+    const rate = this.config.sampleRate ?? 1.0
+    if (rate <= 0)
+      return false
+    if (rate >= 1)
+      return true
+    return Math.random() < rate
   }
 
   /**
@@ -359,7 +430,7 @@ export class DistributedTracer {
         },
       }
 
-      await fetch(`${this.config.jaegerEndpoint}/api/traces`, {
+      const res = await fetch(`${this.config.jaegerEndpoint}/api/traces`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -372,6 +443,7 @@ export class DistributedTracer {
           }],
         }),
       })
+      await res.body?.cancel?.()
     }
     catch (error) {
       console.error('Failed to export to Jaeger:', error)
@@ -379,18 +451,21 @@ export class DistributedTracer {
   }
 
   /**
-   * Export to OTLP endpoint
+   * Export to OTLP/HTTP JSON endpoint (OTLP v1 spec)
    */
   private async exportToOTLP(span: Span): Promise<void> {
     try {
+      const startNano = (BigInt(Math.trunc(span.startTime)) * 1_000_000n).toString()
+      const endNano = (BigInt(Math.trunc(span.endTime || span.startTime)) * 1_000_000n).toString()
+
       const otlpSpan = {
-        traceId: this.hexToBytes(span.traceId),
-        spanId: this.hexToBytes(span.spanId),
-        parentSpanId: span.parentSpanId ? this.hexToBytes(span.parentSpanId) : undefined,
+        traceId: span.traceId,
+        spanId: span.spanId,
+        parentSpanId: span.parentSpanId || undefined,
         name: span.operationName,
-        kind: 1, // SPAN_KIND_SERVER
-        startTimeUnixNano: span.startTime * 1000000,
-        endTimeUnixNano: (span.endTime || span.startTime) * 1000000,
+        kind: 2, // SPAN_KIND_SERVER
+        startTimeUnixNano: startNano,
+        endTimeUnixNano: endNano,
         attributes: Object.entries(span.tags).map(([key, value]) => ({
           key,
           value: {
@@ -398,7 +473,7 @@ export class DistributedTracer {
           },
         })),
         events: span.logs.map(log => ({
-          timeUnixNano: log.timestamp * 1000000,
+          timeUnixNano: (BigInt(Math.trunc(log.timestamp)) * 1_000_000n).toString(),
           name: 'log',
           attributes: Object.entries(log.fields).map(([key, value]) => ({
             key,
@@ -411,10 +486,10 @@ export class DistributedTracer {
         },
       }
 
-      await fetch(`${this.config.otlpEndpoint}/v1/traces`, {
+      const res = await fetch(`${this.config.otlpEndpoint}/v1/traces`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/x-protobuf',
+          'Content-Type': 'application/json',
           ...this.config.headers,
         },
         body: JSON.stringify({
@@ -425,8 +500,8 @@ export class DistributedTracer {
                 { key: 'service.version', value: { stringValue: this.config.serviceVersion || '1.0.0' } },
               ],
             },
-            instrumentationLibrarySpans: [{
-              instrumentationLibrary: {
+            scopeSpans: [{
+              scope: {
                 name: 'bun-router',
                 version: '1.0.0',
               },
@@ -435,21 +510,11 @@ export class DistributedTracer {
           }],
         }),
       })
+      await res.body?.cancel?.()
     }
     catch (error) {
       console.error('Failed to export to OTLP:', error)
     }
-  }
-
-  /**
-   * Convert hex string to bytes
-   */
-  private hexToBytes(hex: string): Uint8Array {
-    const bytes = new Uint8Array(hex.length / 2)
-    for (let i = 0; i < hex.length; i += 2) {
-      bytes[i / 2] = Number.parseInt(hex.substr(i, 2), 16)
-    }
-    return bytes
   }
 
   /**
@@ -523,10 +588,10 @@ export function createTracingMiddleware(_config?: Partial<TraceConfig>) {
     // Start span for this request
     const span = tracer.startTrace(`${req.method} ${new URL(req.url).pathname}`, parentContext || undefined)
 
-    // Add request tags
+    // Add request tags (redacting sensitive query parameters)
     tracer.setSpanTags(span, {
       'http.method': req.method,
-      'http.url': req.url,
+      'http.url': redactUrlForSpan(req.url),
       'http.user_agent': req.headers.get('user-agent') || '',
       'http.remote_addr': clientAddress(req) ?? 'unknown',
     })

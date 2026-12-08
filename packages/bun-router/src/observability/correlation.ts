@@ -11,11 +11,20 @@ export interface CorrelationConfig {
   headerName?: string
   generateId?: () => string
   propagateHeaders?: string[]
+  /** Origins allowed to receive propagated identity headers (e.g. ['https://internal.example.com']) */
+  trustedOrigins?: string[]
   enableLogging?: boolean
   logLevel?: 'debug' | 'info' | 'warn' | 'error'
   maxIdLength?: number
+  maxContexts?: number
+  maxServiceCallsPerContext?: number
   validateId?: (id: string) => boolean
+  /** Optional authorization guard for the trace inspection endpoint */
+  authorizeTraceEndpoint?: (req: EnhancedRequest) => boolean
 }
+
+const IDENTITY_HEADERS = new Set(['x-user-id', 'x-session-id', 'authorization', 'cookie'])
+const SENSITIVE_RESPONSE_HEADERS = new Set(['set-cookie', 'authorization', 'www-authenticate', 'x-api-key'])
 
 export interface CorrelationContext {
   correlationId: string
@@ -62,36 +71,61 @@ export class CorrelationManager {
         'x-request-id',
         'x-trace-id',
         'x-span-id',
-        'x-user-id',
-        'x-session-id',
       ],
       enableLogging: true,
       logLevel: 'info',
       maxIdLength: 128,
+      maxContexts: 10000,
+      maxServiceCallsPerContext: 500,
       validateId: this.isValidId,
       ...config,
     }
   }
 
   /**
-   * Generate UUID v4
+   * Generate cryptographically secure UUID v4
    */
   private generateUUID(): string {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-      const r = Math.random() * 16 | 0
-      const v = c === 'x' ? r : (r & 0x3 | 0x8)
-      return v.toString(16)
-    })
+    return crypto.randomUUID()
   }
 
   /**
    * Validate correlation ID format
    */
   private isValidId(id: string): boolean {
+    const maxLen = this.config?.maxIdLength ?? 128
     return typeof id === 'string'
       && id.length > 0
-      && id.length <= 128
-      && /^[\w\-]+$/.test(id)
+      && id.length <= maxLen
+      && /^[\w-]+$/.test(id)
+  }
+
+  private storeContext(correlationId: string, context: CorrelationContext): void {
+    const maxContexts = this.config.maxContexts ?? 10000
+    if (!this.contexts.has(correlationId) && this.contexts.size >= maxContexts) {
+      // Evict oldest inactive context, or oldest context if all active
+      let evicted = false
+      for (const id of this.contexts.keys()) {
+        if (!this.activeRequests.has(id)) {
+          this.contexts.delete(id)
+          this.serviceCalls.delete(id)
+          evicted = true
+          break
+        }
+      }
+      if (!evicted) {
+        const oldest = this.contexts.keys().next().value
+        if (oldest !== undefined) {
+          this.contexts.delete(oldest)
+          this.serviceCalls.delete(oldest)
+        }
+      }
+    }
+    this.contexts.set(correlationId, context)
+  }
+
+  getConfig(): CorrelationConfig {
+    return this.config
   }
 
   /**
@@ -110,8 +144,11 @@ export class CorrelationManager {
       correlationId = this.config.generateId!()
     }
 
-    // Extract other correlation headers
-    const parentId = headers.get('x-parent-id')
+    // Extract other correlation headers (reject self-referential parentId)
+    const rawParentId = headers.get('x-parent-id')
+    const parentId = rawParentId && rawParentId !== correlationId && this.config.validateId!(rawParentId)
+      ? rawParentId
+      : null
     const spanId = headers.get('x-span-id')
     const traceId = headers.get('x-trace-id')
     const userId = headers.get('x-user-id')
@@ -148,8 +185,8 @@ export class CorrelationManager {
       headers: propagationHeaders,
     }
 
-    // Store context
-    this.contexts.set(correlationId, context)
+    // Store context (bounded)
+    this.storeContext(correlationId, context)
     this.activeRequests.add(correlationId)
 
     // Log context creation
@@ -225,7 +262,7 @@ export class CorrelationManager {
       },
     }
 
-    this.contexts.set(childId, childContext)
+    this.storeContext(childId, childContext)
     this.activeRequests.add(childId)
 
     return childContext
@@ -241,6 +278,10 @@ export class CorrelationManager {
     }
 
     const calls = this.serviceCalls.get(call.correlationId) || []
+    const maxCalls = this.config.maxServiceCallsPerContext ?? 500
+    if (calls.length >= maxCalls) {
+      calls.shift()
+    }
     calls.push(serviceCall)
     this.serviceCalls.set(call.correlationId, calls)
 
@@ -340,7 +381,10 @@ export class CorrelationManager {
 
     return {
       fetch: async (url: string, options: RequestInit = {}): Promise<Response> => {
-        const serviceName = new URL(url).hostname
+        const parsedTarget = new URL(url)
+        const serviceName = parsedTarget.hostname
+        const isTrustedOrigin = Array.isArray(this.config.trustedOrigins)
+          && this.config.trustedOrigins.includes(parsedTarget.origin)
 
         // Record service call start
         this.recordServiceCall({
@@ -351,9 +395,12 @@ export class CorrelationManager {
           parentId: context.correlationId,
         })
 
-        // Add correlation headers
+        // Add correlation headers (never leak identity headers to untrusted origins)
         const headers = new Headers(options.headers)
         Object.entries(context.headers).forEach(([key, value]) => {
+          if (!isTrustedOrigin && IDENTITY_HEADERS.has(key.toLowerCase())) {
+            return
+          }
           headers.set(key, value)
         })
 
@@ -363,6 +410,14 @@ export class CorrelationManager {
             headers,
           })
 
+          // Redact sensitive response headers before storing in trace metadata
+          const safeResponseHeaders: Record<string, string> = {}
+          response.headers.forEach((value, key) => {
+            safeResponseHeaders[key] = SENSITIVE_RESPONSE_HEADERS.has(key.toLowerCase())
+              ? '[REDACTED]'
+              : value
+          })
+
           // Record completion
           this.completeServiceCall(
             correlationId,
@@ -370,7 +425,7 @@ export class CorrelationManager {
             response.status,
             response.ok ? undefined : `HTTP ${response.status}`,
             {
-              responseHeaders: Object.fromEntries(response.headers.entries()),
+              responseHeaders: safeResponseHeaders,
             },
           )
 
@@ -429,17 +484,25 @@ export class CorrelationManager {
   }
 
   /**
-   * Get full trace tree
+   * Get full trace tree (cycle-safe with visited set)
    */
   getFullTrace(rootCorrelationId: string): any {
+    const visited = new Set<string>()
     const buildTrace = (correlationId: string): any => {
+      if (visited.has(correlationId))
+        return null
+      visited.add(correlationId)
+
       const trace = this.getTrace(correlationId)
       if (!trace)
         return null
 
       return {
         ...trace,
-        children: trace.children.map(childId => buildTrace(childId)).filter(Boolean),
+        children: trace.children
+          .filter(childId => !visited.has(childId))
+          .map(childId => buildTrace(childId))
+          .filter(Boolean),
       }
     }
 
@@ -636,17 +699,66 @@ export const CorrelationHelpers = {
   },
 }
 
+function sanitizeTraceForResponse(node: any): any {
+  if (!node)
+    return node
+  const sanitizedContext = node.context
+    ? {
+        correlationId: node.context.correlationId,
+        parentId: node.context.parentId,
+        spanId: node.context.spanId,
+        traceId: node.context.traceId,
+        requestId: node.context.requestId,
+        startTime: node.context.startTime,
+        metadata: node.context.metadata
+          ? {
+              method: node.context.metadata.method,
+              status: node.context.metadata.status,
+              duration: node.context.metadata.duration,
+              serviceName: node.context.metadata.serviceName,
+            }
+          : {},
+      }
+    : undefined
+
+  const sanitizedCalls = Array.isArray(node.serviceCalls)
+    ? node.serviceCalls.map((call: ServiceCall) => ({
+        serviceName: call.serviceName,
+        method: call.method,
+        correlationId: call.correlationId,
+        startTime: call.startTime,
+        endTime: call.endTime,
+        duration: call.duration,
+        status: call.status,
+        error: call.error,
+      }))
+    : []
+
+  return {
+    context: sanitizedContext,
+    serviceCalls: sanitizedCalls,
+    children: Array.isArray(node.children)
+      ? node.children.map(sanitizeTraceForResponse)
+      : [],
+  }
+}
+
 /**
  * Correlation endpoint handlers
  */
 export const CorrelationEndpoints = {
   /**
-   * Get correlation trace endpoint
+   * Get correlation trace endpoint (requires authorization or redacts sensitive fields)
    */
   trace: async (req: EnhancedRequest): Promise<Response> => {
     const manager = getCorrelationManager()
     if (!manager) {
       return new Response('Correlation not initialized', { status: 500 })
+    }
+
+    const authz = manager.getConfig().authorizeTraceEndpoint
+    if (authz && !authz(req)) {
+      return new Response('Forbidden', { status: 403 })
     }
 
     const url = new URL(req.url)
@@ -661,7 +773,9 @@ export const CorrelationEndpoints = {
       return new Response('Trace not found', { status: 404 })
     }
 
-    return new Response(JSON.stringify(trace, null, 2), {
+    const payload = authz ? trace : sanitizeTraceForResponse(trace)
+
+    return new Response(JSON.stringify(payload, null, 2), {
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache',

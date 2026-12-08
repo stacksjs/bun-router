@@ -14,6 +14,32 @@ export interface MetricConfig {
   collectInterval?: number
   maxHistogramBuckets?: number
   maxSummaryAge?: number
+  maxCardinality?: number
+}
+
+function escapePrometheusLabelValue(value: string): string {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+}
+
+function escapePrometheusHelp(help: string): string {
+  return String(help)
+    .replace(/\\/g, '\\\\')
+    .replace(/\n/g, '\\n')
+}
+
+function formatPrometheusLabels(base: MetricLabels, extra: MetricLabels = {}): string {
+  const merged = { ...base, ...extra }
+  const entries = Object.entries(merged)
+  if (entries.length === 0)
+    return ''
+  return entries
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}="${escapePrometheusLabelValue(v)}"`)
+    .join(',')
 }
 
 export interface MetricLabels {
@@ -48,7 +74,7 @@ export abstract class Metric {
 
   abstract getValue(): number | string
   abstract reset(): void
-  abstract toPrometheusString(): string
+  abstract toPrometheusString(metricName?: string): string
 }
 
 /**
@@ -57,17 +83,26 @@ export abstract class Metric {
 export class Counter extends Metric {
   private value = 0
   private labeledCounters = new Map<string, number>()
+  private readonly maxCardinality: number
 
-  constructor(name: string, help: string, labels: MetricLabels = {}) {
+  constructor(name: string, help: string, labels: MetricLabels = {}, maxCardinality = 1000) {
     super(name, help, 'counter', labels)
+    this.maxCardinality = maxCardinality
   }
 
   inc(value = 1, labels: MetricLabels = {}): void {
+    if (value < 0 || !Number.isFinite(value))
+      return
     if (Object.keys(labels).length === 0) {
       this.value += value
     }
     else {
       const key = this.getLabelKey(labels)
+      if (!this.labeledCounters.has(key) && this.labeledCounters.size >= this.maxCardinality) {
+        const overflowKey = formatPrometheusLabels(this.labels, { __overflow__: 'true' })
+        this.labeledCounters.set(overflowKey, (this.labeledCounters.get(overflowKey) || 0) + value)
+        return
+      }
       this.labeledCounters.set(key, (this.labeledCounters.get(key) || 0) + value)
     }
   }
@@ -82,25 +117,23 @@ export class Counter extends Metric {
   }
 
   private getLabelKey(labels: MetricLabels): string {
-    return Object.entries({ ...this.labels, ...labels })
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${k}="${v}"`)
-      .join(',')
+    return formatPrometheusLabels(this.labels, labels)
   }
 
-  toPrometheusString(): string {
-    let output = `# HELP ${this.name} ${this.help}\n`
-    output += `# TYPE ${this.name} counter\n`
+  toPrometheusString(metricName?: string): string {
+    const name = metricName || this.name
+    let output = `# HELP ${name} ${escapePrometheusHelp(this.help)}\n`
+    output += `# TYPE ${name} counter\n`
 
     if (this.labeledCounters.size === 0) {
       const labelStr = Object.keys(this.labels).length > 0
         ? `{${this.getLabelKey(this.labels)}}`
         : ''
-      output += `${this.name}${labelStr} ${this.value}\n`
+      output += `${name}${labelStr} ${this.value}\n`
     }
     else {
       for (const [labelKey, value] of this.labeledCounters.entries()) {
-        output += `${this.name}{${labelKey}} ${value}\n`
+        output += `${name}{${labelKey}} ${value}\n`
       }
     }
 
@@ -114,27 +147,39 @@ export class Counter extends Metric {
 export class Gauge extends Metric {
   private value = 0
   private labeledGauges = new Map<string, number>()
+  private readonly maxCardinality: number
 
-  constructor(name: string, help: string, labels: MetricLabels = {}) {
+  constructor(name: string, help: string, labels: MetricLabels = {}, maxCardinality = 1000) {
     super(name, help, 'gauge', labels)
+    this.maxCardinality = maxCardinality
   }
 
   set(value: number, labels: MetricLabels = {}): void {
+    if (!Number.isFinite(value))
+      return
     if (Object.keys(labels).length === 0) {
       this.value = value
     }
     else {
       const key = this.getLabelKey(labels)
+      if (!this.labeledGauges.has(key) && this.labeledGauges.size >= this.maxCardinality) {
+        return
+      }
       this.labeledGauges.set(key, value)
     }
   }
 
   inc(value = 1, labels: MetricLabels = {}): void {
+    if (!Number.isFinite(value))
+      return
     if (Object.keys(labels).length === 0) {
       this.value += value
     }
     else {
       const key = this.getLabelKey(labels)
+      if (!this.labeledGauges.has(key) && this.labeledGauges.size >= this.maxCardinality) {
+        return
+      }
       this.labeledGauges.set(key, (this.labeledGauges.get(key) || 0) + value)
     }
   }
@@ -153,25 +198,23 @@ export class Gauge extends Metric {
   }
 
   private getLabelKey(labels: MetricLabels): string {
-    return Object.entries({ ...this.labels, ...labels })
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${k}="${v}"`)
-      .join(',')
+    return formatPrometheusLabels(this.labels, labels)
   }
 
-  toPrometheusString(): string {
-    let output = `# HELP ${this.name} ${this.help}\n`
-    output += `# TYPE ${this.name} gauge\n`
+  toPrometheusString(metricName?: string): string {
+    const name = metricName || this.name
+    let output = `# HELP ${name} ${escapePrometheusHelp(this.help)}\n`
+    output += `# TYPE ${name} gauge\n`
 
     if (this.labeledGauges.size === 0) {
       const labelStr = Object.keys(this.labels).length > 0
         ? `{${this.getLabelKey(this.labels)}}`
         : ''
-      output += `${this.name}${labelStr} ${this.value}\n`
+      output += `${name}${labelStr} ${this.value}\n`
     }
     else {
       for (const [labelKey, value] of this.labeledGauges.entries()) {
-        output += `${this.name}{${labelKey}} ${value}\n`
+        output += `${name}{${labelKey}} ${value}\n`
       }
     }
 
@@ -179,22 +222,32 @@ export class Gauge extends Metric {
   }
 }
 
+interface HistogramSeries {
+  buckets: Map<number, number>
+  sum: number
+  count: number
+}
+
 /**
  * Histogram metric - tracks distribution of values
  */
 export class Histogram extends Metric {
   private buckets: Map<number, number> = new Map()
+  private labeledSeries = new Map<string, HistogramSeries>()
   private sum = 0
   private count = 0
   private readonly bucketBounds: number[]
+  private readonly maxCardinality: number
 
   constructor(
     name: string,
     help: string,
     buckets: number[] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
     labels: MetricLabels = {},
+    maxCardinality = 1000,
   ) {
     super(name, help, 'histogram', labels)
+    this.maxCardinality = maxCardinality
     this.bucketBounds = [...buckets, Infinity].sort((a, b) => a - b)
 
     // Initialize buckets
@@ -203,14 +256,44 @@ export class Histogram extends Metric {
     }
   }
 
-  observe(value: number, _labels: MetricLabels = {}): void {
+  private createSeries(): HistogramSeries {
+    const buckets = new Map<number, number>()
+    for (const bound of this.bucketBounds) {
+      buckets.set(bound, 0)
+    }
+    return { buckets, sum: 0, count: 0 }
+  }
+
+  observe(value: number, labels: MetricLabels = {}): void {
+    if (!Number.isFinite(value))
+      return
+
     this.sum += value
     this.count++
 
-    // Increment appropriate buckets
+    // Increment aggregate buckets
     for (const bound of this.bucketBounds) {
       if (value <= bound) {
         this.buckets.set(bound, (this.buckets.get(bound) || 0) + 1)
+      }
+    }
+
+    if (Object.keys(labels).length > 0) {
+      let key = formatPrometheusLabels(this.labels, labels)
+      if (!this.labeledSeries.has(key) && this.labeledSeries.size >= this.maxCardinality) {
+        key = formatPrometheusLabels(this.labels, { __overflow__: 'true' })
+      }
+      let series = this.labeledSeries.get(key)
+      if (!series) {
+        series = this.createSeries()
+        this.labeledSeries.set(key, series)
+      }
+      series.sum += value
+      series.count++
+      for (const bound of this.bucketBounds) {
+        if (value <= bound) {
+          series.buckets.set(bound, (series.buckets.get(bound) || 0) + 1)
+        }
       }
     }
   }
@@ -234,32 +317,53 @@ export class Histogram extends Metric {
   reset(): void {
     this.sum = 0
     this.count = 0
+    this.labeledSeries.clear()
     for (const bound of this.bucketBounds) {
       this.buckets.set(bound, 0)
     }
   }
 
-  toPrometheusString(): string {
-    let output = `# HELP ${this.name} ${this.help}\n`
-    output += `# TYPE ${this.name} histogram\n`
+  toPrometheusString(metricName?: string): string {
+    const name = metricName || this.name
+    let output = `# HELP ${name} ${escapePrometheusHelp(this.help)}\n`
+    output += `# TYPE ${name} histogram\n`
 
-    const labelStr = Object.keys(this.labels).length > 0
-      ? `{${Object.entries(this.labels).map(([k, v]) => `${k}="${v}"`).join(',')}}`
-      : ''
+    if (this.labeledSeries.size > 0) {
+      for (const [labelKey, series] of this.labeledSeries.entries()) {
+        for (const [bound, count] of series.buckets.entries()) {
+          const le = bound === Infinity ? '+Inf' : bound.toString()
+          const bucketLabels = labelKey ? `{${labelKey},le="${le}"}` : `{le="${le}"}`
+          output += `${name}_bucket${bucketLabels} ${count}\n`
+        }
+        const seriesLabels = labelKey ? `{${labelKey}}` : ''
+        output += `${name}_sum${seriesLabels} ${series.sum}\n`
+        output += `${name}_count${seriesLabels} ${series.count}\n`
+      }
+      return output
+    }
+
+    const baseLabels = formatPrometheusLabels(this.labels)
+    const labelStr = baseLabels ? `{${baseLabels}}` : ''
 
     // Output buckets
     for (const [bound, count] of this.buckets.entries()) {
       const le = bound === Infinity ? '+Inf' : bound.toString()
-      const bucketLabels = labelStr ? `{${labelStr.slice(1, -1)},le="${le}"}` : `{le="${le}"}`
-      output += `${this.name}_bucket${bucketLabels} ${count}\n`
+      const bucketLabels = baseLabels ? `{${baseLabels},le="${le}"}` : `{le="${le}"}`
+      output += `${name}_bucket${bucketLabels} ${count}\n`
     }
 
     // Output sum and count
-    output += `${this.name}_sum${labelStr} ${this.sum}\n`
-    output += `${this.name}_count${labelStr} ${this.count}\n`
+    output += `${name}_sum${labelStr} ${this.sum}\n`
+    output += `${name}_count${labelStr} ${this.count}\n`
 
     return output
   }
+}
+
+interface SummarySeries {
+  observations: Array<{ value: number, timestamp: number }>
+  sum: number
+  count: number
 }
 
 /**
@@ -267,10 +371,13 @@ export class Histogram extends Metric {
  */
 export class Summary extends Metric {
   private observations: Array<{ value: number, timestamp: number }> = []
+  private labeledSeries = new Map<string, SummarySeries>()
   private sum = 0
   private count = 0
   private readonly quantiles: number[]
   private readonly maxAge: number
+  private readonly maxCardinality: number
+  private readonly maxObservations = 10000
 
   constructor(
     name: string,
@@ -278,20 +385,47 @@ export class Summary extends Metric {
     quantiles: number[] = [0.5, 0.9, 0.95, 0.99],
     maxAge = 600000, // 10 minutes
     labels: MetricLabels = {},
+    maxCardinality = 1000,
   ) {
     super(name, help, 'summary', labels)
-    this.quantiles = quantiles.sort((a, b) => a - b)
+    this.quantiles = [...quantiles].sort((a, b) => a - b)
     this.maxAge = maxAge
+    this.maxCardinality = maxCardinality
   }
 
-  observe(value: number, _labels: MetricLabels = {}): void {
+  observe(value: number, labels: MetricLabels = {}): void {
+    if (!Number.isFinite(value))
+      return
+
     const now = Date.now()
     this.observations.push({ value, timestamp: now })
+    if (this.observations.length > this.maxObservations) {
+      this.observations.shift()
+    }
+    // Prometheus summary _sum and _count MUST be monotonically increasing
     this.sum += value
     this.count++
 
-    // Clean old observations
-    this.cleanOldObservations(now)
+    this.cleanOldObservations(this.observations, now)
+
+    if (Object.keys(labels).length > 0) {
+      let key = formatPrometheusLabels(this.labels, labels)
+      if (!this.labeledSeries.has(key) && this.labeledSeries.size >= this.maxCardinality) {
+        key = formatPrometheusLabels(this.labels, { __overflow__: 'true' })
+      }
+      let series = this.labeledSeries.get(key)
+      if (!series) {
+        series = { observations: [], sum: 0, count: 0 }
+        this.labeledSeries.set(key, series)
+      }
+      series.observations.push({ value, timestamp: now })
+      if (series.observations.length > this.maxObservations) {
+        series.observations.shift()
+      }
+      series.sum += value
+      series.count++
+      this.cleanOldObservations(series.observations, now)
+    }
   }
 
   getValue(): number {
@@ -306,15 +440,15 @@ export class Summary extends Metric {
     return this.sum
   }
 
-  getQuantiles(): SummaryQuantile[] {
-    this.cleanOldObservations(Date.now())
+  private computeQuantiles(obs: Array<{ value: number, timestamp: number }>): SummaryQuantile[] {
+    this.cleanOldObservations(obs, Date.now())
 
-    if (this.observations.length === 0) {
+    if (obs.length === 0) {
       return this.quantiles.map(q => ({ quantile: q, value: 0 }))
     }
 
-    const sortedValues = this.observations
-      .map(obs => obs.value)
+    const sortedValues = obs
+      .map(o => o.value)
       .sort((a, b) => a - b)
 
     return this.quantiles.map((quantile) => {
@@ -324,47 +458,64 @@ export class Summary extends Metric {
     })
   }
 
-  private cleanOldObservations(now: number): void {
+  getQuantiles(): SummaryQuantile[] {
+    return this.computeQuantiles(this.observations)
+  }
+
+  private cleanOldObservations(obs: Array<{ value: number, timestamp: number }>, now: number): void {
     const cutoff = now - this.maxAge
-    const oldLength = this.observations.length
-
-    this.observations = this.observations.filter(obs => obs.timestamp >= cutoff)
-
-    // Adjust sum and count for removed observations
-    const removedCount = oldLength - this.observations.length
-    if (removedCount > 0) {
-      // Recalculate sum from remaining observations
-      this.sum = this.observations.reduce((sum, obs) => sum + obs.value, 0)
-      this.count = this.observations.length
+    let firstValid = 0
+    while (firstValid < obs.length && obs[firstValid].timestamp < cutoff) {
+      firstValid++
+    }
+    if (firstValid > 0) {
+      obs.splice(0, firstValid)
     }
   }
 
   reset(): void {
     this.observations = []
+    this.labeledSeries.clear()
     this.sum = 0
     this.count = 0
   }
 
-  toPrometheusString(): string {
-    let output = `# HELP ${this.name} ${this.help}\n`
-    output += `# TYPE ${this.name} summary\n`
+  toPrometheusString(metricName?: string): string {
+    const name = metricName || this.name
+    let output = `# HELP ${name} ${escapePrometheusHelp(this.help)}\n`
+    output += `# TYPE ${name} summary\n`
 
-    const labelStr = Object.keys(this.labels).length > 0
-      ? `{${Object.entries(this.labels).map(([k, v]) => `${k}="${v}"`).join(',')}}`
-      : ''
+    if (this.labeledSeries.size > 0) {
+      for (const [labelKey, series] of this.labeledSeries.entries()) {
+        const quantiles = this.computeQuantiles(series.observations)
+        for (const { quantile, value } of quantiles) {
+          const quantileLabels = labelKey
+            ? `{${labelKey},quantile="${quantile}"}`
+            : `{quantile="${quantile}"}`
+          output += `${name}${quantileLabels} ${value}\n`
+        }
+        const seriesLabels = labelKey ? `{${labelKey}}` : ''
+        output += `${name}_sum${seriesLabels} ${series.sum}\n`
+        output += `${name}_count${seriesLabels} ${series.count}\n`
+      }
+      return output
+    }
+
+    const baseLabels = formatPrometheusLabels(this.labels)
+    const labelStr = baseLabels ? `{${baseLabels}}` : ''
 
     // Output quantiles
     const quantiles = this.getQuantiles()
     for (const { quantile, value } of quantiles) {
-      const quantileLabels = labelStr
-        ? `{${labelStr.slice(1, -1)},quantile="${quantile}"}`
+      const quantileLabels = baseLabels
+        ? `{${baseLabels},quantile="${quantile}"}`
         : `{quantile="${quantile}"}`
-      output += `${this.name}${quantileLabels} ${value}\n`
+      output += `${name}${quantileLabels} ${value}\n`
     }
 
     // Output sum and count
-    output += `${this.name}_sum${labelStr} ${this.sum}\n`
-    output += `${this.name}_count${labelStr} ${this.count}\n`
+    output += `${name}_sum${labelStr} ${this.sum}\n`
+    output += `${name}_count${labelStr} ${this.count}\n`
 
     return output
   }
@@ -377,6 +528,7 @@ export class MetricsRegistry {
   private metrics = new Map<string, Metric>()
   private config: MetricConfig
   private defaultMetrics: Map<string, Metric> = new Map()
+  private collectTimer?: ReturnType<typeof setInterval>
 
   constructor(config: MetricConfig = {}) {
     this.config = {
@@ -385,6 +537,7 @@ export class MetricsRegistry {
       collectInterval: 15000, // 15 seconds
       maxHistogramBuckets: 20,
       maxSummaryAge: 600000, // 10 minutes
+      maxCardinality: 1000,
       ...config,
     }
 
@@ -413,7 +566,7 @@ export class MetricsRegistry {
    * Create and register a counter
    */
   createCounter(name: string, help: string, labels: MetricLabels = {}): Counter {
-    const counter = new Counter(name, help, labels)
+    const counter = new Counter(name, help, labels, this.config.maxCardinality)
     this.register(counter)
     return counter
   }
@@ -422,7 +575,7 @@ export class MetricsRegistry {
    * Create and register a gauge
    */
   createGauge(name: string, help: string, labels: MetricLabels = {}): Gauge {
-    const gauge = new Gauge(name, help, labels)
+    const gauge = new Gauge(name, help, labels, this.config.maxCardinality)
     this.register(gauge)
     return gauge
   }
@@ -436,7 +589,7 @@ export class MetricsRegistry {
     buckets?: number[],
     labels: MetricLabels = {},
   ): Histogram {
-    const histogram = new Histogram(name, help, buckets, labels)
+    const histogram = new Histogram(name, help, buckets, labels, this.config.maxCardinality)
     this.register(histogram)
     return histogram
   }
@@ -451,7 +604,7 @@ export class MetricsRegistry {
     maxAge?: number,
     labels: MetricLabels = {},
   ): Summary {
-    const summary = new Summary(name, help, quantiles, maxAge, labels)
+    const summary = new Summary(name, help, quantiles, maxAge ?? this.config.maxSummaryAge, labels, this.config.maxCardinality)
     this.register(summary)
     return summary
   }
@@ -518,9 +671,20 @@ export class MetricsRegistry {
 
     // Start collection interval for system metrics
     if (this.config.collectInterval && this.config.collectInterval > 0) {
-      setInterval(() => {
+      this.collectTimer = setInterval(() => {
         this.collectSystemMetrics()
-      }, this.config.collectInterval).unref?.()
+      }, this.config.collectInterval)
+      this.collectTimer.unref?.()
+    }
+  }
+
+  /**
+   * Stop background system metrics collection timer
+   */
+  stop(): void {
+    if (this.collectTimer) {
+      clearInterval(this.collectTimer)
+      this.collectTimer = undefined
     }
   }
 
@@ -553,8 +717,8 @@ export class MetricsRegistry {
   toPrometheusString(): string {
     let output = ''
 
-    for (const metric of this.metrics.values()) {
-      output += `${metric.toPrometheusString()}\n`
+    for (const [registeredName, metric] of this.metrics.entries()) {
+      output += `${metric.toPrometheusString(registeredName)}\n`
     }
 
     return output.trim()
@@ -603,9 +767,10 @@ export class MetricsRegistry {
   }
 
   /**
-   * Clear all metrics
+   * Clear all metrics and stop background timers
    */
   clear(): void {
+    this.stop()
     this.metrics.clear()
     this.defaultMetrics.clear()
   }
@@ -620,6 +785,7 @@ let globalRegistry: MetricsRegistry | null = null
  * Initialize global metrics registry
  */
 export function initializeMetrics(config?: MetricConfig): MetricsRegistry {
+  globalRegistry?.stop()
   globalRegistry = new MetricsRegistry(config)
   return globalRegistry
 }
@@ -642,7 +808,12 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
     }
 
     const startTime = Date.now()
-    const url = new URL(req.url)
+    const resolveRouteLabel = (status: number): string => {
+      const matched = (req as any).routePattern ?? (req as any).routeName
+      if (typeof matched === 'string' && matched.length > 0)
+        return matched
+      return status === 404 ? '__unmatched__' : '__route__'
+    }
 
     // Get metrics
     const requestsTotal = registry.get('http_requests_total') as Counter
@@ -660,7 +831,10 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
     if (requestSize) {
       const contentLength = req.headers.get('content-length')
       if (contentLength) {
-        requestSize.observe(Number.parseInt(contentLength, 10))
+        const parsed = Number.parseInt(contentLength, 10)
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          requestSize.observe(parsed)
+        }
       }
     }
 
@@ -668,12 +842,12 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
     try {
       response = await next()
 
-      // Record metrics
+      // Record metrics keyed by route template (bounded cardinality)
       const duration = (Date.now() - startTime) / 1000
       const labels = {
         method: req.method,
         status: response.status.toString(),
-        path: url.pathname,
+        path: resolveRouteLabel(response.status),
       }
 
       if (requestsTotal) {
@@ -687,7 +861,10 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
       if (responseSize) {
         const contentLength = response.headers.get('content-length')
         if (contentLength) {
-          responseSize.observe(Number.parseInt(contentLength, 10), labels)
+          const parsed = Number.parseInt(contentLength, 10)
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            responseSize.observe(parsed, labels)
+          }
         }
       }
     }
@@ -697,7 +874,7 @@ export function createMetricsMiddleware(_config?: Partial<MetricConfig>) {
       const labels = {
         method: req.method,
         status: '500',
-        path: url.pathname,
+        path: resolveRouteLabel(500),
       }
 
       if (requestsTotal) {
