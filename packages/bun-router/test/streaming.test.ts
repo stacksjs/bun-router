@@ -183,7 +183,8 @@ describe('Laravel-style Streaming APIs', () => {
       expect(response.status).toBe(200)
       expect(response.headers.get('Content-Type')).toBe('text/event-stream')
       expect(response.headers.get('Cache-Control')).toBe('no-cache')
-      expect(response.headers.get('Connection')).toBe('keep-alive')
+      // RFC 9113 §8.2.2 forbids Connection: keep-alive on HTTP/2 responses
+      expect(response.headers.get('Connection')).toBeNull()
 
       const text = await response.text()
 

@@ -10,7 +10,6 @@ import type { ClientAddressOptions } from './client-address'
 import { clientAddress, clientAddressChain, isTrustedProxyPeer } from './client-address'
 import { parseBearerToken } from './bearer'
 import { readBoundedText } from './bounded-body'
-import { Validator } from '../validation/validator'
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -877,11 +876,15 @@ export function registerBuiltInRequestMacros(): void {
  */
 export const RequestMacroFactory = {
   /**
-   * Create input validation macro backed by the real Validator
+   * Create input validation macro backed by the real Validator (lazy-loaded to keep runtime entry lean)
    */
   validateInput: (rules: Record<string, string>) => {
-    const validator = new Validator()
+    let validatorPromise: Promise<{ validate: (data: Record<string, unknown>, rules: Record<string, string>) => Promise<Record<string, unknown>> }> | null = null
     return async function (this: EnhancedRequest): Promise<boolean> {
+      if (!validatorPromise) {
+        validatorPromise = import('../validation/validator').then(({ Validator }) => new Validator())
+      }
+      const validator = await validatorPromise
       const data = typeof this.all === 'function' ? this.all() : {}
       const errors = await validator.validate(data as Record<string, unknown>, rules)
       return Object.keys(errors).length === 0

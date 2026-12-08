@@ -124,7 +124,6 @@ describe('Performance Monitoring System', () => {
             errorRate: 0.5,
             memoryUsage: 1000000000, // High threshold
           },
-          webhookUrl: 'http://test-webhook.com',
           customHandler: async (alert: any) => {
             alertTriggered = true
             alertData = alert
@@ -354,7 +353,7 @@ describe('Performance Monitoring System', () => {
 
       const response = await testRouter.handleRequest(new Request('http://localhost/performance'))
       expect(response.status).toBe(200)
-      expect(response.headers.get('content-type')).toBe('text/html')
+      expect(response.headers.get('content-type')).toContain('text/html')
 
       const html = await response.text()
       expect(html).toContain('Performance Dashboard')

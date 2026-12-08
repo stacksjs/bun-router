@@ -463,7 +463,7 @@ describe('TypeScript Utilities', () => {
     const routeBuilder = tsUtils.generateRouteBuilder()
 
     expect(routeBuilder).toContain('TypeSafeRouteBuilder')
-    expect(routeBuilder).toContain('getusersId')
+    expect(routeBuilder).toContain('getUsersId')
     expect(routeBuilder).toContain('params: { id: string }')
   })
 
@@ -475,8 +475,8 @@ describe('TypeScript Utilities', () => {
     const middlewareTypes = tsUtils.generateMiddlewareTypes()
 
     expect(middlewareTypes).toContain('MiddlewareFunction')
-    expect(middlewareTypes).toContain('AuthMiddlewareMiddleware')
-    expect(middlewareTypes).toContain('ValidationMiddlewareMiddleware')
+    expect(middlewareTypes).toContain('AuthMiddleware')
+    expect(middlewareTypes).toContain('ValidationMiddleware')
   })
 
   test('should validate requests', () => {

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import DDoSProtection from '../src/middleware/ddos_protection'
 import InputValidation from '../src/middleware/input_validation'
 import JsonBody from '../src/middleware/json_body'
-import { MiddlewarePipeline, SkipConditions } from '../src/middleware/pipeline'
+import { MiddlewarePipeline, SkipConditions, withMiddlewareDependencies } from '../src/middleware/pipeline'
 import RateLimit from '../src/middleware/rate_limit'
 import RequestId from '../src/middleware/request_id'
 import RequestSigning, { InMemoryNonceStore, signRequest } from '../src/middleware/request_signing'
@@ -174,13 +174,12 @@ describe('Middleware hardening & regression guards', () => {
 
     let ran = false
     let depSeen: any = null
-    const mw = async (req: any, next: any) => {
-      // reference `logger` so extractDependencies detects it
+    const mw = withMiddlewareDependencies(async (req: any, next: any) => {
       const logger = req.dependencies?.get('logger')
       depSeen = logger
       ran = true
       return next()
-    }
+    }, ['logger'])
 
     pipeline.compileMiddleware('r1', [mw], [SkipConditions.skipForRoles(['admin'])])
 

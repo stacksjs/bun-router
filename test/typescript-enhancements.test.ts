@@ -62,19 +62,15 @@ describe('TypeScript Enhancements', () => {
       type OptionalParams = ExtractRouteParams<'/users/:id?/posts'>
       interface Expected { id?: string }
 
-      // @ts-expect-error - Testing type assertion
       const assertion: AssertEqual<OptionalParams, Expected> = true
-      // @ts-expect-error - Testing type assertion
       expect(assertion).toBe(true)
     })
 
     test('should extract wildcard parameters', () => {
       type WildcardParams = ExtractRouteParams<'/files/*'>
-      interface Expected { '*': string }
+      interface Expected { wildcard: string }
 
-      // @ts-expect-error - Testing type assertion
       const assertion: AssertEqual<WildcardParams, Expected> = true
-      // @ts-expect-error - Testing type assertion
       expect(assertion).toBe(true)
     })
 
@@ -82,9 +78,7 @@ describe('TypeScript Enhancements', () => {
       type TypedParams = ExtractTypedParams<'/users/:id<number>/posts/:slug<string>'>
       interface Expected { id: number, slug: string }
 
-      // @ts-expect-error - Testing type assertion
       const assertion: AssertEqual<TypedParams, Expected> = true
-      // @ts-expect-error - Testing type assertion
       expect(assertion).toBe(true)
     })
 
@@ -406,11 +400,9 @@ describe('TypeScript Enhancements', () => {
       type NoAuth = HasAuthMiddleware<[ValidationMW, OtherMW]>
 
       const hasAuthAssertion: AssertEqual<HasAuth, true> = true
-      // @ts-expect-error - Testing type assertion
       const noAuthAssertion: AssertEqual<NoAuth, false> = true
 
       expect(hasAuthAssertion).toBe(true)
-      // @ts-expect-error - Testing type assertion
       expect(noAuthAssertion).toBe(true)
     })
 

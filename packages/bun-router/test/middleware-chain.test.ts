@@ -181,7 +181,7 @@ describe('compiled middleware chains', () => {
     expect(builds).toBe(2)
   })
 
-  it('replays downstream work when next is called repeatedly', () => {
+  it('rejects repeated synchronous next() calls in the same middleware', async () => {
     let downstreamCalls = 0
     const chain = compileMiddlewareChain([
       (_request, next) => {
@@ -194,11 +194,11 @@ describe('compiled middleware chains', () => {
       },
     ])
 
-    expect(chain(request)).toBeInstanceOf(Response)
-    expect(downstreamCalls).toBe(2)
+    await expect(Promise.resolve(chain(request))).rejects.toThrow('next() called multiple times')
+    expect(downstreamCalls).toBe(1)
   })
 
-  it('replays asynchronous downstream work when next is called repeatedly', async () => {
+  it('rejects repeated asynchronous next() calls in the same middleware', async () => {
     let downstreamCalls = 0
     const chain = compileMiddlewareChain([
       async (_request, next) => {
@@ -211,7 +211,7 @@ describe('compiled middleware chains', () => {
       },
     ])
 
-    expect(await chain(request)).toBeInstanceOf(Response)
-    expect(downstreamCalls).toBe(2)
+    await expect(chain(request)).rejects.toThrow('next() called multiple times')
+    expect(downstreamCalls).toBe(1)
   })
 })
