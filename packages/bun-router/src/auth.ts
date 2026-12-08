@@ -351,15 +351,18 @@ export class JWT {
       if (secret.trimStart().startsWith('-----BEGIN ')) {
         return false
       }
-      const expected = nodeCrypto
+      const expectedB64 = nodeCrypto
         .createHmac(HMAC_ALGORITHMS[algorithm], secret)
         .update(data)
-        .digest()
+        .digest('base64url')
       if (!/^[A-Za-z0-9_-]+$/.test(signature)) {
         return false
       }
-      const actual = Buffer.from(signature, 'base64url')
-      return actual.length === expected.length && nodeCrypto.timingSafeEqual(actual, expected)
+      // Compare canonical base64url encodings in constant time to reject
+      // non-zero trailing base64url padding bit malleability (RFC 4648 §3.5)
+      const expectedBuf = Buffer.from(expectedB64, 'utf8')
+      const actualBuf = Buffer.from(signature, 'utf8')
+      return actualBuf.length === expectedBuf.length && nodeCrypto.timingSafeEqual(actualBuf, expectedBuf)
     }
 
     if (RSA_ALGORITHMS[algorithm]) {
