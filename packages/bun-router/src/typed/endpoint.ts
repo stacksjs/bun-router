@@ -80,7 +80,7 @@ export type OutputOf<H>
     ? NormalizeOutput<Awaited<R>>
     : (H extends (..._args: any[]) => infer R ? NormalizeOutput<Awaited<R>> : unknown)
 
-type NormalizeOutput<R> = [R] extends [Response | ReadableStream] ? unknown : R
+type NormalizeOutput<R> = Extract<R, Response | ReadableStream> extends never ? R : unknown
 
 /** Anything this module can read types out of. */
 export type TypedHandlerLike =

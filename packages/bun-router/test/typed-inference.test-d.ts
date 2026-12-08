@@ -135,6 +135,9 @@ export function negatives(): void {
 
   // @ts-expect-error `{id}` is the only param this path has
   client.get('/v1/projects/{id}', { params: { slug: 'apollo' } })
+
+  // @ts-expect-error `{id}` is required so omitting options must fail at compile time
+  client.get('/v1/projects/{id}')
 }
 
 /*

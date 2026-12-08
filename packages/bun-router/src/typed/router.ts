@@ -119,15 +119,15 @@ export interface TypedRouter<R extends TypedRouteMap = {}> {
   readonly __routes?: R
 
   get: <P extends string, H extends TypedHandlerLike>(path: P, handler: H, options?: TypedRouteOptions)
-  => TypedRouter<R & { [K in `GET ${P}`]: Entry<P, H> }>
+  => TypedRouter<Omit<R, `GET ${P}`> & { [K in `GET ${P}`]: Entry<P, H> }>
   post: <P extends string, H extends TypedHandlerLike>(path: P, handler: H, options?: TypedRouteOptions)
-  => TypedRouter<R & { [K in `POST ${P}`]: Entry<P, H> }>
+  => TypedRouter<Omit<R, `POST ${P}`> & { [K in `POST ${P}`]: Entry<P, H> }>
   put: <P extends string, H extends TypedHandlerLike>(path: P, handler: H, options?: TypedRouteOptions)
-  => TypedRouter<R & { [K in `PUT ${P}`]: Entry<P, H> }>
+  => TypedRouter<Omit<R, `PUT ${P}`> & { [K in `PUT ${P}`]: Entry<P, H> }>
   patch: <P extends string, H extends TypedHandlerLike>(path: P, handler: H, options?: TypedRouteOptions)
-  => TypedRouter<R & { [K in `PATCH ${P}`]: Entry<P, H> }>
+  => TypedRouter<Omit<R, `PATCH ${P}`> & { [K in `PATCH ${P}`]: Entry<P, H> }>
   delete: <P extends string, H extends TypedHandlerLike>(path: P, handler: H, options?: TypedRouteOptions)
-  => TypedRouter<R & { [K in `DELETE ${P}`]: Entry<P, H> }>
+  => TypedRouter<Omit<R, `DELETE ${P}`> & { [K in `DELETE ${P}`]: Entry<P, H> }>
 }
 
 /** The accumulated route map, pulled back out of a builder's type. */

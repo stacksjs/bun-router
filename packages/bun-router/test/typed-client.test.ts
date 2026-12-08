@@ -119,4 +119,54 @@ describe('createTypedClient', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toContain('json')
   })
+
+  it('throws on unfilled required params, preserves case in :param, handles Headers/tuples and credentials in raw(), and returns text fallback on bad JSON', async () => {
+    const calls: Array<{ url: string, init: RequestInit }> = []
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} })
+      if (String(url).includes('/bad-json')) {
+        return new Response('not-json-text', {
+          status: 200,
+          headers: { 'Content-Type': 'APPLICATION/JSON; charset=utf-8' },
+        })
+      }
+      if (String(url).includes('/empty-205')) {
+        return new Response(null, { status: 205 })
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as unknown as typeof globalThis.fetch
+
+    const c = createTypedClient<any>({
+      baseUrl: 'https://api.example.com/',
+      credentials: 'include',
+      headers: { 'X-Base': '1' },
+      fetch: mockFetch,
+    })
+
+    // Missing required param throws instead of sending literal {id}
+    await expect(c.get('/projects/{id}' as any)).rejects.toThrow(/Missing required route params/)
+
+    // Case-sensitive :param + constrained {id:\d+} + optional {slug?} + leading-slash normalization
+    await c.get('items/{id:\\d+}/:UserId/{slug?}' as any, { params: { id: '99', UserId: 'abc' } })
+    expect(calls.at(-1)?.url).toBe('https://api.example.com/items/99/abc')
+
+    // raw() preserves Headers instance and lets per-call credentials override client default
+    const extra = new Headers([['X-Custom', 'yes']])
+    await c.raw('GET', 'projects', { headers: extra, credentials: 'omit' })
+    const lastInit = calls.at(-1)?.init
+    expect((lastInit?.headers as Headers).get('x-base')).toBe('1')
+    expect((lastInit?.headers as Headers).get('x-custom')).toBe('yes')
+    expect(lastInit?.credentials).toBe('omit')
+
+    // Bad JSON with uppercase JSON content-type falls back to text instead of undefined
+    const badJson = await c.get('/bad-json' as any)
+    expect(badJson).toBe('not-json-text')
+
+    // 205 returns undefined
+    const res205 = await c.get('/empty-205' as any)
+    expect(res205).toBeUndefined()
+  })
 })

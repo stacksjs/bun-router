@@ -1425,9 +1425,17 @@ export type ExtractRouteParams<T extends string> =
     ? (Param extends `${infer Inner}?`
         ? { [K in ExtractParamName<Inner>]?: string }
         : { [K in ExtractParamName<Param>]: string }) & ExtractRouteParams<Rest>
-    : T extends `${string}*${string}`
-      ? { wildcard: string }
-      : object
+    : T extends `${string}/:${infer ColonSeg}/${infer Rest}`
+      ? (ColonSeg extends `${infer Inner}?`
+          ? { [K in Inner]?: string }
+          : { [K in ColonSeg]: string }) & ExtractRouteParams<`/${Rest}`>
+      : T extends `${string}/:${infer ColonSeg}`
+        ? (ColonSeg extends `${infer Inner}?`
+            ? { [K in Inner]?: string }
+            : { [K in ColonSeg]: string })
+        : T extends `${string}*${string}`
+          ? { wildcard: string }
+          : object
 
 /**
  * Route method constraints
