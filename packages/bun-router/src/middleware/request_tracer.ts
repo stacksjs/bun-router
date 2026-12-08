@@ -1,10 +1,11 @@
 import type { EnhancedRequest, NextFunction } from '../types'
+import process from 'node:process'
+import { config } from '../config'
 import { getNodeCrypto } from '../crypto'
 
 const SAFE_TRACE_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/
 const REDACTED_HEADERS = new Set(['authorization', 'cookie', 'set-cookie', 'x-api-key', 'proxy-authorization'])
 const REDACTED_QUERY_KEYS = new Set(['token', 'key', 'api_key', 'apikey', 'secret', 'password', 'code', 'access_token'])
-import { config } from '../config'
 
 export interface TraceSpan {
   traceId: string
@@ -261,7 +262,11 @@ export default class RequestTracer {
         }
       }
 
-      // Move to export queue
+      // Move to export queue (bounded by maxSpans so offline exporters never leak memory)
+      const maxSpans = this.options.maxSpans ?? 10000
+      if (this.exportQueue.length >= maxSpans) {
+        this.exportQueue.shift()
+      }
       this.exportQueue.push(span)
       this.spans.delete(spanId)
     }
@@ -322,6 +327,9 @@ export default class RequestTracer {
           case 'zipkin':
             await this.exportToZipkin(spansToExport, exporter)
             break
+          case 'otlp':
+            await this.exportToOtlp(spansToExport, exporter)
+            break
           case 'custom':
             if (typeof exporter.customExporter === 'function') {
               await exporter.customExporter(spansToExport)
@@ -380,7 +388,7 @@ export default class RequestTracer {
         serviceName: 'bun-router',
         tags: [
           { key: 'hostname', value: Bun.env.HOSTNAME || 'localhost' },
-          { key: 'pid', value: String(123) }, // Use a placeholder since Bun.pid is not available
+          { key: 'pid', value: String(process.pid) },
         ],
       },
     }))
@@ -392,6 +400,43 @@ export default class RequestTracer {
         ...exporter.headers,
       },
       body: JSON.stringify({ data: [{ spans: jaegerSpans }] }),
+    })
+  }
+
+  private async exportToOtlp(spans: TraceSpan[], exporter: TraceExporterConfig): Promise<void> {
+    if (!exporter.endpoint)
+      return
+
+    const originMs = performance.timeOrigin || (Date.now() - performance.now())
+    const otlpSpans = spans.map(span => ({
+      traceId: span.traceId,
+      spanId: span.spanId,
+      parentSpanId: span.parentSpanId,
+      name: span.operationName,
+      startTimeUnixNano: String(Math.floor((originMs + span.startTime) * 1_000_000)),
+      endTimeUnixNano: String(Math.floor((originMs + (span.endTime ?? span.startTime)) * 1_000_000)),
+      attributes: Object.entries(span.tags).map(([key, value]) => ({
+        key,
+        value: { stringValue: String(value) },
+      })),
+      status: { code: span.status === 'error' ? 2 : 1, message: span.error },
+    }))
+
+    const url = exporter.endpoint.endsWith('/v1/traces')
+      ? exporter.endpoint
+      : `${exporter.endpoint.replace(/\/$/, '')}/v1/traces`
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...exporter.headers,
+      },
+      body: JSON.stringify({
+        resourceSpans: [{
+          resource: { attributes: [{ key: 'service.name', value: { stringValue: 'bun-router' } }] },
+          scopeSpans: [{ spans: otlpSpans }],
+        }],
+      }),
     })
   }
 

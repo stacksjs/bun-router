@@ -165,12 +165,21 @@ export function registerApiRoutes(RouterClass: typeof Router): void {
     },
 
     /**
+     * Internal: whether API routes are explicitly disabled
+     */
+    _apiRoutesDisabled: {
+      value: false,
+      writable: true,
+      configurable: true,
+    },
+
+    /**
      * Initialize automatic API route discovery.
      * Called automatically when serve() is invoked, alongside _initFileRoutes.
      */
     _initApiRoutes: {
       async value(): Promise<void> {
-        if (this._apiRoutesInitialized) return
+        if (this._apiRoutesInitialized || this._apiRoutesDisabled) return
 
         const routesDir = this._routesDir || detectRoutesDirectory()
         if (!routesDir) {
@@ -211,6 +220,18 @@ export function registerApiRoutes(RouterClass: typeof Router): void {
     routesFrom: {
       value(dir: string): Router {
         this._routesDir = resolve(dir)
+        return this
+      },
+      writable: true,
+      configurable: true,
+    },
+
+    /**
+     * Explicitly disable automatic API route discovery from routes/ directory.
+     */
+    disableApiRoutes: {
+      value(): Router {
+        this._apiRoutesDisabled = true
         return this
       },
       writable: true,

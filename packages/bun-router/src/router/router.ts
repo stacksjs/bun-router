@@ -24,7 +24,6 @@ import { getParsedQuery } from '../request/macros'
 import { corsPreflightResponse } from '../middleware/cors'
 import { markEnrichedNotFoundResponse } from '../response/markers'
 import { methodNotAllowedResponse } from '../response/method-not-allowed'
-import { createRateLimitMiddleware, parseThrottleString } from '../routing/route-throttling'
 import { registerNamedRoute } from '../url'
 import { extractParamNames, joinPaths, matchPath } from '../utils'
 import { buildMiddlewareChain as buildCompatibleMiddlewareChain, resolveMiddlewareChain } from './middleware-chain'
@@ -89,7 +88,11 @@ export class Router {
   domains: Record<string, Route[]> = {}
   serverInstance: Server<WebSocketData> | null = null
   wsConfig: WebSocketConfig | null = null
-  errorHandler: ((_error: Error) => Response | Promise<Response>) | null = null
+  errorHandler: ((_error: Error, _req?: EnhancedRequest) => Response | Promise<Response>) | null = null
+  notFoundHandler: ((_req: EnhancedRequest) => Response | Promise<Response>) | null = null
+  methodNotAllowedHandler: ((_req: EnhancedRequest, _allowed: string[]) => Response | Promise<Response>) | null = null
+  /** Bound WinterCG `fetch` handler — pass directly to `Bun.serve(router)` or `export default router`. */
+  readonly fetch: (req: Request) => Response | Promise<Response>
   templateCache: Map<string, string> = new Map<string, string>()
   routeCache: Map<string, { route: Route, params: Record<string, string> }> = new Map()
   staticRoutes: Map<string, Map<string, Route>> = new Map()
@@ -134,11 +137,13 @@ export class Router {
   constructor(config: Partial<RouterConfig> = {}) {
     this.routes = []
     this.config = { ...this.config, ...config }
+    this.fetch = (req: Request) => this.handleRequest(req)
     this.initializeDefaultMiddleware()
   }
 
   /**
-   * Initialize default named middleware
+   * Initialize default named middleware (throttle is lazy-loaded on first use
+   * to keep the runtime bundle slim for apps that do not use it).
    */
   private initializeDefaultMiddleware(): void {
     // Auth middleware — fails closed until replaced with an application verifier
@@ -146,13 +151,29 @@ export class Router {
       return new Response('Unauthorized: auth middleware is not configured', { status: 401 })
     })
 
-    // Throttle middleware with parameters
+    // Throttle middleware with parameters (lazy dynamic import slims dist/runtime.js)
     this.namedMiddleware.set('throttle', (params?: string): MiddlewareHandler => {
-      const config = params ? parseThrottleString(params as ThrottlePattern) : { maxAttempts: 60, windowMs: 60000 }
-      return createRateLimitMiddleware({
-        maxAttempts: config.maxAttempts || 60,
-        windowMs: config.windowMs,
-      })
+      let resolved: MiddlewareHandler | null = null
+      let loadPromise: Promise<MiddlewareHandler> | null = null
+      return async (req: EnhancedRequest, next: NextFunction) => {
+        if (!resolved) {
+          if (!loadPromise) {
+            loadPromise = import('../routing/route-throttling').then(({ createRateLimitMiddleware, parseThrottleString }) => {
+              const cfg = params ? parseThrottleString(params as ThrottlePattern) : { maxAttempts: 60, windowMs: 60000 }
+              resolved = createRateLimitMiddleware({
+                maxAttempts: cfg.maxAttempts || 60,
+                windowMs: cfg.windowMs,
+              })
+              return resolved
+            }).catch((err) => {
+              loadPromise = null
+              throw err
+            })
+          }
+          resolved = await loadPromise
+        }
+        return resolved(req, next)
+      }
     })
 
     // CORS middleware
@@ -165,6 +186,62 @@ export class Router {
       }
       return response
     })
+  }
+
+  /**
+   * Register a custom 404 Not Found handler (runs inside globalMiddleware).
+   */
+  onNotFound(handler: (req: EnhancedRequest) => Response | Promise<Response>): this {
+    this.notFoundHandler = handler
+    return this
+  }
+
+  /**
+   * Register a custom 405 Method Not Allowed handler (runs inside globalMiddleware).
+   */
+  onMethodNotAllowed(handler: (req: EnhancedRequest, allowed: string[]) => Response | Promise<Response>): this {
+    this.methodNotAllowedHandler = handler
+    return this
+  }
+
+  /**
+   * Mount another Router's routes under `prefix` (combining sub-router global
+   * middleware, route middleware, constraints, and named routes cleanly).
+   */
+  mount(prefix: string, subRouter: Router): this {
+    const cleanPrefix = prefix === '/' ? '' : (prefix.endsWith('/') ? prefix.slice(0, -1) : prefix)
+    const addFn = (this as any).addRoute ? (this as any).addRoute.bind(this) : this.registerRoute.bind(this)
+
+    const mountRoute = (route: Route) => {
+      const combinedPath = cleanPrefix ? joinPaths(cleanPrefix, route.path) : route.path
+      const combinedMiddleware = [
+        ...subRouter.globalMiddleware,
+        ...(route.middleware || []),
+      ]
+      addFn(route.method, combinedPath, route.handler, undefined, route.name, combinedMiddleware)
+      if (route.constraints && !Array.isArray(route.constraints) && typeof (this as any).where === 'function') {
+        ;(this as any).where(route.constraints)
+      }
+    }
+
+    for (const route of subRouter.routes) {
+      mountRoute(route)
+    }
+
+    for (const [domainPattern, domainRoutes] of Object.entries(subRouter.domains)) {
+      const prevDomain = this.currentDomain
+      this.currentDomain = domainPattern
+      try {
+        for (const route of domainRoutes) {
+          mountRoute(route)
+        }
+      }
+      finally {
+        this.currentDomain = prevDomain
+      }
+    }
+
+    return this
   }
 
   /**

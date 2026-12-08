@@ -60,32 +60,36 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
             throw new Error(`Invalid middleware name: "${middleware}"`)
           }
 
-          // Create a lazy wrapper that imports on first request, then caches.
-          // Fails CLOSED on load error so a missing security middleware never silently bypasses protection.
+          // Create a lazy wrapper that imports on first request, coalescing concurrent
+          // first-request loads via a shared promise. Fails CLOSED on load error.
           let cached: MiddlewareHandler | null = null
+          let loadPromise: Promise<MiddlewareHandler> | null = null
           const middlewareName = middleware
           return async (req: EnhancedRequest, next: NextFunction) => {
             if (!cached) {
-              const importedMiddleware = await import(`../middleware/${middlewareName}.ts`)
-              if (importedMiddleware.default && typeof importedMiddleware.default === 'function') {
-                const Exported = importedMiddleware.default
-                // Handle both class constructors with .handle() and plain middleware functions
-                if (Exported.prototype && typeof Exported.prototype.handle === 'function') {
-                  const instance = new Exported()
-                  cached = (r: EnhancedRequest, n: NextFunction) => instance.handle(r, n)
-                }
-                else {
-                  cached = Exported
-                }
+              if (!loadPromise) {
+                loadPromise = (async () => {
+                  const importedMiddleware = await import(`../middleware/${middlewareName}.ts`)
+                  if (importedMiddleware.default && typeof importedMiddleware.default === 'function') {
+                    const Exported = importedMiddleware.default
+                    if (Exported.prototype && typeof Exported.prototype.handle === 'function') {
+                      const instance = new Exported()
+                      return (r: EnhancedRequest, n: NextFunction) => instance.handle(r, n)
+                    }
+                    return Exported as MiddlewareHandler
+                  }
+                  if (importedMiddleware.default && typeof importedMiddleware.default.handle === 'function') {
+                    return (r: EnhancedRequest, n: NextFunction) => importedMiddleware.default.handle(r, n)
+                  }
+                  throw new Error(`Middleware "${middlewareName}" does not export a valid handler`)
+                })().catch((err) => {
+                  loadPromise = null
+                  throw err
+                })
               }
-              else if (importedMiddleware.default && typeof importedMiddleware.default.handle === 'function') {
-                cached = (r: EnhancedRequest, n: NextFunction) => importedMiddleware.default.handle(r, n)
-              }
-              else {
-                throw new Error(`Middleware "${middlewareName}" does not export a valid handler`)
-              }
+              cached = await loadPromise
             }
-            return cached!(req, next)
+            return cached(req, next)
           }
         }
 
@@ -214,7 +218,7 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
      * Register an error handler
      */
     onError: {
-      value(handler: (error: Error) => Response | Promise<Response>): Router {
+      value(handler: (error: Error, req?: EnhancedRequest) => Response | Promise<Response>): Router {
         this.errorHandler = handler
         return this
       },

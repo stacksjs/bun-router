@@ -149,14 +149,29 @@ declare module './router' {
     }) => Router
 
     head: (path: string, handler: ActionHandler, type?: 'api' | 'web', name?: string, middleware?: any[]) => Router
-    onError(handler: (error: Error) => Response | Promise<Response>): Router
+    onError(handler: (error: Error, req?: any) => Response | Promise<Response>): Router
+    onNotFound(handler: (req: any) => Response | Promise<Response>): Router
+    onMethodNotAllowed(handler: (req: any, allowed: string[]) => Response | Promise<Response>): Router
+    mount(prefix: string, subRouter: Router): Router
     redirect(url: string, status?: 301 | 302 | 303 | 307 | 308): Response
     permanentRedirect(url: string): Response
+    redirectRoute(from: string, to: string, status?: 301 | 302 | 303 | 307 | 308): Router
+    permanentRedirectRoute(from: string, to: string): Router
     fallback(handler: ActionHandler): Router
     route(name: string, params?: Record<string, string>): string
     name(prefix: string, callback: () => void): Router
+    prefix(prefix: string, callback: () => void): Router
+    pattern(name: string, pattern: string): Router
     controller(controller: string, callback: () => void): Router
+    websocket(config: any): Router
+    publish(topic: string, data: string | ArrayBuffer | Uint8Array, compress?: boolean): number
+    subscriberCount(topic: string): number
+    upgrade(request: Request, options?: { headers?: Record<string, string>, data?: any }): boolean
+    reload(): Promise<void>
+    routesFrom(dir: string): Router
+    disableApiRoutes(): Router
+    disableFileRouting(): Router
     buildBunServeRoutes(): Record<string, any>
-    stop(closeActiveConnections?: boolean): Promise<void>
+    stop(options?: boolean | { closeActiveConnections?: boolean, drainTimeoutMs?: number, onShutdown?: () => void | Promise<void> }): Promise<void>
   }
 }

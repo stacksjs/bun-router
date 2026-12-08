@@ -370,7 +370,29 @@ export function createHandlerInvoker(
     }
   }
 
-  // Strings (action paths, Controller@method) and anything exotic keep
-  // the full resolution flow
+  // String handlers (action paths, Controller@method) — cache the resolved
+  // invoker locally on this route closure after first resolution
+  if (typeof handler === 'string') {
+    const actionsPath = config.actionsPath || 'actions'
+    const controllersPath = config.controllersPath || 'controllers'
+    const cacheKey = `${actionsPath}\0${controllersPath}\0${handler}`
+    let localInvoker: ((_req: EnhancedRequest) => Promise<Response>) | undefined
+    return (req: EnhancedRequest) => {
+      if (localInvoker) {
+        return localInvoker(req)
+      }
+      const existing = resolvedStringHandlerCache.get(cacheKey)
+      if (existing) {
+        localInvoker = existing
+        return existing(req)
+      }
+      return resolveStringHandler(handler, req, config).then((res) => {
+        localInvoker = resolvedStringHandlerCache.get(cacheKey)
+        return res
+      })
+    }
+  }
+
+  // Anything exotic keeps the full resolution flow
   return (req: EnhancedRequest) => resolveHandler(handler, req, config)
 }

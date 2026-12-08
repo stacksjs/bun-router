@@ -564,6 +564,11 @@ function createViewHandler(
     }
 
     try {
+      // 0. Honor custom render function when configured
+      if (typeof config.render === 'function') {
+        return await config.render(filePath, data, req)
+      }
+
       // 1. Check for pre-built HTML (production optimization)
       const prebuiltPath = findPrebuiltView(filePath, viewsDir)
       if (prebuiltPath) {
@@ -579,14 +584,14 @@ function createViewHandler(
       if (filePath.endsWith('.stx')) {
         const rendered = await renderStxFile(filePath, viewsDir, data, config, req as unknown as Request)
         const html = applyQueryPreservation(rendered.html)
+        const outHeaders = new Headers(rendered.headers)
+        if (!outHeaders.has('content-type')) {
+          outHeaders.set('Content-Type', 'text/html; charset=utf-8')
+        }
 
         return new Response(html, {
-          // What the page asked for while rendering, not a fixed 200. A page
-          // whose record does not exist renders its not-found branch, and
-          // answering 200 tells a crawler and a cache that a URL naming nothing
-          // is a real page.
           status: rendered.status,
-          headers: { 'Content-Type': 'text/html; charset=utf-8', ...rendered.headers },
+          headers: outHeaders,
         })
       }
 

@@ -2,10 +2,12 @@ import type { Server } from 'bun'
 import type { CompressionOptions } from '../response/compression'
 import type { EnhancedRequest, HTTPMethod, Route, ServerOptions } from '../types'
 import type { Router } from './router'
+import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import { corsPreflightResponse } from '../middleware/cors'
 import { registerPeerSource, unregisterPeerSource } from '../request/client-address'
-import { runWithRequest, runWithRequestArguments, setCurrentRequest } from '../request/context'
+import { runWithRequestArguments, setCurrentRequest } from '../request/context'
+import { createCookieAccessor } from '../request/cookie-accessor'
 import { getParsedCookies, getParsedQuery, getParsedURL, RequestWithMacros } from '../request/macros'
 import { applyResponseCompression } from '../response/compression'
 import { markEnrichedNotFoundResponse } from '../response/markers'
@@ -13,6 +15,61 @@ import { methodNotAllowedResponse } from '../response/method-not-allowed'
 import { decodeParam } from '../utils/decode-param'
 import { createHandlerInvoker } from './handler-resolver'
 import { resolveMiddlewareChain } from './middleware-chain'
+
+/**
+ * RFC 9110 §9.3.2: HEAD responses MUST NOT carry a message body while retaining
+ * headers (including Content-Length / Content-Encoding / ETag).
+ */
+function stripHeadBody(req: Request, res: Response): Response {
+  if (req.method !== 'HEAD' || res.body === null) {
+    return res
+  }
+  void res.body.cancel?.().catch(() => {})
+  return new Response(null, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  })
+}
+
+function defaultErrorResponse(error: unknown): Response {
+  // Automatically honor RouterException (or any error implementing toResponse())
+  if (error && typeof (error as { toResponse?: unknown }).toResponse === 'function') {
+    return (error as { toResponse: () => Response }).toResponse()
+  }
+  const isProd = process.env.NODE_ENV === 'production'
+  const body = JSON.stringify({
+    success: false,
+    message: 'Internal Server Error',
+    ...(isProd ? {} : { error: error instanceof Error ? error.message : String(error) }),
+  })
+  return new Response(body, {
+    status: 500,
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(body)),
+    },
+  })
+}
+
+function finalizeResponse(
+  res: Response | Promise<Response>,
+  req: Request,
+  compression?: CompressionOptions,
+): Response | Promise<Response> {
+  if (res instanceof Promise) {
+    return res.then((resolved) => {
+      const compressed = applyResponseCompression(resolved, req, compression)
+      return compressed instanceof Promise
+        ? compressed.then(r => stripHeadBody(req, r))
+        : stripHeadBody(req, compressed)
+    })
+  }
+  const compressed = applyResponseCompression(res, req, compression)
+  return compressed instanceof Promise
+    ? compressed.then(r => stripHeadBody(req, r))
+    : stripHeadBody(req, compressed)
+}
 
 function getRequestPathname(url: string): string {
   let authorityStart: number
@@ -53,7 +110,7 @@ async function finishAsyncMatchedResponse(
   catch (error) {
     if (!router.errorHandler)
       throw error
-    response = await router.errorHandler(error as Error)
+    response = await router.errorHandler(error as Error, req)
   }
   return response
     ? router.applyModifiedCookies(response, req)
@@ -62,23 +119,18 @@ async function finishAsyncMatchedResponse(
 
 function finishNativeRouteError(router: Router, req: Request, error: unknown): Response | Promise<Response> {
   console.error('Error handling request:', error)
-  const isProd = process.env.NODE_ENV === 'production'
   const handled = router.errorHandler
-    ? router.errorHandler(error as Error)
-    : new Response(JSON.stringify({
-        success: false,
-        message: 'Internal Server Error',
-        ...(isProd ? {} : { error: error instanceof Error ? error.message : String(error) }),
-      }), {
-        status: 500,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      })
+    ? router.errorHandler(error as Error, req as EnhancedRequest)
+    : defaultErrorResponse(error)
 
-  return handled instanceof Promise
-    ? handled.then(response => applyResponseCompression(response, req, router.config.compression))
-    : applyResponseCompression(handled, req, router.config.compression)
+  return finalizeResponse(handled, req, router.config.compression)
+}
+
+function dispatchHandleRequest(
+  self: { handleRequestImpl: (r: Request) => Response | Promise<Response> },
+  req: Request,
+): Response | Promise<Response> {
+  return self.handleRequestImpl(req)
 }
 
 interface NativeRouteDispatchRouter extends Router {
@@ -116,12 +168,28 @@ function buildServeRoutes(
     ? (router._buildNativeRoutes() ?? {})
     : {}
 
-  for (const [path, methodResponses] of router.staticResponses) {
-    if (userStaticRoutes?.[path])
-      continue
-    const entry = routes[path] ??= {}
-    for (const [method, response] of methodResponses) {
-      entry[method] = response
+  // Never bypass global middleware (auth, CORS, rate limit, security headers) with
+  // static prebuilt Responses in Bun's native route table!
+  if (router.globalMiddleware.length === 0) {
+    const preflightHandler = router.config.preflight ?? corsPreflightResponse
+    for (const [path, methodResponses] of router.staticResponses) {
+      if (userStaticRoutes?.[path])
+        continue
+      const entry = routes[path] ??= {}
+      for (const [method, response] of methodResponses) {
+        entry[method] = response
+      }
+      if (entry.GET && !entry.HEAD && entry.GET instanceof Response) {
+        const getRes = entry.GET
+        entry.HEAD = new Response(null, {
+          status: getRes.status,
+          statusText: getRes.statusText,
+          headers: getRes.headers,
+        })
+      }
+      if (!entry.OPTIONS) {
+        entry.OPTIONS = (req: Request) => preflightHandler(req)
+      }
     }
   }
 
@@ -136,12 +204,12 @@ function dispatchNativeRoute(
   let params: Record<string, string> = req.params ?? {}
   if (isWildcard) {
     // Bun doesn't expose the wildcard remainder as a param; decode each
-    // segment identically to RouteTrie.paramsFor.
-    const pathname = new URL(req.url).pathname
+    // segment identically to RouteTrie.paramsFor without allocating `new URL()`.
+    const pathname = getRequestPathname(req.url)
     const basePath = route.path === '*' ? '/' : route.path.slice(0, -1)
     const rawRest = pathname.slice(basePath.length)
     const decodedRest = rawRest
-      ? rawRest.split('/').map(decodeParam).join('/')
+      ? (rawRest.includes('%') ? rawRest.split('/').map(decodeParam).join('/') : rawRest)
       : ''
     params = { ...params, wildcard: decodedRest }
   }
@@ -156,10 +224,10 @@ function dispatchNativeRoute(
 
   return response instanceof Promise
     ? response.then(
-        resolved => applyResponseCompression(resolved, req, router.config.compression),
+        resolved => finalizeResponse(resolved, req, router.config.compression),
         error => finishNativeRouteError(router, req, error),
       )
-    : applyResponseCompression(response, req, router.config.compression)
+    : finalizeResponse(response, req, router.config.compression)
 }
 
 // Helpers that frameworks layered on bun-router treat as guaranteed but
@@ -214,41 +282,21 @@ RequestWithMacros.macroAccessor('query', function (this: EnhancedRequest) {
 
 RequestWithMacros.macroAccessor('cookies', function (this: EnhancedRequest) {
   const req = this
-  const cookies = (): Record<string, string> => ({ ...getParsedCookies(req) })
-
-  // Direct map access (req.cookies.session). Skip reserved Function.prototype /
-  // Object.prototype keys so a client cookie cannot clobber `call`/`apply`/`bind`/`get`/`set`.
-  const RESERVED_COOKIE_PROPS = new Set(['get', 'set', 'delete', 'getAll', 'call', 'apply', 'bind', 'prototype', '__proto__', 'constructor', 'toString', 'valueOf'])
-  for (const [key, value] of Object.entries(getParsedCookies(req))) {
-    if (RESERVED_COOKIE_PROPS.has(key))
-      continue
-    Object.defineProperty(cookies, key, {
-      value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    })
-  }
-
-  cookies.get = (name: string) => {
-    if (name === '__proto__' || name === 'constructor' || name === 'prototype')
-      return undefined
-    const parsed = getParsedCookies(req)
-    return Object.hasOwn(parsed, name) ? parsed[name] : undefined
-  }
-  cookies.set = (name: string, value: string, options: any = {}) => {
-    if (!req._cookiesToSet) {
-      req._cookiesToSet = []
-    }
-    req._cookiesToSet.push({ name, value, options })
-  }
-  cookies.delete = (name: string, options: any = {}) => {
-    if (!req._cookiesToDelete) {
-      req._cookiesToDelete = []
-    }
-    req._cookiesToDelete.push({ name, options })
-  }
-  cookies.getAll = () => ({ ...getParsedCookies(req) })
+  const cookies = createCookieAccessor({
+    read: () => getParsedCookies(req),
+    write: (name, value, options) => {
+      if (!req._cookiesToSet) {
+        req._cookiesToSet = []
+      }
+      req._cookiesToSet.push({ name, value, options })
+    },
+    remove: (name, options) => {
+      if (!req._cookiesToDelete) {
+        req._cookiesToDelete = []
+      }
+      req._cookiesToDelete.push({ name, options })
+    },
+  })
 
   Object.defineProperty(req, 'cookies', {
     value: cookies,
@@ -333,10 +381,44 @@ export function registerServerHandling(RouterClass: typeof Router): void {
     },
 
     /**
-     * Gracefully stop the running HTTP server
+     * Gracefully stop the running HTTP server, optionally draining in-flight requests
+     * up to `drainTimeoutMs` and running an `onShutdown` hook.
      */
     stop: {
-      async value(closeActiveConnections = false): Promise<void> {
+      async value(
+        options: boolean | {
+          closeActiveConnections?: boolean
+          drainTimeoutMs?: number
+          onShutdown?: () => void | Promise<void>
+        } = false,
+      ): Promise<void> {
+        const closeActiveConnections = typeof options === 'boolean'
+          ? options
+          : (options.closeActiveConnections ?? false)
+        const drainTimeoutMs = typeof options === 'object' ? (options.drainTimeoutMs ?? 0) : 0
+        const onShutdown = typeof options === 'object' ? options.onShutdown : undefined
+
+        if (drainTimeoutMs > 0 && (this._inFlightRequests || 0) > 0) {
+          await new Promise<void>((resolveDrain) => {
+            let settled = false
+            const done = () => {
+              if (!settled) {
+                settled = true
+                clearTimeout(timer)
+                resolveDrain()
+              }
+            }
+            const timer = setTimeout(done, drainTimeoutMs)
+            timer.unref?.()
+            const waiters: Array<() => void> = (this._drainWaiters ??= [])
+            waiters.push(done)
+          })
+        }
+
+        if (onShutdown) {
+          await onShutdown()
+        }
+
         if (this.serverInstance) {
           const srv = this.serverInstance
           this.serverInstance = null
@@ -400,28 +482,40 @@ export function registerServerHandling(RouterClass: typeof Router): void {
     },
 
     /**
-     * Handle HTTP requests
+     * Handle HTTP requests (sync fast-path when handler & middleware are synchronous;
+     * tracks in-flight count for graceful `stop({ drainTimeoutMs })` draining).
      */
     handleRequest: {
-      async value(req: Request): Promise<Response> {
-        // The prototype is mutated via defineProperties; the static type doesn't see
-        // handleRequestImpl as a public method, so we cast through unknown.
+      value(req: Request): Response | Promise<Response> {
         const self = this as unknown as {
-          handleRequestImpl: (r: Request) => Promise<Response>
+          handleRequestImpl: (r: Request) => Response | Promise<Response>
           config?: { compression?: CompressionOptions }
+          _inFlightRequests?: number
+          _drainWaiters?: Array<() => void>
         }
 
-        const response = await runWithRequest(req as EnhancedRequest, () => self.handleRequestImpl(req))
+        self._inFlightRequests = (self._inFlightRequests || 0) + 1
+        const onFinish = () => {
+          self._inFlightRequests = Math.max(0, (self._inFlightRequests || 1) - 1)
+          if (self._inFlightRequests === 0 && self._drainWaiters && self._drainWaiters.length > 0) {
+            const waiters = self._drainWaiters.splice(0)
+            for (const wake of waiters) wake()
+          }
+        }
 
-        /*
-         * The one place every response passes through.
-         *
-         * Compression belongs here rather than in a middleware somebody has to
-         * remember: a server-rendered page is the shape that costs, and a
-         * framework whose pages go out uncompressed is one where every app
-         * pays for it silently. Streams are left alone - see the module.
-         */
-        return applyResponseCompression(response, req, self.config?.compression)
+        try {
+          const result = runWithRequestArguments(req as EnhancedRequest, dispatchHandleRequest, self, req)
+          const finalized = finalizeResponse(result, req, self.config?.compression)
+          if (finalized instanceof Promise) {
+            return finalized.finally(onFinish)
+          }
+          onFinish()
+          return finalized
+        }
+        catch (err) {
+          onFinish()
+          throw err
+        }
       },
       writable: true,
       configurable: true,
@@ -488,7 +582,7 @@ export function registerServerHandling(RouterClass: typeof Router): void {
           if (!this.errorHandler)
             throw error
 
-          const response = this.errorHandler(error as Error)
+          const response = this.errorHandler(error as Error, enhancedReq)
           return response instanceof Promise
             ? response.then((handled: Response) => this.applyModifiedCookies(handled, enhancedReq))
             : this.applyModifiedCookies(response, enhancedReq)
@@ -616,15 +710,22 @@ export function registerServerHandling(RouterClass: typeof Router): void {
 
     /**
      * Internal: actual request handling, executed inside the request context scope.
+     * Non-async so synchronous route handlers return a `Response` directly with
+     * zero Promise allocation!
      */
     handleRequestImpl: {
-      async value(req: Request): Promise<Response> {
+      value(req: Request): Response | Promise<Response> {
+        const handleError = (error: unknown): Response | Promise<Response> => {
+          console.error('Error handling request:', error)
+          if (this.errorHandler) {
+            return this.errorHandler(error as Error, req as EnhancedRequest)
+          }
+          return defaultErrorResponse(error)
+        }
+
         try {
           let pathname: string
           let hostname = 'localhost'
-          // Domain routing needs the parsed hostname. Ordinary routes leave
-          // URL construction to the request macros, which create it lazily
-          // only if user code asks for URL or query helpers.
           if (this._hasDomainRoutes) {
             const url = new URL(req.url)
             ;(req as any)._parsedURL = url
@@ -638,102 +739,103 @@ export function registerServerHandling(RouterClass: typeof Router): void {
           // Find a matching route
           const match = this.matchRoute(pathname, req.method as HTTPMethod, hostname, true)
 
-          // CORS preflight for a path with no OPTIONS route: answered by the
-          // configured policy (`config.preflight`, else `server.cors`). This
-          // used to reflect any Origin with `Allow-Credentials: true` and a
-          // fixed list of methods and headers, whatever the policy said, so a
-          // browser would send credentialed requests from any site.
-          if (req.method === 'OPTIONS' && !match)
-            return await (this.config.preflight ?? corsPreflightResponse)(req)
+          // CORS preflight for a path with no OPTIONS route
+          if (req.method === 'OPTIONS' && !match) {
+            const preflight = (this.config.preflight ?? corsPreflightResponse)(req)
+            return preflight instanceof Promise ? preflight.catch(handleError) : preflight
+          }
 
           if (match) {
             const response = this._dispatchMatchedRoute(match.route, req, match.params)
-            const resolved = response instanceof Promise ? await response : response
-            // RFC 9110 §9.3.2: HEAD responses must not carry a message body
-            if (req.method === 'HEAD' && resolved.body !== null) {
-              void resolved.body.cancel?.().catch(() => {})
-              return new Response(null, {
-                status: resolved.status,
-                statusText: resolved.statusText,
-                headers: resolved.headers,
-              })
-            }
-            return resolved
+            return response instanceof Promise ? response.catch(handleError) : response
           }
 
-          // Enhance the request with params and other utilities
+          // Unmatched route path: handle 405 / fallback / 404 (can be async if global middleware runs)
+          return this._handleUnmatchedRequest(req, pathname, hostname, handleError)
+        }
+        catch (error) {
+          return handleError(error)
+        }
+      },
+      writable: true,
+      configurable: true,
+    },
+
+    _handleUnmatchedRequest: {
+      async value(
+        req: Request,
+        pathname: string,
+        hostname: string,
+        handleError: (error: unknown) => Response | Promise<Response>,
+      ): Promise<Response> {
+        try {
           const enhancedReq = this.enhanceRequest(req, {})
           setCurrentRequest(enhancedReq)
 
-          // No route found - check if the path exists with a different method (405 vs 404).
           const allowedScan = this.scanAllowedMethods(pathname, hostname, true)
           const allowedMethods = allowedScan.methods
           const defaultJsonHeaders = {
             'Content-Type': 'application/json',
           }
 
-          if (this.shouldAnswerMethodNotAllowed(allowedScan)) {
-            const methodNotAllowedHandler = (_req: EnhancedRequest, _next: any) => {
-              return methodNotAllowedResponse(pathname, req.method, allowedMethods, defaultJsonHeaders)
-            }
+          const runWithGlobalMw = async (
+            terminal: (r: EnhancedRequest) => Response | Promise<Response>,
+          ): Promise<Response> => {
             if (this.globalMiddleware.length > 0) {
-              const stack = [...this.globalMiddleware, methodNotAllowedHandler]
-              const response = await this.runMiddleware(enhancedReq, stack)
-              if (response) return this.applyModifiedCookies(response, enhancedReq)
+              // Cache the global-middleware wrapper keyed on _mwEpoch; pass terminal via request slot
+              const epoch: number = this._mwEpoch || 0
+              if (!this._unmatchedGlobalChain || this._unmatchedGlobalChainEpoch !== epoch) {
+                const stack = [
+                  ...this.globalMiddleware,
+                  (r: EnhancedRequest, _next: any) => (r as any)._unmatchedTerminal(r),
+                ]
+                this._unmatchedGlobalChain = resolveMiddlewareChain(this, stack)
+                this._unmatchedGlobalChainEpoch = epoch
+              }
+              ;(enhancedReq as any)._unmatchedTerminal = terminal
+              const response = await this._unmatchedGlobalChain(enhancedReq)
+              delete (enhancedReq as any)._unmatchedTerminal
+              if (response)
+                return this.applyModifiedCookies(response, enhancedReq)
             }
-            return methodNotAllowedHandler(enhancedReq, async () => null as any)
-          }
-
-          // No route found, try the fallback handler (flowing through globalMiddleware!)
-          if (this.fallbackHandler) {
-            const fallbackMw = async (req2: EnhancedRequest, _next: any) => {
-              return await this.resolveHandler(this.fallbackHandler, req2)
-            }
-            if (this.globalMiddleware.length > 0) {
-              const stack = [...this.globalMiddleware, fallbackMw]
-              const response = await this.runMiddleware(enhancedReq, stack)
-              if (response) return this.applyModifiedCookies(response, enhancedReq)
-            }
-            const response = await this.resolveHandler(this.fallbackHandler, enhancedReq)
+            const response = await terminal(enhancedReq)
             return this.applyModifiedCookies(response, enhancedReq)
           }
 
-          // No fallback — emit a 404 enriched with path + method, also through
-          // globalMiddleware so user middleware sees it.
-          const notFoundHandler = (_req: EnhancedRequest, _next: any) => {
-            return markEnrichedNotFoundResponse(new Response(JSON.stringify({
+          if (this.shouldAnswerMethodNotAllowed(allowedScan)) {
+            return await runWithGlobalMw((r) => {
+              if (this.methodNotAllowedHandler) {
+                return this.methodNotAllowedHandler(r, allowedMethods)
+              }
+              return methodNotAllowedResponse(pathname, req.method, allowedMethods, defaultJsonHeaders)
+            })
+          }
+
+          if (this.fallbackHandler) {
+            return await runWithGlobalMw(r => this.resolveHandler(this.fallbackHandler, r))
+          }
+
+          return await runWithGlobalMw((r) => {
+            if (this.notFoundHandler) {
+              return this.notFoundHandler(r)
+            }
+            const body = JSON.stringify({
               success: false,
               message: 'Not Found',
               path: pathname,
               method: req.method,
-            }), { status: 404, headers: defaultJsonHeaders }))
-          }
-          if (this.globalMiddleware.length > 0) {
-            const stack = [...this.globalMiddleware, notFoundHandler]
-            const response = await this.runMiddleware(enhancedReq, stack)
-            if (response) return this.applyModifiedCookies(response, enhancedReq)
-          }
-          return notFoundHandler(enhancedReq, async () => null as any)
+            })
+            return markEnrichedNotFoundResponse(new Response(body, {
+              status: 404,
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': String(Buffer.byteLength(body)),
+              },
+            }))
+          })
         }
         catch (error) {
-          console.error('Error handling request:', error)
-
-          // Use custom error handler if available
-          if (this.errorHandler) {
-            return this.errorHandler(error as Error)
-          }
-
-          const isProd = process.env.NODE_ENV === 'production'
-          return new Response(JSON.stringify({
-            success: false,
-            message: 'Internal Server Error',
-            ...(isProd ? {} : { error: error instanceof Error ? error.message : String(error) }),
-          }), {
-            status: 500,
-            headers: {
-              'Content-Type': 'application/json',
-            },
-          })
+          return await handleError(error)
         }
       },
       writable: true,

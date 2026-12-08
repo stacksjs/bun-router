@@ -156,7 +156,9 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
         const alreadyRegistered = this._registeredRouteKeys.has(regKey)
         this._registeredRouteKeys.add(regKey)
 
-        if (resolvedHandler instanceof Response && !domain && !alreadyRegistered) {
+        // Only promote Response handlers to Bun's static route bypass when they have
+        // no route-level middleware (otherwise auth/rate-limit middleware would be skipped!)
+        if (resolvedHandler instanceof Response && !domain && !alreadyRegistered && routeMiddleware.length === 0) {
           const methodResponses = this.staticResponses.get(routePath) ?? new Map<string, Response>()
           if (!methodResponses.has(route.method)) {
             methodResponses.set(route.method, resolvedHandler)

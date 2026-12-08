@@ -522,11 +522,39 @@ export default class PerformanceAlerting {
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
-    // This middleware doesn't intercept requests, it just provides the alerting service
-    const response = await next()
-    if (response)
-      return response
-    return new Response('No response from next middleware', { status: 500 })
+    if (!this.options.enabled) {
+      const response = await next()
+      return response || new Response('No response from next middleware', { status: 500 })
+    }
+
+    const startTime = performance.now()
+    let statusCode = 500
+    try {
+      const response = await next()
+      if (response) {
+        statusCode = response.status
+        return response
+      }
+      return new Response('No response from next middleware', { status: 500 })
+    }
+    finally {
+      try {
+        const url = new URL(req.url)
+        this.addMetrics({
+          requestId: req.requestId || 'unknown',
+          method: req.method,
+          path: url.pathname,
+          statusCode,
+          responseTime: performance.now() - startTime,
+          memoryUsage: process.memoryUsage(),
+          cpuUsage: process.cpuUsage(),
+          timestamp: Date.now(),
+        })
+      }
+      catch {
+        // Never allow alerting instrumentation to mask a handler response or error
+      }
+    }
   }
 
   destroy(): void {
