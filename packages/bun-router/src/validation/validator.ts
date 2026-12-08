@@ -13,6 +13,23 @@ import { ValidationException } from '../errors/exceptions'
 // accepted addresses like `a@.com` and consecutive dots.
 const EMAIL_REGEX = /^[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)*\.[A-Z]{2,}$/i
 
+const UNSAFE_VALIDATION_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function readNestedValue(obj: Record<string, any>, path: string): any {
+  let current: any = obj
+  for (const key of path.split('.')) {
+    if (!current || typeof current !== 'object' || UNSAFE_VALIDATION_KEYS.has(key) || !Object.hasOwn(current, key)) {
+      return undefined
+    }
+    current = current[key]
+  }
+  return current
+}
+
+function isEmptyValue(value: unknown): boolean {
+  return value === undefined || value === null || value === ''
+}
+
 export interface ValidationRule {
   name: string
   validate: (value: any, parameters: string[], field: string, data: Record<string, any>) => Promise<boolean> | boolean
@@ -68,7 +85,15 @@ export const BuiltInRules: Record<string, ValidationRule> = {
 
   integer: {
     name: 'integer',
-    validate: value => Number.isInteger(Number(value)),
+    validate: (value) => {
+      if (typeof value === 'number')
+        return Number.isInteger(value)
+      if (typeof value === 'string') {
+        const trimmed = value.trim()
+        return trimmed.length > 0 && /^[+-]?\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed))
+      }
+      return false
+    },
     message: 'The :field field must be an integer.',
   },
 
@@ -87,9 +112,11 @@ export const BuiltInRules: Record<string, ValidationRule> = {
   url: {
     name: 'url',
     validate: (value) => {
+      if (typeof value !== 'string')
+        return false
       try {
-        const url = new URL(value)
-        return Boolean(url)
+        const parsed = new URL(value)
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
       }
       catch {
         return false
@@ -186,8 +213,13 @@ export const BuiltInRules: Record<string, ValidationRule> = {
   date: {
     name: 'date',
     validate: (value) => {
-      const date = new Date(value)
-      return !Number.isNaN(date.getTime())
+      if (value instanceof Date)
+        return !Number.isNaN(value.getTime())
+      if (typeof value === 'number')
+        return Number.isFinite(value) && !Number.isNaN(new Date(value).getTime())
+      if (typeof value === 'string' && value.trim().length > 0)
+        return !Number.isNaN(new Date(value).getTime())
+      return false
     },
     message: 'The :field field must be a valid date.',
   },
@@ -195,6 +227,8 @@ export const BuiltInRules: Record<string, ValidationRule> = {
   dateAfter: {
     name: 'after',
     validate: (value, parameters) => {
+      if (typeof value !== 'string' && typeof value !== 'number' && !(value instanceof Date))
+        return false
       const date = new Date(value)
       const afterDate = new Date(parameters[0])
       return !Number.isNaN(date.getTime()) && !Number.isNaN(afterDate.getTime()) && date > afterDate
@@ -205,6 +239,8 @@ export const BuiltInRules: Record<string, ValidationRule> = {
   dateBefore: {
     name: 'before',
     validate: (value, parameters) => {
+      if (typeof value !== 'string' && typeof value !== 'number' && !(value instanceof Date))
+        return false
       const date = new Date(value)
       const beforeDate = new Date(parameters[0])
       return !Number.isNaN(date.getTime()) && !Number.isNaN(beforeDate.getTime()) && date < beforeDate
@@ -216,23 +252,23 @@ export const BuiltInRules: Record<string, ValidationRule> = {
     name: 'confirmed',
     validate: (value, parameters, field, data) => {
       const confirmationField = parameters[0] || `${field}_confirmation`
-      return value === data[confirmationField]
+      return value === readNestedValue(data, confirmationField)
     },
     message: 'The :field confirmation does not match.',
   },
 
   same: {
     name: 'same',
-    validate: (value, parameters, field, data) => {
-      return value === data[parameters[0]]
+    validate: (value, parameters, _field, data) => {
+      return value === readNestedValue(data, parameters[0] || '')
     },
     message: (field, parameters) => `The ${field} field must match ${parameters[0]}.`,
   },
 
   different: {
     name: 'different',
-    validate: (value, parameters, field, data) => {
-      return value !== data[parameters[0]]
+    validate: (value, parameters, _field, data) => {
+      return value !== readNestedValue(data, parameters[0] || '')
     },
     message: (field, parameters) => `The ${field} field must be different from ${parameters[0]}.`,
   },
@@ -240,6 +276,8 @@ export const BuiltInRules: Record<string, ValidationRule> = {
   json: {
     name: 'json',
     validate: (value) => {
+      if (typeof value !== 'string')
+        return false
       try {
         JSON.parse(value)
         return true
@@ -254,7 +292,7 @@ export const BuiltInRules: Record<string, ValidationRule> = {
   uuid: {
     name: 'uuid',
     validate: (value) => {
-      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
       return typeof value === 'string' && uuidRegex.test(value)
     },
     message: 'The :field field must be a valid UUID.',
@@ -279,22 +317,16 @@ export const BuiltInRules: Record<string, ValidationRule> = {
 export const DatabaseRules: Record<string, ValidationRule> = {
   unique: {
     name: 'unique',
-    validate: async (_value, _parameters) => {
-      // This would need to be implemented with actual database queries
-      // For now, return true as a placeholder
-      console.warn('Database validation rule "unique" requires external implementation')
-      return true
+    validate: async () => {
+      throw new Error('Database validation rule "unique" requires an external database implementation registered via validator.registerRule()')
     },
     message: 'The :field field must be unique.',
   },
 
   exists: {
     name: 'exists',
-    validate: async (_value, _parameters) => {
-      // This would need to be implemented with actual database queries
-      // For now, return true as a placeholder
-      console.warn('Database validation rule "exists" requires external implementation')
-      return true
+    validate: async () => {
+      throw new Error('Database validation rule "exists" requires an external database implementation registered via validator.registerRule()')
     },
     message: 'The selected :field is invalid.',
   },
@@ -333,14 +365,80 @@ export class Validator {
   }
 
   /**
-   * Parse validation rule string
+   * Parse validation rule string (preserves `|` and `,` inside `regex:` patterns)
    */
   private parseRuleString(ruleString: string): Array<{ name: string, parameters: string[] }> {
-    return ruleString.split('|').map((rule) => {
-      const [name, ...paramParts] = rule.split(':')
-      const parameters = paramParts.length > 0 ? paramParts.join(':').split(',') : []
-      return { name: name.trim(), parameters }
-    })
+    const result: Array<{ name: string, parameters: string[] }> = []
+    let remaining = ruleString.trim()
+
+    while (remaining.length > 0) {
+      if (remaining.startsWith('regex:')) {
+        // Consume regex pattern up to end or next known rule separator if not inside parens/brackets
+        const raw = remaining.slice(6)
+        let depthParen = 0
+        let depthBracket = 0
+        let escaped = false
+        let splitIdx = -1
+        for (let i = 0; i < raw.length; i++) {
+          const ch = raw[i]!
+          if (escaped) {
+            escaped = false
+            continue
+          }
+          if (ch === '\\') {
+            escaped = true
+          }
+          else if (ch === '[') {
+            depthBracket++
+          }
+          else if (ch === ']' && depthBracket > 0) {
+            depthBracket--
+          }
+          else if (ch === '(' && depthBracket === 0) {
+            depthParen++
+          }
+          else if (ch === ')' && depthBracket === 0 && depthParen > 0) {
+            depthParen--
+          }
+          else if (ch === '|' && depthParen === 0 && depthBracket === 0) {
+            // Check if remainder starts with a known registered rule name
+            const after = raw.slice(i + 1)
+            const nextName = after.split(/[:|]/)[0]?.trim() ?? ''
+            if (nextName && Object.hasOwn(this.rules, nextName)) {
+              splitIdx = i
+              break
+            }
+          }
+        }
+        if (splitIdx === -1) {
+          result.push({ name: 'regex', parameters: [raw] })
+          break
+        }
+        result.push({ name: 'regex', parameters: [raw.slice(0, splitIdx)] })
+        remaining = raw.slice(splitIdx + 1).trim()
+        continue
+      }
+
+      const pipeIdx = remaining.indexOf('|')
+      const segment = pipeIdx === -1 ? remaining : remaining.slice(0, pipeIdx)
+      remaining = pipeIdx === -1 ? '' : remaining.slice(pipeIdx + 1).trim()
+
+      const trimmed = segment.trim()
+      if (!trimmed)
+        continue
+      const colonIdx = trimmed.indexOf(':')
+      if (colonIdx === -1) {
+        result.push({ name: trimmed, parameters: [] })
+      }
+      else {
+        const name = trimmed.slice(0, colonIdx).trim()
+        const paramStr = trimmed.slice(colonIdx + 1)
+        const parameters = name === 'regex' ? [paramStr] : paramStr.split(',')
+        result.push({ name, parameters })
+      }
+    }
+
+    return result
   }
 
   /**
@@ -353,13 +451,33 @@ export class Validator {
       const fieldErrors: string[] = []
       const value = this.getNestedValue(data, field)
 
-      // Parse rules if they're in string format
-      const parsedRules = typeof fieldRules === 'string'
-        ? this.parseRuleString(fieldRules)
-        : fieldRules.map(rule => ({ name: rule.name, parameters: [] }))
+      const entries: Array<{ rule: ValidationRule | undefined, name: string, parameters: string[] }> = typeof fieldRules === 'string'
+        ? this.parseRuleString(fieldRules).map(({ name, parameters }) => ({
+            rule: this.rules[name],
+            name,
+            parameters,
+          }))
+        : fieldRules.map(rule => ({
+            rule: typeof rule.validate === 'function' ? rule : this.rules[rule.name],
+            name: rule.name,
+            parameters: [],
+          }))
 
-      for (const { name, parameters } of parsedRules) {
-        const rule = this.rules[name]
+      const hasRequired = entries.some(e => e.name === 'required')
+      const isNullable = entries.some(e => e.name === 'nullable')
+
+      for (const { rule, name, parameters } of entries) {
+        if (name === 'nullable')
+          continue
+
+        // Skip non-required rules on empty optional values (Laravel semantics)
+        if (!hasRequired && isEmptyValue(value)) {
+          continue
+        }
+        if (isNullable && value === null) {
+          continue
+        }
+
         if (!rule) {
           console.warn(`Validation rule "${name}" not found`)
           continue
@@ -380,11 +498,17 @@ export class Validator {
         catch (error) {
           console.error(`Error validating rule "${name}" for field "${field}":`, error)
           fieldErrors.push(`Validation error for ${field}`)
+          if (this.config.stopOnFirstFailure || this.config.bail) {
+            break
+          }
         }
       }
 
       if (fieldErrors.length > 0) {
         errors[field] = fieldErrors
+        if (this.config.stopOnFirstFailure) {
+          break
+        }
       }
     }
 
@@ -403,12 +527,10 @@ export class Validator {
   }
 
   /**
-   * Get nested value from object using dot notation
+   * Get nested value from object using dot notation (prototype-safe)
    */
   private getNestedValue(obj: Record<string, any>, path: string): any {
-    return path.split('.').reduce((current, key) => {
-      return current && current[key] !== undefined ? current[key] : undefined
-    }, obj)
+    return readNestedValue(obj, path)
   }
 
   /**
@@ -455,21 +577,22 @@ export function createValidationMiddleware(rules: ValidationRules, config?: Vali
   const validator = new Validator(config)
 
   return async (req: EnhancedRequest, next: NextFunction): Promise<Response | null> => {
-    try {
-      // Get data from request body, query, and params
-      const data = {
-        ...req.query,
-        ...req.params,
-        ...(req.jsonBody || {}),
-        ...(req.formBody || {}),
+    const data = Object.create(null) as Record<string, any>
+    const copySafe = (src: unknown): void => {
+      if (!src || typeof src !== 'object' || Array.isArray(src))
+        return
+      for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+        if (!UNSAFE_VALIDATION_KEYS.has(k))
+          data[k] = v
       }
+    }
+    copySafe(req.query)
+    copySafe(req.params)
+    copySafe(req.jsonBody)
+    copySafe(req.formBody)
 
+    try {
       await validator.validateOrFail(data, rules)
-
-      // Add validated data to request
-      req.validated = data
-
-      return await next()
     }
     catch (error) {
       if (error instanceof ValidationException) {
@@ -477,6 +600,19 @@ export function createValidationMiddleware(rules: ValidationRules, config?: Vali
       }
       throw new ValidationException('Validation error occurred')
     }
+
+    // Only expose keys explicitly declared in `rules` (prevents mass assignment)
+    const validated: Record<string, any> = {}
+    for (const ruleKey of Object.keys(rules)) {
+      const topKey = ruleKey.split('.')[0]!
+      if (!UNSAFE_VALIDATION_KEYS.has(topKey) && Object.hasOwn(data, topKey)) {
+        validated[topKey] = data[topKey]
+      }
+    }
+    req.validated = validated
+
+    // Keep next() outside validation try/catch so downstream errors propagate intact
+    return await next()
   }
 }
 

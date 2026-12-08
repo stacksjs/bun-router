@@ -42,6 +42,9 @@ interface ModelCacheEntry<T> {
   ttl: number
 }
 
+const SQL_IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+const MAX_MODEL_CACHE_ENTRIES = 1000
+
 /**
  * Model registry for managing model bindings
  */
@@ -88,10 +91,21 @@ export class ModelRegistry {
     }
 
     try {
-      // Check cache first
+      // Check cache first — ALWAYS re-run config.validator on cache hits so
+      // per-request authorization/ownership checks can never be bypassed!
       if (config.cache?.enabled) {
         const cached = this.getCachedModel<T>(modelName, params, config)
-        if (cached) {
+        if (cached !== null) {
+          if (config.validator) {
+            const validationResult = await config.validator(cached, params, req)
+            if (!validationResult.valid) {
+              return {
+                model: null,
+                error: validationResult.error || 'Model validation failed',
+                status: validationResult.status || 422,
+              }
+            }
+          }
           return { model: cached }
         }
       }
@@ -166,10 +180,12 @@ export class ModelRegistry {
       }
     }
 
-    // Default error response
+    // Default error response — redact raw internal errors on 500 in production
+    const isProd = Bun.env.NODE_ENV === 'production'
+    const publicError = status >= 500 && isProd ? 'Internal server error' : error
     return new Response(
       JSON.stringify({
-        error,
+        error: publicError,
         status,
         message: `Failed to resolve ${modelName}`,
       }),
@@ -296,6 +312,12 @@ export class ModelRegistry {
       return
 
     const cacheKey = this.generateCacheKey(modelName, params, config)
+    if (this.cache.size >= MAX_MODEL_CACHE_ENTRIES && !this.cache.has(cacheKey)) {
+      const oldestKey = this.cache.keys().next().value
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey)
+      }
+    }
     this.cache.set(cacheKey, {
       model,
       timestamp: Date.now(),
@@ -317,7 +339,7 @@ export class ModelRegistry {
 
     const paramString = Object.entries(params)
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, value]) => `${key}=${value}`)
+      .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
       .join('&')
 
     return `${modelName}:${paramString}`
@@ -341,18 +363,23 @@ export const ModelUtils = {
     idField: string = 'id',
     db?: any,
   ): ModelResolver<T> {
+    if (!SQL_IDENTIFIER_RE.test(tableName)) {
+      throw new Error(`Invalid SQL table identifier: "${tableName}"`)
+    }
+    if (!SQL_IDENTIFIER_RE.test(idField)) {
+      throw new Error(`Invalid SQL column identifier: "${idField}"`)
+    }
+
     return async (params) => {
       const id = params[idField]
       if (!id)
         return null
 
-      // This is a placeholder - replace with your actual database logic
       if (db && typeof db.query === 'function') {
         const result = await db.query(`SELECT * FROM ${tableName} WHERE ${idField} = ?`, [id])
         return result[0] || null
       }
 
-      // Fallback for demo purposes
       console.warn('No database connection provided to dbResolver')
       return null
     }
@@ -412,10 +439,10 @@ export const ModelUtils = {
    * Create a UUID validator
    */
   uuidValidator<T extends { id: string }>(): ModelValidatorFn<T> {
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
     return async (model) => {
-      if (!uuidRegex.test(model.id)) {
+      if (typeof model.id !== 'string' || !uuidRegex.test(model.id)) {
         return {
           valid: false,
           error: 'Invalid UUID format',
@@ -427,14 +454,14 @@ export const ModelUtils = {
   },
 
   /**
-   * Create ownership validator (checks if user owns the model)
+   * Create ownership validator (fails closed whenever owner field is absent or mismatches)
    */
   ownershipValidator<T extends { userId?: string | number }>(
     userIdField: string = 'userId',
   ): ModelValidatorFn<T> {
     return async (model, _params, req) => {
       const userId = req?.user?.id
-      if (!userId) {
+      if (userId === undefined || userId === null || userId === '') {
         return {
           valid: false,
           error: 'Authentication required',
@@ -442,8 +469,8 @@ export const ModelUtils = {
         }
       }
 
-      const modelUserId = (model as any)[userIdField]
-      if (modelUserId && modelUserId.toString() !== userId.toString()) {
+      const modelUserId = (model as any)?.[userIdField]
+      if (modelUserId === undefined || modelUserId === null || String(modelUserId) !== String(userId)) {
         return {
           valid: false,
           error: 'Access denied',
@@ -528,7 +555,7 @@ export const ModelFactory = {
     const {
       idField = 'id',
       userIdField = 'userId',
-      cache = true,
+      cache = false,
       cacheTtl = 300000,
       db,
     } = options

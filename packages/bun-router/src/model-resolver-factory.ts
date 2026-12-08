@@ -21,19 +21,13 @@ export function createModelResolver<TModel extends Model = Model>(
         throw new Error(`Query builder not initialized for table: ${tableName}`)
       }
 
-      try {
-        const result = await this.queryBuilder
-          .select()
-          .from(this.table)
-          .where(searchKey, '=', id)
-          .first()
+      const result = await this.queryBuilder
+        .select()
+        .from(this.table)
+        .where(searchKey, '=', id)
+        .first()
 
-        return result || null
-      }
-      catch (error) {
-        console.error(`Error finding ${tableName} with ${searchKey}: ${id}`, error)
-        return null
-      }
+      return result || null
     },
 
     async findOrFail(id: string | number, searchKey = keyName): Promise<TModel> {
@@ -73,27 +67,27 @@ export function createScopedModelResolver<TModel extends Model = Model>(
  */
 export const constraints = {
   /**
-   * Ensure a model belongs to a specific parent model
+   * Ensure a model belongs to a specific parent model (fails closed if parent missing)
    */
   belongsTo: (parentKey: string, foreignKey: string): ((_query: any, _context: Record<string, Model>) => any) =>
     (query: any, context: Record<string, Model>) => {
       const parent = context[parentKey]
-      if (parent) {
-        return query.where(foreignKey, '=', parent.id)
+      if (!parent || parent.id === undefined || parent.id === null) {
+        throw new Error(`Scoped binding constraint requires parent model "${parentKey}" in context`)
       }
-      return query
+      return query.where(foreignKey, '=', parent.id)
     },
 
   /**
-   * Ensure a model belongs to the authenticated user
+   * Ensure a model belongs to the authenticated user (fails closed if user missing)
    */
   belongsToUser: (userKey = 'user', foreignKey = 'user_id'): ((_query: any, _context: Record<string, Model>) => any) =>
     (query: any, context: Record<string, Model>) => {
       const user = context[userKey]
-      if (user) {
-        return query.where(foreignKey, '=', user.id)
+      if (!user || user.id === undefined || user.id === null) {
+        throw new Error(`Scoped binding constraint requires authenticated user "${userKey}" in context`)
       }
-      return query
+      return query.where(foreignKey, '=', user.id)
     },
 
   /**

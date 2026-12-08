@@ -369,16 +369,9 @@ describe('Laravel-style API Integration Tests', () => {
         })
       })
 
-      server = await router.serve({ port: 0 })
-      const port = server.port
-
-      const response = await fetch(`http://localhost:${port}/users/1/error-stream`)
-      expect(response.status).toBe(200) // Stream starts successfully
-
-      const text = await response.text()
-      // When a stream errors, the data may or may not be received depending on when the error occurs
-      // This is acceptable behavior for streaming APIs
-      expect(text.length >= 0).toBe(true) // Either no data or partial data is acceptable
+      const response = await router.handleRequest(new Request('http://localhost/users/1/error-stream'))
+      expect(response.status).toBe(200)
+      await expect(response.text()).rejects.toThrow('Stream processing error')
     })
   })
 

@@ -104,22 +104,16 @@ export function createBasicResolver<TModel extends Model>(
         throw new Error(`Query builder not initialized for table: ${tableName}`)
       }
 
-      try {
-        const result = await this.queryBuilder
-          .select()
-          .from(this.table)
-          .where(searchKey, '=', id)
-          .first()
+      const result = await this.queryBuilder
+        .select()
+        .from(this.table)
+        .where(searchKey, '=', id)
+        .first()
 
-        if (!result)
-          return null
-
-        return transform ? transform(result) : result as TModel
-      }
-      catch (error) {
-        console.error(`Error finding ${tableName}:`, error)
+      if (!result)
         return null
-      }
+
+      return transform ? transform(result) : result as TModel
     },
 
     async findOrFail(id: string | number, searchKey = keyName): Promise<TModel> {

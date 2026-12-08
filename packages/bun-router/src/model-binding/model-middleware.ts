@@ -23,6 +23,39 @@ export interface ModelBindingRef {
   as?: string
 }
 
+const RESERVED_REQUEST_PROPS = new Set([
+  'user',
+  'headers',
+  'url',
+  'method',
+  'params',
+  'query',
+  'cookies',
+  'models',
+  'modelErrors',
+  'session',
+  'body',
+  '__proto__',
+  'constructor',
+  'prototype',
+])
+
+function attachBoundModel(req: EnhancedRequest, modelName: string, alias: string | undefined, value: unknown, attachToRequest: boolean): void {
+  if (!req.models)
+    req.models = {}
+  req.models[modelName] = value
+  if (alias && alias !== modelName)
+    req.models[alias] = value
+
+  if (attachToRequest) {
+    const propertyName = alias || modelName
+    // Never overwrite authenticated req.user or built-in Request properties
+    if (!RESERVED_REQUEST_PROPS.has(propertyName)) {
+      ;(req as any)[propertyName] = value
+    }
+  }
+}
+
 /**
  * Create model binding middleware
  */
@@ -37,7 +70,7 @@ export function createModelBindingMiddleware(
   } = options
 
   return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-    const models: Record<string, any> = {}
+    const models: Record<string, any> = { ...(req.models || {}) }
     const errors: Record<string, string> = {}
 
     // Resolve all model bindings
@@ -82,12 +115,11 @@ export function createModelBindingMiddleware(
       }
 
       models[binding.model] = result.model
-
-      // Attach to request if enabled
-      if (attachToRequest) {
-        const propertyName = binding.as || binding.model
-        ;(req as any)[propertyName] = result.model
+      if (binding.as && binding.as !== binding.model) {
+        models[binding.as] = result.model
       }
+
+      attachBoundModel(req, binding.model, binding.as, result.model, attachToRequest)
     }
 
     // Add models and errors to request context
@@ -135,6 +167,12 @@ export function bindModel(
 export function withModelBinding<TPath extends string>(
   bindings: ModelBindingRef[],
 ) {
+  // Hoist middleware creation once at decoration time instead of per request
+  const middleware = createModelBindingMiddleware(bindings, {
+    failOnError: true,
+    attachToRequest: true,
+  })
+
   return function (
     _target: any,
     _propertyKey: string,
@@ -146,15 +184,7 @@ export function withModelBinding<TPath extends string>(
       req: EnhancedRequest & { params: ExtractRouteParams<TPath> },
       ...args: any[]
     ) {
-      const middleware = createModelBindingMiddleware(bindings, {
-        failOnError: true,
-        attachToRequest: true,
-      })
-
-      const mockNext = () => {
-        return Promise.resolve(new Response('OK'))
-      }
-
+      const mockNext = () => Promise.resolve(new Response('OK'))
       const response = await middleware(req, mockNext)
 
       // If middleware returned an error response, return it
@@ -214,8 +244,8 @@ export const ModelBindingUtils = {
         model = await options.transformer(model)
       }
 
-      // Attach to request
-      ;(req as any)[modelName] = model
+      // Attach safely (never clobbering req.user or built-in Request properties)
+      attachBoundModel(req, modelName, undefined, model, true)
 
       return next()
     }
@@ -235,25 +265,25 @@ export const ModelBindingUtils = {
   },
 
   /**
-   * Create middleware that validates model ownership
+   * Create middleware that validates model ownership (fails closed on missing owner field)
    */
   requireOwnership<T extends { userId?: string | number }>(
     modelName: string,
     userIdField: string = 'userId',
   ) {
     return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-      const model = (req as any)[modelName] as T
+      const model = (req.models?.[modelName] ?? (!RESERVED_REQUEST_PROPS.has(modelName) ? (req as any)[modelName] : undefined)) as T | undefined
       if (!model) {
         return new Response(`Model '${modelName}' not found in request`, { status: 500 })
       }
 
       const userId = req.user?.id
-      if (!userId) {
+      if (userId === undefined || userId === null || userId === '') {
         return new Response('Authentication required', { status: 401 })
       }
 
-      const modelUserId = (model as any)[userIdField]
-      if (modelUserId && modelUserId.toString() !== userId.toString()) {
+      const modelUserId = (model as any)?.[userIdField]
+      if (modelUserId === undefined || modelUserId === null || String(modelUserId) !== String(userId)) {
         return new Response('Access denied', { status: 403 })
       }
 
@@ -273,8 +303,6 @@ export const ModelBindingUtils = {
     } = {},
   ) {
     return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-      // This would integrate with the model registry's caching system
-      // For now, just resolve normally
       const paramValue = req.params?.[paramName]
       if (!paramValue) {
         return new Response('Missing required parameter', { status: 400 })
@@ -290,7 +318,7 @@ export const ModelBindingUtils = {
         return modelRegistry.createErrorResponse(modelName, result, req.params || {})
       }
 
-      ;(req as any)[modelName] = result.model
+      attachBoundModel(req, modelName, undefined, result.model, true)
       return next()
     }
   },
@@ -302,8 +330,7 @@ export const ModelBindingUtils = {
     return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
       const paramValue = req.params?.[paramName]
       if (!paramValue) {
-        // Set model to null if parameter is not provided
-        ;(req as any)[modelName] = null
+        attachBoundModel(req, modelName, undefined, null, true)
         return next()
       }
 
@@ -314,7 +341,7 @@ export const ModelBindingUtils = {
       )
 
       // For optional bindings, we don't fail on resolution errors
-      ;(req as any)[modelName] = result.model || null
+      attachBoundModel(req, modelName, undefined, result.model || null, true)
 
       return next()
     }
@@ -326,9 +353,9 @@ export const ModelBindingUtils = {
  */
 export class ModelBindingFactory {
   /**
-   * Create binding for user model
+   * Create binding for user model (stored on req.models.user and req.targetUser so req.user is never clobbered)
    */
-  static user(paramName: string = 'id', as: string = 'user'): (req: EnhancedRequest, next: () => Promise<Response>) => Promise<Response> {
+  static user(paramName: string = 'id', as: string = 'targetUser'): (req: EnhancedRequest, next: () => Promise<Response>) => Promise<Response> {
     return bindModel('user', paramName, { as, required: true })
   }
 
