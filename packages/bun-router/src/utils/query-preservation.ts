@@ -30,6 +30,11 @@ export interface QueryPreservationConfig {
    * Example: ['/dashboard/*', '/admin/*']
    */
   routes?: string[]
+
+  /**
+   * Optional CSP nonce attribute added to the generated `<script>` tag
+   */
+  nonce?: string
 }
 
 /**
@@ -42,11 +47,6 @@ export const defaultQueryPreservationConfig: QueryPreservationConfig = {
   routes: [],
 }
 
-/* eslint-disable prefer-const */
-/**
- * Generate the client-side script for query preservation
- * This script intercepts link clicks and preserves specified query params
- */
 function safeInlineJson(value: unknown): string {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
@@ -56,92 +56,132 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029')
 }
 
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function matchesRoutes(pathname: string, routes: string[]): boolean {
+  if (!routes.length)
+    return true
+  return routes.some((pattern) => {
+    if (pattern.endsWith('*')) {
+      return pathname.startsWith(pattern.slice(0, -1))
+    }
+    return pathname === pattern || pathname.startsWith(`${pattern}/`)
+  })
+}
+
+/**
+ * Generate the client-side script for query preservation.
+ * This script intercepts same-origin link clicks and preserves specified query params.
+ */
 export function generateQueryPreservationScript(config: QueryPreservationConfig): string {
-  const { preserve = [], exclude = [], routes = [] } = config
+  if (config.enabled === false) {
+    return ''
+  }
+
+  const preserve = config.preserve ?? []
+  const exclude = config.exclude ?? defaultQueryPreservationConfig.exclude ?? []
+  const routes = config.routes ?? []
 
   if (!preserve.length) {
     return ''
   }
 
-  // Minified but readable client-side script
-  return `<script data-query-preservation>
+  const nonceAttr = config.nonce ? ` nonce="${escapeHtmlAttr(config.nonce)}"` : ''
+
+  return `<script data-query-preservation${nonceAttr}>
 (function(){
   var preserve = ${safeInlineJson(preserve)};
   var exclude = ${safeInlineJson(exclude)};
   var routes = ${safeInlineJson(routes)};
 
   function shouldPreserve(href) {
-    // Only preserve for same-origin links
     try {
-      var url = new URL(href, window.location.origin);
+      var url = new URL(href, window.location.href);
       if (url.origin !== window.location.origin) return false;
-      // Check route patterns if specified
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
       if (routes.length) {
         var path = url.pathname;
         return routes.some(function(pattern) {
           if (pattern.endsWith('*')) {
             return path.startsWith(pattern.slice(0, -1));
           }
-          // eslint-disable-next-line prefer-template
           return path === pattern || path.startsWith(pattern + '/');
         });
       }
       return true;
     }
-catch (e) { return false; }
+    catch (e) { return false; }
   }
 
   function getPreservedParams() {
     var current = new URLSearchParams(window.location.search);
-    var preserved = {};
+    var preserved = Object.create(null);
     preserve.forEach(function(key) {
       if (current.has(key) && exclude.indexOf(key) === -1) {
-        preserved[key] = current.get(key);
+        preserved[key] = current.getAll(key);
       }
     });
     return preserved;
   }
 
   function enhanceUrl(href) {
-    var url = new URL(href, window.location.origin);
-    var preserved = getPreservedParams();
-    Object.keys(preserved).forEach(function(key) {
-      if (!url.searchParams.has(key)) {
-        url.searchParams.set(key, preserved[key]);
-      }
-    });
-    return url.toString();
+    try {
+      var url = new URL(href, window.location.href);
+      if (!shouldPreserve(url.toString())) return url.toString();
+      var preserved = getPreservedParams();
+      Object.keys(preserved).forEach(function(key) {
+        if (!url.searchParams.has(key)) {
+          preserved[key].forEach(function(val) {
+            url.searchParams.append(key, val);
+          });
+        }
+      });
+      return url.toString();
+    }
+    catch (e) { return href; }
   }
 
-  // Intercept all link clicks
   document.addEventListener('click', function(e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var target = e.target;
     if (!(target instanceof Element)) return;
     var link = target.closest('a[href]');
     if (!link) return;
+    if (link.hasAttribute('download')) return;
+    var linkTarget = link.getAttribute('target');
+    if (linkTarget && linkTarget.toLowerCase() !== '_self') return;
 
     var href = link.getAttribute('href');
-    if (!href || href.startsWith('#') || href.startsWith('javascript:') ||
-        href.startsWith('mailto:') || href.startsWith('tel:')) return;
+    if (!href || href.startsWith('#') || /^(?:javascript|mailto|tel|data):/i.test(href)) return;
 
     if (!shouldPreserve(href)) return;
 
-    // Check if link already has all preserved params
+    var original = new URL(href, window.location.href).toString();
     var enhanced = enhanceUrl(href);
-    if (enhanced !== new URL(href, window.location.origin).toString()) {
+    if (enhanced !== original) {
       e.preventDefault();
       window.location.href = enhanced;
     }
   });
 
-  // Expose API for programmatic navigation
   window.__preserveQuery = {
     enhance: enhanceUrl,
     getPreserved: getPreservedParams,
     navigate: function(href) {
-      var parsed = new URL(enhanceUrl(href), window.location.origin);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
-      window.location.href = parsed.toString();
+      try {
+        var parsed = new URL(enhanceUrl(href), window.location.href);
+        if (parsed.origin !== window.location.origin) return;
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+        window.location.href = parsed.toString();
+      }
+      catch (e) { /* ignore invalid URL */ }
     }
   };
 })();
@@ -149,14 +189,19 @@ catch (e) { return false; }
 }
 
 /**
- * Inject the query preservation script into HTML content
- * Inserts before </head> or </body> if </head> not found
+ * Inject the query preservation script into HTML content.
+ * Inserts before the last case-insensitive `</head>` or `</body>` tag safely (no `$` breakout, idempotent).
  */
 export function injectQueryPreservationScript(
   html: string,
-  config: QueryPreservationConfig
+  config: QueryPreservationConfig,
 ): string {
   if (config.enabled === false || !config.preserve?.length) {
+    return html
+  }
+
+  // Idempotent: avoid double-injecting
+  if (html.includes('data-query-preservation')) {
     return html
   }
 
@@ -165,50 +210,59 @@ export function injectQueryPreservationScript(
     return html
   }
 
-  // Try to inject before </head> for early execution
-  if (html.includes('</head>')) {
-    return html.replace('</head>', `${script}\n</head>`)
+  const lower = html.toLowerCase()
+  const headCloseIdx = lower.lastIndexOf('</head>')
+  if (headCloseIdx !== -1) {
+    return `${html.slice(0, headCloseIdx)}${script}\n${html.slice(headCloseIdx)}`
   }
 
-  // Fallback: inject before </body>
-  if (html.includes('</body>')) {
-    return html.replace('</body>', `${script}\n</body>`)
+  const bodyCloseIdx = lower.lastIndexOf('</body>')
+  if (bodyCloseIdx !== -1) {
+    return `${html.slice(0, bodyCloseIdx)}${script}\n${html.slice(bodyCloseIdx)}`
   }
 
-  // Last resort: append to end
-  return html + script
+  return `${html}${script}`
 }
 
 /**
- * Build a URL with preserved query parameters
- * Server-side utility for generating links
+ * Build a URL with preserved query parameters (server-side utility for generating links).
+ * Resolves relative paths against the full `currentUrl`, preserves `#hash` and multi-value params,
+ * and leaves cross-origin URLs untouched.
  */
 export function buildUrlWithPreservedParams(
   path: string,
   currentUrl: string | URL,
   config: QueryPreservationConfig,
-  additionalParams?: Record<string, string>
+  additionalParams?: Record<string, string>,
 ): string {
   const current = typeof currentUrl === 'string' ? new URL(currentUrl) : currentUrl
-  const target = new URL(path, current.origin)
+  const target = new URL(path, current)
 
-  // Preserve specified params from current URL
-  if (config.preserve) {
+  // Never leak preserved params to cross-origin URLs or strip external origins
+  if (target.origin !== current.origin) {
+    return target.toString()
+  }
+
+  const exclude = config.exclude ?? defaultQueryPreservationConfig.exclude ?? []
+  const routes = config.routes ?? []
+
+  if (config.enabled !== false && config.preserve && matchesRoutes(target.pathname, routes)) {
     for (const key of config.preserve) {
-      if (current.searchParams.has(key) && !config.exclude?.includes(key)) {
+      if (current.searchParams.has(key) && !exclude.includes(key)) {
         if (!target.searchParams.has(key)) {
-          target.searchParams.set(key, current.searchParams.get(key)!)
+          for (const val of current.searchParams.getAll(key)) {
+            target.searchParams.append(key, val)
+          }
         }
       }
     }
   }
 
-  // Add any additional params
   if (additionalParams) {
     for (const [key, value] of Object.entries(additionalParams)) {
       target.searchParams.set(key, value)
     }
   }
 
-  return target.pathname + target.search
+  return `${target.pathname}${target.search}${target.hash}`
 }
