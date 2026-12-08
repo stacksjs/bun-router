@@ -73,6 +73,7 @@ export interface WarmupConfig {
   retryDelay: number
   scheduleInterval?: number // Auto-warmup interval in milliseconds
   priorityThreshold: number // Minimum priority to warmup
+  baseUrl?: string // Base URL for warmup requests (defaults to http://localhost:3000)
 }
 
 export interface WarmupStats {
@@ -101,6 +102,7 @@ export class RouteCacheWarmer {
   }
 
   private warmupTimer?: ReturnType<typeof setInterval>
+  private isWarming = false
 
   constructor(
     private config: WarmupConfig,
@@ -116,21 +118,26 @@ export class RouteCacheWarmer {
   }
 
   /**
-   * Register routes for cache warming
+   * Register routes for cache warming (deduplicated by method + path)
    */
   registerRoutes(routes: WarmupRoute[]): void {
-    this.routes = [...this.routes, ...routes]
+    const byKey = new Map<string, WarmupRoute>()
+    for (const existing of this.routes) {
+      byKey.set(`${existing.method}:${existing.path}`, existing)
+    }
+    for (const incoming of routes) {
+      byKey.set(`${incoming.method}:${incoming.path}`, incoming)
+    }
+    this.routes = Array.from(byKey.values())
       .sort((a, b) => b.priority - a.priority) // Sort by priority descending
     this.stats.totalRoutes = this.routes.length
   }
 
   /**
-   * Register a single route for cache warming
+   * Register a single route for cache warming (deduplicated by method + path)
    */
   registerRoute(route: WarmupRoute): void {
-    this.routes.push(route)
-    this.routes.sort((a, b) => b.priority - a.priority)
-    this.stats.totalRoutes = this.routes.length
+    this.registerRoutes([route])
   }
 
   /**
@@ -223,13 +230,14 @@ export class RouteCacheWarmer {
     let precomputedCount = 0
 
     for (const route of routes) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       try {
         const startTime = Date.now()
         const result = await Promise.race([
           route.computeFunction(),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Timeout')), this.config.warmupTimeout),
-          ),
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('Timeout')), this.config.warmupTimeout)
+          }),
         ])
 
         const cacheKey = route.cacheKey || `${route.method}:${route.path}`
@@ -240,6 +248,10 @@ export class RouteCacheWarmer {
       }
       catch (error) {
         console.warn(`Failed to precompute ${route.path}:`, error)
+      }
+      finally {
+        if (timeoutId)
+          clearTimeout(timeoutId)
       }
     }
 
@@ -355,26 +367,28 @@ export class RouteCacheWarmer {
   private async warmSingleRoute(route: WarmupRoute): Promise<void> {
     const url = this.buildRouteUrl(route)
     let attempt = 0
+    const maxAttempts = Math.max(1, this.config.retryAttempts)
 
-    while (attempt < this.config.retryAttempts) {
+    while (attempt < maxAttempts) {
+      const controller = new AbortController()
+      const timeoutId = setTimeout(() => controller.abort(new Error('Timeout')), this.config.warmupTimeout)
       try {
-        const response = await Promise.race([
-          fetch(url, {
-            method: route.method,
-            headers: route.headers,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Timeout')), this.config.warmupTimeout),
-          ),
-        ])
+        const response = await fetch(url, {
+          method: route.method,
+          headers: route.headers,
+          signal: controller.signal,
+        })
 
-        // Cache the response if streaming cache is available
+        // Cache the response if streaming cache is available; otherwise drain/cancel body to release connection
         if (this.streamingCache && response.ok) {
           const cacheKey = `${route.method}:${route.path}`
-          await this.streamingCache.cacheResponse(cacheKey, response.clone() as Response, {
+          await this.streamingCache.cacheResponse(cacheKey, response, {
             forceCache: true,
             generateETag: true,
           })
+        }
+        else {
+          await response.body?.cancel().catch(() => {})
         }
 
         // Cache pre-computed data if available
@@ -387,12 +401,15 @@ export class RouteCacheWarmer {
       }
       catch (error) {
         attempt++
-        if (attempt < this.config.retryAttempts) {
+        if (attempt < maxAttempts) {
           await new Promise(resolve => setTimeout(resolve, this.config.retryDelay))
         }
         else {
           throw error
         }
+      }
+      finally {
+        clearTimeout(timeoutId)
       }
     }
   }
@@ -403,35 +420,45 @@ export class RouteCacheWarmer {
   private buildRouteUrl(route: WarmupRoute): string {
     let path = route.path
 
-    // Replace path parameters
+    // Replace path parameters with percent-encoding
     if (route.params) {
       for (const [key, value] of Object.entries(route.params)) {
-        path = path.replace(`{${key}}`, value).replace(`:${key}`, value)
+        const encoded = encodeURIComponent(value)
+        path = path.replaceAll(`{${key}}`, encoded).replaceAll(`:${key}`, encoded)
       }
     }
 
-    // Add query parameters
+    // Add query parameters without clobbering existing query string
     if (route.query) {
       const queryString = new URLSearchParams(route.query).toString()
-      path += `?${queryString}`
+      if (queryString) {
+        path += path.includes('?') ? `&${queryString}` : `?${queryString}`
+      }
     }
 
-    // For warmup, we'll use localhost - in production this would be the actual server
-    return `http://localhost:3000${path}`
+    const baseUrl = (this.config.baseUrl ?? 'http://localhost:3000').replace(/\/+$/, '')
+    return `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`
   }
 
   /**
-   * Schedule periodic cache warmup
+   * Schedule periodic cache warmup (unref'd and re-entrancy guarded)
    */
   private schedulePeriodicWarmup(): void {
     this.warmupTimer = setInterval(async () => {
+      if (this.isWarming)
+        return
+      this.isWarming = true
       try {
         await this.warmCache({ skipLowPriority: true, maxRoutes: 20 })
       }
       catch (error) {
         console.warn('Periodic warmup failed:', error)
       }
+      finally {
+        this.isWarming = false
+      }
     }, this.config.scheduleInterval!)
+    this.warmupTimer.unref?.()
   }
 }
 

@@ -113,9 +113,27 @@ export class MiddlewareMemoizer {
         = (this.stats.averageExecutionTime * (this.stats.totalRequests - 1) + executionTime)
           / this.stats.totalRequests
 
-      // Check if result should be memoized
+      // Check if result should be memoized (default: only cache safe GET/HEAD non-error responses without private/Set-Cookie)
       const shouldMemoize = options.shouldMemoize || this.options.shouldMemoize
-      if (!shouldMemoize || shouldMemoize(req, result)) {
+      let allowMemoize: boolean
+      if (shouldMemoize) {
+        allowMemoize = shouldMemoize(req, result)
+      }
+      else if (result instanceof Response) {
+        const cc = (result.headers.get('cache-control') || '').toLowerCase()
+        allowMemoize = (req.method === 'GET' || req.method === 'HEAD')
+          && result.status >= 200
+          && result.status < 400
+          && !cc.includes('private')
+          && !cc.includes('no-store')
+          && !cc.includes('no-cache')
+          && !result.headers.has('set-cookie')
+      }
+      else {
+        allowMemoize = req.method === 'GET' || req.method === 'HEAD'
+      }
+
+      if (allowMemoize) {
         // Serialize and cache result
         let serializedResult = this.options.resultSerializer
           ? this.options.resultSerializer(result)
@@ -267,7 +285,8 @@ export class MiddlewareMemoizer {
     }> = []
 
     for (const key of this.cache.keys()) {
-      const result = this.cache.get(key)
+      // Use peek() so inspecting stats never mutates LRU ordering or hit counts
+      const result = this.cache.peek(key)
       if (result) {
         results.push({
           key,
@@ -393,50 +412,64 @@ export class MemoizationPatterns {
   }
 
   /**
-   * Memoize API calls
+   * Memoize API calls (scoped by caller identity & hashed auth header, skips private/Set-Cookie)
    */
   static createApiMemoizer(options: MemoizationOptions = { maxSize: 500 }): MiddlewareMemoizer {
     return new MiddlewareMemoizer({
       ...options,
       keyGenerator: (req) => {
         const url = new URL(req.url)
-        return `api:${req.method}:${url.pathname}:${url.search}`
+        const auth = req.headers.get('authorization')
+        const authScope = req.user?.id
+          ? `u:${req.user.id}`
+          : (auth ? `h:${Bun.hash(auth).toString(16)}` : 'anon')
+        return `api:${req.method}:${authScope}:${url.pathname}:${url.search}`
       },
       shouldMemoize: (req, result) => {
-        // Memoize GET requests and successful responses
-        return req.method === 'GET' && result && result.status < 400
+        if (req.method !== 'GET' || !result || result.status >= 400)
+          return false
+        if (result instanceof Response) {
+          const cc = (result.headers.get('cache-control') || '').toLowerCase()
+          if (cc.includes('private') || cc.includes('no-store') || cc.includes('no-cache') || result.headers.has('set-cookie')) {
+            return false
+          }
+        }
+        return true
       },
       ttl: 2 * 60 * 1000, // 2 minutes
     })
   }
 
   /**
-   * Memoize authentication checks
+   * Memoize authentication checks (hashes Bearer tokens so raw secrets are never stored in cache keys)
    */
   static createAuthMemoizer(options: MemoizationOptions = { maxSize: 2000 }): MiddlewareMemoizer {
     return new MiddlewareMemoizer({
       ...options,
       keyGenerator: (req) => {
-        const token = req.headers.get('authorization')?.replace('Bearer ', '')
-        return `auth:${token || 'anonymous'}`
+        const auth = req.headers.get('authorization')
+        if (!auth)
+          return 'auth:anonymous'
+        return `auth:${Bun.hash(auth).toString(16)}`
       },
-      shouldMemoize: (req, result) => {
+      shouldMemoize: (_req, result) => {
         // Memoize successful auth results
-        return result && result.user
+        return Boolean(result && result.user)
       },
       ttl: 10 * 60 * 1000, // 10 minutes
     })
   }
 
   /**
-   * Memoize rate limiting checks
+   * Memoize rate limiting checks (scoped by client IP and request path)
    */
   static createRateLimitMemoizer(options: MemoizationOptions = { maxSize: 5000 }): MiddlewareMemoizer {
     return new MiddlewareMemoizer({
       ...options,
       keyGenerator: (req) => {
         const clientId = clientAddress(req) ?? 'unknown'
-        return `ratelimit:${clientId}`
+        const pathname = new URL(req.url).pathname
+        return `ratelimit:${clientId}:${pathname}`
       },
       shouldMemoize: (_req, _result) => {
         // Always memoize rate limit results
@@ -475,21 +508,24 @@ export class MemoizationPatterns {
 /**
  * Decorator for memoizing class methods
  */
-export function Memoize(options: {
-  memoizer: MiddlewareMemoizer
+export function Memoize(options?: {
+  memoizer?: MiddlewareMemoizer
   keyGenerator?: (...args: any[]) => string
   ttl?: number
-} = { memoizer: new MiddlewareMemoizer({ maxSize: 100 }) }): MethodDecorator {
+}): MethodDecorator {
+  // Allocate a dedicated memoizer per decorated method when none is explicitly supplied
+  const memoizer = options?.memoizer ?? new MiddlewareMemoizer({ maxSize: 100 })
+
   return function (target: any, propertyKey: string | symbol, descriptor: PropertyDescriptor): PropertyDescriptor {
     const originalMethod = descriptor.value
 
     descriptor.value = function (...args: any[]) {
-      const memoizedMethod = options.memoizer.memoizeFunction(
+      const memoizedMethod = memoizer.memoizeFunction(
         originalMethod.bind(this),
         {
           name: `${target.constructor.name}.${String(propertyKey)}`,
-          keyGenerator: options.keyGenerator,
-          ttl: options.ttl,
+          keyGenerator: options?.keyGenerator,
+          ttl: options?.ttl,
         },
       )
 

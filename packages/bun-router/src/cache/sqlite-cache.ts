@@ -45,10 +45,15 @@ export interface CacheStats {
 /**
  * High-performance SQLite-based cache
  */
+const VALID_SYNCHRONOUS = new Set(['OFF', 'NORMAL', 'FULL'])
+const VALID_JOURNAL_MODES = new Set(['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF'])
+
 export class SQLiteCache {
   private db!: Database
   private config: Required<SQLiteCacheConfig>
   private stats: CacheStats
+  private totalHits = 0
+  private totalMisses = 0
   private cleanupTimer?: ReturnType<typeof setInterval>
   private preparedStatements!: {
     get: any
@@ -62,19 +67,19 @@ export class SQLiteCache {
   }
 
   constructor(config: SQLiteCacheConfig = {}) {
+    const wal = config.wal ?? true
     this.config = {
       filename: config.filename || ':memory:',
       memory: config.memory ?? true,
-      wal: config.wal ?? true,
+      wal,
       synchronous: config.synchronous || 'NORMAL',
-      journalMode: config.journalMode || 'WAL',
-      cacheSize: config.cacheSize || 10000,
-      pageSize: config.pageSize || 4096,
-      maxSize: config.maxSize || 100 * 1024 * 1024, // 100MB
-      defaultTTL: config.defaultTTL || 3600, // 1 hour
-      cleanupInterval: config.cleanupInterval || 300, // 5 minutes
+      journalMode: config.journalMode || (wal ? 'WAL' : 'DELETE'),
+      cacheSize: config.cacheSize ?? 10000,
+      pageSize: config.pageSize ?? 4096,
+      maxSize: config.maxSize ?? 100 * 1024 * 1024, // 100MB
+      defaultTTL: config.defaultTTL ?? 3600, // 1 hour
+      cleanupInterval: config.cleanupInterval ?? 300, // 5 minutes
       compression: config.compression ?? true,
-      ...config,
     }
 
     this.stats = {
@@ -106,11 +111,11 @@ export class SQLiteCache {
         return null
       }
 
-      // Update access statistics
-      this.preparedStatements.touch.run(key, Date.now())
+      // Update access statistics (params order: accessed, key)
+      this.preparedStatements.touch.run(Date.now(), key)
 
       let value = result.value
-      if (result.compressed && this.config.compression) {
+      if (result.compressed) {
         value = this.decompress(value)
       }
 
@@ -132,7 +137,8 @@ export class SQLiteCache {
 
     try {
       const serialized = JSON.stringify(value)
-      const expires = Date.now() + ((ttl || this.config.defaultTTL) * 1000)
+      const effectiveTtl = ttl ?? this.config.defaultTTL
+      const expires = Date.now() + (effectiveTtl * 1000)
       const created = Date.now()
 
       let finalValue = serialized
@@ -279,45 +285,49 @@ export class SQLiteCache {
   }
 
   /**
-   * Increment numeric value
+   * Increment numeric value atomically
    */
   increment(key: string, delta: number = 1, ttl?: number): number | null {
-    const current = this.get<number>(key)
-    const newValue = (current || 0) + delta
-
-    if (this.set(key, newValue, ttl)) {
-      return newValue
-    }
-
-    return null
+    const tx = this.db.transaction((): number | null => {
+      const current = this.get<number>(key)
+      const newValue = (typeof current === 'number' ? current : 0) + delta
+      return this.set(key, newValue, ttl) ? newValue : null
+    })
+    return tx()
   }
 
   /**
-   * Decrement numeric value
+   * Decrement numeric value atomically
    */
   decrement(key: string, delta: number = 1, ttl?: number): number | null {
     return this.increment(key, -delta, ttl)
   }
 
   /**
-   * Set value only if key doesn't exist
+   * Set value only if key doesn't exist (atomic)
    */
   setnx<T = any>(key: string, value: T, ttl?: number): boolean {
-    if (this.has(key)) {
-      return false
-    }
-    return this.set(key, value, ttl)
+    const tx = this.db.transaction((): boolean => {
+      if (this.has(key)) {
+        return false
+      }
+      return this.set(key, value, ttl)
+    })
+    return tx()
   }
 
   /**
    * Get and delete value atomically
    */
   getdel<T = any>(key: string): T | null {
-    const value = this.get<T>(key)
-    if (value !== null) {
-      this.delete(key)
-    }
-    return value
+    const tx = this.db.transaction((): T | null => {
+      const value = this.get<T>(key)
+      if (value !== null) {
+        this.delete(key)
+      }
+      return value
+    })
+    return tx()
   }
 
   /**
@@ -387,11 +397,18 @@ export class SQLiteCache {
   private initializeDatabase(): void {
     this.db = new Database(this.config.filename)
 
-    // Configure database
-    this.db.exec(`PRAGMA synchronous = ${this.config.synchronous}`)
-    this.db.exec(`PRAGMA journal_mode = ${this.config.journalMode}`)
-    this.db.exec(`PRAGMA cache_size = ${this.config.cacheSize}`)
-    this.db.exec(`PRAGMA page_size = ${this.config.pageSize}`)
+    // Strictly allowlist PRAGMA values to prevent SQL PRAGMA injection
+    const syncMode = VALID_SYNCHRONOUS.has(this.config.synchronous) ? this.config.synchronous : 'NORMAL'
+    const journalMode = VALID_JOURNAL_MODES.has(this.config.journalMode) ? this.config.journalMode : 'WAL'
+    const cacheSize = Number.isInteger(this.config.cacheSize) ? Math.max(-1000000, Math.min(1000000, this.config.cacheSize)) : 10000
+    const pageSize = Number.isInteger(this.config.pageSize) && [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536].includes(this.config.pageSize)
+      ? this.config.pageSize
+      : 4096
+
+    this.db.exec(`PRAGMA synchronous = ${syncMode}`)
+    this.db.exec(`PRAGMA journal_mode = ${journalMode}`)
+    this.db.exec(`PRAGMA cache_size = ${cacheSize}`)
+    this.db.exec(`PRAGMA page_size = ${pageSize}`)
     this.db.exec('PRAGMA temp_store = MEMORY')
     this.db.exec('PRAGMA mmap_size = 268435456') // 256MB
 
@@ -468,38 +485,42 @@ export class SQLiteCache {
         console.warn(`SQLite cache cleanup: removed ${cleaned} expired entries`)
       }
     }, this.config.cleanupInterval * 1000)
+    this.cleanupTimer.unref?.()
   }
 
   /**
-   * Evict entries if cache is too large
+   * Evict entries until projected size fits within maxSize
    */
   private evictIfNeeded(newEntrySize: number): void {
-    const currentStats = this.preparedStatements.stats.get(Date.now()) as {
-      total_entries: number
-      total_size: number
-    } | null
+    const evictQuery = this.db.query(`
+      DELETE FROM cache
+      WHERE key IN (
+        SELECT key FROM cache
+        WHERE expires > ?
+        ORDER BY accessed ASC
+        LIMIT ?
+      )
+    `)
 
-    if (!currentStats)
-      return
+    for (let round = 0; round < 10; round++) {
+      const now = Date.now()
+      const currentStats = this.preparedStatements.stats.get(now) as {
+        total_entries: number
+        total_size: number
+      } | null
 
-    const projectedSize = currentStats.total_size + newEntrySize
+      if (!currentStats || !currentStats.total_entries)
+        return
 
-    if (projectedSize > this.config.maxSize) {
-      // Evict least recently accessed entries
-      const toEvict = Math.ceil(currentStats.total_entries * 0.1) // Evict 10%
+      const projectedSize = (currentStats.total_size || 0) + newEntrySize
+      if (projectedSize <= this.config.maxSize)
+        return
 
-      const evictQuery = this.db.query(`
-        DELETE FROM cache
-        WHERE key IN (
-          SELECT key FROM cache
-          WHERE expires > ?
-          ORDER BY accessed ASC
-          LIMIT ?
-        )
-      `)
-
-      const result = evictQuery.run(Date.now(), toEvict)
+      const toEvict = Math.max(1, Math.ceil(currentStats.total_entries * 0.1))
+      const result = evictQuery.run(now, toEvict)
       this.stats.evictions += result.changes
+      if (result.changes === 0)
+        return
     }
   }
 
@@ -533,13 +554,21 @@ export class SQLiteCache {
    */
   private updateStats(operation: 'hit' | 'miss' | 'set', responseTime: number): void {
     if (operation === 'hit') {
-      this.stats.hitRate = (this.stats.hitRate + 1) / 2
+      this.totalHits++
     }
     else if (operation === 'miss') {
-      this.stats.missRate = (this.stats.missRate + 1) / 2
+      this.totalMisses++
     }
 
-    this.stats.averageAccessTime = (this.stats.averageAccessTime + responseTime) / 2
+    const totalLookups = this.totalHits + this.totalMisses
+    if (totalLookups > 0) {
+      this.stats.hitRate = this.totalHits / totalLookups
+      this.stats.missRate = this.totalMisses / totalLookups
+    }
+
+    this.stats.averageAccessTime = this.stats.averageAccessTime === 0
+      ? responseTime
+      : (this.stats.averageAccessTime + responseTime) / 2
   }
 
   /**
@@ -648,7 +677,10 @@ export function createSQLiteCacheMiddleware(cache: SQLiteCache, options: {
   skipHeaders?: string[]
 } = {}) {
   const {
-    keyGenerator = req => `${req.method}:${new URL(req.url).pathname}`,
+    keyGenerator = (req) => {
+      const u = new URL(req.url)
+      return `${req.method}:${u.host}${u.pathname}${u.search}`
+    },
     ttl = 300, // 5 minutes
     skipMethods = ['POST', 'PUT', 'PATCH', 'DELETE'],
     skipPaths = [],
@@ -694,8 +726,17 @@ export function createSQLiteCacheMiddleware(cache: SQLiteCache, options: {
     // Get response and cache it
     const response = await next()
 
-    // Only cache successful responses
-    if (response.status >= 200 && response.status < 300) {
+    // Respect Cache-Control: private|no-store|no-cache, Vary: *, and Set-Cookie
+    const cc = (response.headers.get('cache-control') || '').toLowerCase()
+    const vary = (response.headers.get('vary') || '').trim()
+    const uncacheable = cc.includes('private')
+      || cc.includes('no-store')
+      || cc.includes('no-cache')
+      || vary === '*'
+      || response.headers.has('set-cookie')
+
+    // Only cache safe successful responses
+    if (response.status >= 200 && response.status < 300 && !uncacheable) {
       const body = await response.text()
       const headers = Object.fromEntries(response.headers.entries())
 
@@ -708,7 +749,7 @@ export function createSQLiteCacheMiddleware(cache: SQLiteCache, options: {
       return new Response(body, {
         status: response.status,
         headers: {
-          ...response.headers,
+          ...headers,
           'X-Cache': 'MISS',
         },
       })

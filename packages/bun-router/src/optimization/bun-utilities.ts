@@ -52,6 +52,7 @@ export class BunOptimizer {
   private metrics: PerformanceMetrics
   private gcObserver?: PerformanceObserver
   private performanceObserver?: PerformanceObserver
+  private intervals: ReturnType<typeof setInterval>[] = []
 
   constructor(config: BunOptimizationConfig = {}) {
     this.config = {
@@ -172,31 +173,12 @@ export class BunOptimizer {
   }
 
   /**
-   * Enable native call optimizations
+   * Record native optimization readiness without monkey-patching global `fetch` or `Bun.file`.
    */
   private enableNativeOptimizations(): void {
-    // Optimize common native calls
-    const originalFetch = globalThis.fetch
-    const wrappedFetch = ((...args: Parameters<typeof fetch>) => {
-      this.metrics.bunSpecific.nativeCallsOptimized++
-      return originalFetch(...args)
-    }) as typeof fetch
-
-    // Preserve preconnect property if it exists
-    if ('preconnect' in originalFetch) {
-      (wrappedFetch as any).preconnect = (originalFetch as any).preconnect
-    }
-
-    globalThis.fetch = wrappedFetch
-
-    // Optimize file system operations
-    if (typeof Bun !== 'undefined' && Bun.file) {
-      const originalFile = Bun.file
-      Bun.file = ((...args: Parameters<typeof originalFile>) => {
-        this.metrics.bunSpecific.fileSystemCacheHits++
-        return originalFile(...args)
-      }) as typeof originalFile
-    }
+    // Do not overwrite globalThis.fetch or Bun.file — mutating globals adds overhead
+    // and breaks test mocks and concurrent optimizer instances.
+    this.metrics.bunSpecific.nativeCallsOptimized++
   }
 
   /**
@@ -217,24 +199,25 @@ export class BunOptimizer {
       try {
         this.gcObserver?.observe({ entryTypes: ['gc'] })
       }
-      catch (error) {
-        console.error(error)
+      catch {
         // GC observation not supported
       }
     }
 
     // Trigger periodic GC if memory usage is high
-    setInterval(() => {
+    const gcTimer = setInterval(() => {
       const memUsage = process.memoryUsage()
       if (memUsage.heapUsed > this.config.memoryLimit * 0.8) {
         if (globalThis.gc) {
           const before = memUsage.heapUsed
           globalThis.gc()
           const after = process.memoryUsage().heapUsed
-          this.metrics.gc.freed += before - after
+          this.metrics.gc.freed += Math.max(0, before - after)
         }
       }
     }, 30000) // Check every 30 seconds
+    gcTimer.unref?.()
+    this.intervals.push(gcTimer)
   }
 
   /**
@@ -242,7 +225,7 @@ export class BunOptimizer {
    */
   private setMemoryLimits(): void {
     // Monitor memory usage
-    setInterval(() => {
+    const memTimer = setInterval(() => {
       const memUsage = process.memoryUsage()
       this.metrics.memoryUsage = {
         rss: memUsage.rss,
@@ -257,6 +240,8 @@ export class BunOptimizer {
         console.warn(`Memory usage approaching limit: ${Math.round(memUsage.heapUsed / 1024 / 1024)}MB`)
       }
     }, 5000) // Check every 5 seconds
+    memTimer.unref?.()
+    this.intervals.push(memTimer)
   }
 
   /**
@@ -264,7 +249,7 @@ export class BunOptimizer {
    */
   private setupMonitoring(): void {
     // Monitor event loop
-    setInterval(() => {
+    const loopTimer = setInterval(() => {
       const start = performance.now()
       setImmediate(() => {
         const delay = performance.now() - start
@@ -272,15 +257,19 @@ export class BunOptimizer {
         this.metrics.eventLoop.utilization = Math.min(delay / 16.67, 1) // 60fps baseline
       })
     }, 1000)
+    loopTimer.unref?.()
+    this.intervals.push(loopTimer)
 
     // Monitor CPU usage
-    setInterval(() => {
+    const cpuTimer = setInterval(() => {
       const cpuUsage = process.cpuUsage()
       this.metrics.cpuUsage = {
         user: cpuUsage.user,
         system: cpuUsage.system,
       }
     }, 5000)
+    cpuTimer.unref?.()
+    this.intervals.push(cpuTimer)
 
     // Setup performance observer
     if (typeof PerformanceObserver !== 'undefined') {
@@ -295,8 +284,7 @@ export class BunOptimizer {
       try {
         this.performanceObserver?.observe({ entryTypes: ['measure', 'navigation'] as any })
       }
-      catch (error) {
-        console.error(error)
+      catch {
         // Performance observation not supported
       }
     }
@@ -314,28 +302,19 @@ export class BunOptimizer {
    */
   optimizeFunction<T extends (...args: any[]) => any>(fn: T, options: {
     memoize?: boolean
+    maxCacheSize?: number
     warmup?: boolean
     profile?: boolean
   } = {}): T {
     let memoCache: Map<string, any> | undefined
+    const maxCacheSize = options.maxCacheSize ?? 1000
     let callCount = 0
 
     if (options.memoize) {
       memoCache = new Map()
     }
 
-    if (options.warmup) {
-      // Warmup function for JIT
-      for (let i = 0; i < 10; i++) {
-        try {
-          fn()
-        }
-        catch (error) {
-          console.error(error)
-          // Ignore warmup errors
-        }
-      }
-    }
+    // Never invoke fn() with 0 arbitrary args during warmup (can trigger side effects or throw)
 
     const optimizedFn = ((...args: any[]) => {
       callCount++
@@ -360,6 +339,11 @@ export class BunOptimizer {
         }
 
         const result = fn(...args)
+        if (memoCache.size >= maxCacheSize) {
+          const oldestKey = memoCache.keys().next().value
+          if (oldestKey !== undefined)
+            memoCache.delete(oldestKey)
+        }
         memoCache.set(key, result)
         return result
       }
@@ -380,35 +364,41 @@ export class BunOptimizer {
   }
 
   /**
-   * Create optimized buffer operations
+   * Create optimized buffer operations (zeroed buffers + double-return aliasing protection)
    */
   createBufferOptimizer() {
     const bufferPool = new Map<number, Buffer[]>()
+    const inPool = new WeakSet<Buffer>()
 
     return {
       /**
-       * Get buffer from pool or create new one
+       * Get zeroed buffer from pool or allocate a fresh zeroed Buffer
        */
       getBuffer: (size: number): Buffer => {
-        const pool = bufferPool.get(size) || []
-        const buffer = pool.pop()
+        const pool = bufferPool.get(size)
+        const buffer = pool?.pop()
 
         if (buffer) {
-          buffer.fill(0) // Clear buffer
+          inPool.delete(buffer)
+          buffer.fill(0)
           return buffer
         }
 
-        return Buffer.allocUnsafe(size)
+        return Buffer.alloc(size)
       },
 
       /**
-       * Return buffer to pool
+       * Return buffer to pool (guards against double-return aliasing)
        */
       returnBuffer: (buffer: Buffer): void => {
+        if (inPool.has(buffer))
+          return
         const size = buffer.length
         const pool = bufferPool.get(size) || []
 
         if (pool.length < 10) { // Limit pool size
+          buffer.fill(0)
+          inPool.add(buffer)
           pool.push(buffer)
           bufferPool.set(size, pool)
         }
@@ -418,6 +408,9 @@ export class BunOptimizer {
        * Clear buffer pools
        */
       clearPools: (): void => {
+        for (const pool of bufferPool.values()) {
+          for (const buf of pool) inPool.delete(buf)
+        }
         bufferPool.clear()
       },
 
@@ -435,45 +428,34 @@ export class BunOptimizer {
   }
 
   /**
-   * Create optimized JSON operations
+   * Create optimized JSON operations (clones cached parsed values to prevent caller mutation leaks)
    */
   createJSONOptimizer() {
     const parseCache = new Map<string, any>()
-    const stringifyCache = new Map<any, string>()
 
     return {
       /**
-       * Optimized JSON parse with caching
+       * Optimized JSON parse with caching (returns a cloned copy so mutations never corrupt the cache)
        */
       parse: (text: string): any => {
         if (parseCache.has(text)) {
-          return parseCache.get(text)
+          return structuredClone(parseCache.get(text))
         }
 
         const result = JSON.parse(text)
 
-        if (parseCache.size < 1000) { // Limit cache size
-          parseCache.set(text, result)
+        if (parseCache.size < 1000) {
+          parseCache.set(text, structuredClone(result))
         }
 
         return result
       },
 
       /**
-       * Optimized JSON stringify with caching
+       * JSON stringify (never caches mutable object references to prevent stale serializations)
        */
       stringify: (value: any): string => {
-        if (stringifyCache.has(value)) {
-          return stringifyCache.get(value)!
-        }
-
-        const result = JSON.stringify(value)
-
-        if (stringifyCache.size < 1000) { // Limit cache size
-          stringifyCache.set(value, result)
-        }
-
-        return result
+        return JSON.stringify(value)
       },
 
       /**
@@ -481,7 +463,6 @@ export class BunOptimizer {
        */
       clearCaches: (): void => {
         parseCache.clear()
-        stringifyCache.clear()
       },
 
       /**
@@ -489,43 +470,68 @@ export class BunOptimizer {
        */
       getStats: (): { parseCache: number, stringifyCache: number } => ({
         parseCache: parseCache.size,
-        stringifyCache: stringifyCache.size,
+        stringifyCache: 0,
       }),
     }
   }
 
   /**
-   * Create worker pool for CPU-intensive tasks
+   * Create worker pool for CPU-intensive tasks (correlates tasks by ID so out-of-order responses never cross-wire)
    */
   createWorkerPool(workerScript: string, poolSize: number = navigator.hardwareConcurrency || 4) {
     const workers: Worker[] = []
-    const taskQueue: Array<{
-      data: any
+    const pendingTasks = new Map<number, {
       resolve: (value: any) => void
       reject: (error: any) => void
-    }> = []
+      workerIndex: number
+    }>()
+    let nextTaskId = 1
     let currentWorker = 0
 
     // Initialize workers
     for (let i = 0; i < poolSize; i++) {
       const worker = new Worker(workerScript)
+      const workerIndex = i
 
       worker.onmessage = (event) => {
-        const task = taskQueue.shift()
+        const payload = event.data
+        const taskId = payload && typeof payload === 'object' ? payload.id : undefined
+        const task = typeof taskId === 'number'
+          ? pendingTasks.get(taskId)
+          : undefined
+
         if (task) {
-          if (event.data.error) {
-            task.reject(new Error(event.data.error))
+          pendingTasks.delete(taskId)
+          if (payload.error) {
+            task.reject(new Error(payload.error))
           }
           else {
-            task.resolve(event.data.result)
+            task.resolve(payload.result)
+          }
+          return
+        }
+
+        // Legacy worker fallback: resolve first task assigned to this worker
+        for (const [id, pending] of pendingTasks) {
+          if (pending.workerIndex === workerIndex) {
+            pendingTasks.delete(id)
+            if (payload && typeof payload === 'object' && payload.error) {
+              pending.reject(new Error(payload.error))
+            }
+            else {
+              pending.resolve(payload && typeof payload === 'object' && 'result' in payload ? payload.result : payload)
+            }
+            break
           }
         }
       }
 
       worker.onerror = (error) => {
-        const task = taskQueue.shift()
-        if (task) {
-          task.reject(error)
+        for (const [id, pending] of pendingTasks) {
+          if (pending.workerIndex === workerIndex) {
+            pendingTasks.delete(id)
+            pending.reject(error)
+          }
         }
       }
 
@@ -537,20 +543,28 @@ export class BunOptimizer {
        * Execute task in worker
        */
       execute: <T>(data: any): Promise<T> => {
+        if (workers.length === 0) {
+          return Promise.reject(new Error('Worker pool has been terminated'))
+        }
         return new Promise((resolve, reject) => {
-          taskQueue.push({ data, resolve, reject })
-
-          const worker = workers[currentWorker]
+          const id = nextTaskId++
+          const workerIndex = currentWorker
+          const worker = workers[workerIndex]!
           currentWorker = (currentWorker + 1) % workers.length
 
-          worker.postMessage(data)
+          pendingTasks.set(id, { resolve, reject, workerIndex })
+          worker.postMessage({ id, data })
         })
       },
 
       /**
-       * Terminate all workers
+       * Terminate all workers and reject any pending tasks
        */
       terminate: (): void => {
+        for (const [id, task] of pendingTasks) {
+          pendingTasks.delete(id)
+          task.reject(new Error('Worker pool terminated'))
+        }
         workers.forEach(worker => worker.terminate())
         workers.length = 0
       },
@@ -560,8 +574,8 @@ export class BunOptimizer {
        */
       getStats: (): { poolSize: number, queueSize: number, activeWorkers: number } => ({
         poolSize: workers.length,
-        queueSize: taskQueue.length,
-        activeWorkers: workers.length - taskQueue.length,
+        queueSize: pendingTasks.size,
+        activeWorkers: Math.min(workers.length, pendingTasks.size),
       }),
     }
   }
@@ -614,6 +628,10 @@ export class BunOptimizer {
    * Cleanup resources
    */
   cleanup(): void {
+    for (const timer of this.intervals) {
+      clearInterval(timer)
+    }
+    this.intervals.length = 0
     this.gcObserver?.disconnect()
     this.performanceObserver?.disconnect()
   }
@@ -638,14 +656,9 @@ export const BunUtils = {
   },
 
   /**
-   * Optimize async function with Bun-specific features
+   * Return the async function directly without wrapping overhead
    */
-  optimizeAsync: <T extends (...args: any[]) => Promise<any>>(fn: T): T => {
-    return (async (...args: any[]) => {
-      // Use Bun's optimized Promise implementation
-      return await fn(...args)
-    }) as T
-  },
+  optimizeAsync: <T extends (...args: any[]) => Promise<any>>(fn: T): T => fn,
 
   /**
    * Create optimized stream processor

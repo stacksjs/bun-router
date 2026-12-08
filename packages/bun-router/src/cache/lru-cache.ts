@@ -172,9 +172,22 @@ export class LRUCache<T = any> {
   }
 
   /**
+   * Peek value without updating LRU recency or hit/miss stats
+   */
+  peek(key: string): T | undefined {
+    const node = this.cache.get(key)
+    if (!node)
+      return undefined
+    if (this.isExpired(node.entry, Date.now()) && !this.options.allowStale)
+      return undefined
+    return node.entry.value
+  }
+
+  /**
    * Clear all entries from cache
    */
   clear(): void {
+    const count = this.cache.size
     if (this.options.onEvict) {
       for (const [key, node] of this.cache) {
         this.options.onEvict(key, node.entry.value)
@@ -184,7 +197,7 @@ export class LRUCache<T = any> {
     this.cache.clear()
     this.head = null
     this.tail = null
-    this.stats.evictions += this.cache.size
+    this.stats.evictions += count
   }
 
   /**
@@ -305,8 +318,10 @@ export class LRUCache<T = any> {
    * Check if entry is expired
    */
   private isExpired(entry: CacheEntry<T>, now: number): boolean {
-    if (!entry.ttl)
+    if (entry.ttl === undefined)
       return false
+    if (entry.ttl <= 0)
+      return true
     return now - entry.timestamp > entry.ttl
   }
 
@@ -419,7 +434,8 @@ export class LRUCache<T = any> {
 
     // For objects, rough JSON size estimation
     try {
-      return JSON.stringify(value).length * 2
+      const json = JSON.stringify(value)
+      return json ? json.length * 2 : 0
     }
     catch {
       return 100 // fallback estimate

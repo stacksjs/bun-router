@@ -87,6 +87,11 @@ export class StreamingCache {
       const bodyArray = new Uint8Array(bodyBuffer)
       const originalSize = bodyArray.length
 
+      // Enforce maxResponseSize on actual buffered bytes too (not just Content-Length header)
+      if (!options.forceCache && originalSize > this.options.maxResponseSize) {
+        return
+      }
+
       // Apply compression if enabled and size threshold is met
       let finalBody = bodyArray
       let compressed = false
@@ -95,14 +100,21 @@ export class StreamingCache {
         this.options.compressionEnabled
         && originalSize >= this.options.compressionThreshold
       ) {
-        finalBody = await this.compressData(bodyArray) as Uint8Array<ArrayBuffer>
-        compressed = true
+        const compResult = await this.compressData(bodyArray)
+        finalBody = compResult.data as Uint8Array<ArrayBuffer>
+        compressed = compResult.compressed
       }
 
       // Generate ETag if requested
       let etag: string | undefined
       if (options.generateETag) {
         etag = await this.generateETag(bodyArray)
+      }
+
+      // Account for replaced entry so totalSize never drifts on overwrite
+      const previous = this.cache.peek(key)
+      if (previous) {
+        this.updateStatsOnEviction(previous)
       }
 
       // Create cached response
@@ -148,8 +160,11 @@ export class StreamingCache {
         body = await this.decompressData(body)
       }
 
-      // Create headers
+      // Create headers — strip upstream Content-Encoding since body was decompressed
       const headers = new Headers(cachedResponse.headers)
+      if (cachedResponse.compressed) {
+        headers.delete('content-encoding')
+      }
 
       // Add cache-related headers
       headers.set('X-Cache', 'HIT')
@@ -186,9 +201,12 @@ export class StreamingCache {
     if (response.status >= 400)
       return false
 
-    // Don't cache if explicitly marked as no-cache
-    const cacheControl = response.headers.get('cache-control')
-    if (cacheControl?.includes('no-cache') || cacheControl?.includes('no-store')) {
+    // Don't cache private, no-cache, no-store, Vary: *, or Set-Cookie responses
+    const cacheControl = (response.headers.get('cache-control') || '').toLowerCase()
+    if (cacheControl.includes('private') || cacheControl.includes('no-cache') || cacheControl.includes('no-store')) {
+      return false
+    }
+    if ((response.headers.get('vary') || '').trim() === '*' || response.headers.has('set-cookie')) {
       return false
     }
 
@@ -369,12 +387,15 @@ export class StreamingCache {
   /**
    * Compress data using gzip
    */
-  private async compressData(data: Uint8Array): Promise<Uint8Array> {
+  private async compressData(data: Uint8Array): Promise<{ data: Uint8Array, compressed: boolean }> {
     try {
       // Use Bun's built-in compression if available
       if (typeof Bun !== 'undefined' && Bun.gzipSync) {
         const compressed = Bun.gzipSync(new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer))
-        return new Uint8Array(compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength) as ArrayBuffer) as Uint8Array<ArrayBuffer>
+        return {
+          data: new Uint8Array(compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength) as ArrayBuffer) as Uint8Array<ArrayBuffer>,
+          compressed: true,
+        }
       }
 
       // Fallback to CompressionStream API
@@ -403,11 +424,11 @@ export class StreamingCache {
         offset += chunk.length
       }
 
-      return compressed
+      return { data: compressed, compressed: true }
     }
     catch (error) {
       console.warn('Compression failed, using original data:', error)
-      return data
+      return { data, compressed: false }
     }
   }
 
