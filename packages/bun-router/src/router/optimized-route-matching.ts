@@ -46,29 +46,25 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
       value(path: string, method: HTTPMethod, domain?: string, pathIsNormalized = false): MatchResult | undefined {
         this.initializeRouteCompiler()
 
-        // Domain-scoped routes are matched by the domain-aware fallback.
-        // The trie (and its cache key) is method+path only, so letting it
-        // answer for hosts with registered domain routes would let one
-        // domain's cached match poison another's.
-        if (domain && this.domains[domain]) {
-          const domainMatch = this.fallbackMatchRoute(path, method, domain, pathIsNormalized)
+        // Try domain-scoped routes first (supports exact, wildcard *.example.com, and {param}.example.com)
+        if (domain && this._hasDomainRoutes) {
+          const domainMatch = this.fallbackMatchRoute(path, method, domain, pathIsNormalized, true)
           if (domainMatch) {
             return domainMatch
           }
         }
-        else {
-          // Use the optimized compiler for matching
-          const match = this.routeCompiler.match(path, method)
 
-          if (match && (!domain || !match.route.domain || match.route.domain === domain)) {
-            return match
-          }
+        // Fall back to global trie & routes
+        const match = this.routeCompiler.match(path, method)
 
-          // Fallback to original matching for edge cases (optional params, etc.)
-          const fallback = this.fallbackMatchRoute(path, method, domain, pathIsNormalized)
-          if (fallback) {
-            return fallback
-          }
+        if (match && (!domain || !match.route.domain || match.route.domain === domain)) {
+          return match
+        }
+
+        // Fallback to linear matching for edge cases
+        const fallback = this.fallbackMatchRoute(path, method, undefined, pathIsNormalized, false)
+        if (fallback) {
+          return fallback
         }
 
         // A HEAD request is served by the matching GET route when no
@@ -87,30 +83,27 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
      * Fallback to original route matching logic
      */
     fallbackMatchRoute: {
-      value(path: string, method: HTTPMethod, domain?: string, pathIsNormalized = false): MatchResult | undefined {
-        let url: URL | undefined
+      value(path: string, method: HTTPMethod, domain?: string, pathIsNormalized = false, domainOnly = false): MatchResult | undefined {
         let pathname = path
         if (!pathIsNormalized) {
-          url = new URL(path, 'http://localhost')
-          pathname = url.pathname
+          pathname = new URL(path, 'http://localhost').pathname
         }
 
         // Generate cache key
-        const cacheKey = `${domain || ''}:${method}:${pathname}`
+        const cacheKey = `${domain || ''}:${domainOnly ? 'd' : 'g'}:${method}:${pathname}`
 
         // Check legacy cache first
         if (this.routeCache.has(cacheKey)) {
           return this.routeCache.get(cacheKey)
         }
 
-        // Bound the legacy cache — high-cardinality dynamic paths would
-        // otherwise grow it without limit
+        // Bound the legacy cache
         if (this.routeCache.size >= 10_000) {
           this.routeCache.clear()
         }
 
-        // Fast path for static routes
-        if (this.staticRoutes.has(method)) {
+        // Fast path for global static routes
+        if (!domainOnly && this.staticRoutes.has(method)) {
           const staticRoute = this.staticRoutes.get(method)!.get(pathname)
           if (staticRoute && (!domain || !staticRoute.domain || staticRoute.domain === domain)) {
             const result = {
@@ -122,65 +115,66 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
           }
         }
 
-        // Get potential routes - either all routes or domain-specific routes
-        const potentialRoutes: Route[] = domain && this.domains[domain]
-          ? this.domains[domain]
-          : this.routes
+        // Lightweight URL-like object avoids allocating `new URL()` on every scan
+        const urlLike = { pathname } as URL
 
-        // Filter routes to only those matching the HTTP method
-        const methodRoutes = potentialRoutes.filter((route: Route) => route.method === method)
-
-        // First, try to find an exact match
-        for (const route of methodRoutes) {
-          if (route.path === pathname) {
-            const result = {
-              route,
-              params: {},
+        if (domain) {
+          // Match registered domain patterns (exact, *.example.com, {tenant}.example.com)
+          for (const [pattern, domainRoutes] of Object.entries(this.domains) as Array<[string, Route[]]>) {
+            if (!this.matchDomain(pattern, domain)) {
+              continue
             }
+            const domainParams = this.extractDomainParams(pattern, domain)
+
+            // Exact path match
+            for (const route of domainRoutes) {
+              if (route.method === method && route.path === pathname) {
+                const result = { route, params: { ...domainParams } }
+                this.routeCache.set(cacheKey, result)
+                return result
+              }
+            }
+            // Pattern match
+            for (const route of domainRoutes) {
+              if (route.method === method && route.pattern) {
+                const match = route.pattern.exec(urlLike)
+                if (match) {
+                  const result = { route, params: { ...domainParams, ...match.pathname.groups } }
+                  this.routeCache.set(cacheKey, result)
+                  return result
+                }
+              }
+            }
+          }
+
+          if (domainOnly) {
+            this.routeCache.set(cacheKey, undefined)
+            return undefined
+          }
+        }
+
+        // Global routes: exact match first
+        for (const route of this.routes) {
+          if (route.method === method && route.path === pathname) {
+            const result = { route, params: {} }
             this.routeCache.set(cacheKey, result)
             return result
           }
         }
 
-        // If no exact match, try matching patterns
-        for (const route of methodRoutes) {
-          if (route.pattern) {
-            const match = route.pattern.exec(url ??= new URL(pathname, 'http://localhost'))
+        // Global routes: pattern match
+        for (const route of this.routes) {
+          if (route.method === method && route.pattern) {
+            const match = route.pattern.exec(urlLike)
             if (match) {
-              const result = {
-                route,
-                params: match.pathname.groups,
-              }
+              const result = { route, params: match.pathname.groups }
               this.routeCache.set(cacheKey, result)
               return result
             }
           }
         }
 
-        // Try wildcard routes — domain-scoped first, then global
-        const wildcardPools: Route[][] = domain && this.domains[domain]
-          ? [this.domains[domain], this.routes]
-          : [this.routes]
-
-        for (const pool of wildcardPools) {
-          for (const route of pool) {
-            if (route.method !== method || !route.path.endsWith('*')) {
-              continue
-            }
-            const basePath = route.path.slice(0, -1) // Remove the '*'
-            if (pathname.startsWith(basePath)) {
-              const result = {
-                route,
-                params: { wildcard: pathname.slice(basePath.length) },
-              }
-              this.routeCache.set(cacheKey, result)
-              return result
-            }
-          }
-        }
-
-        // Cache the miss too — repeated requests for an unknown path skip
-        // the full scan (the cache is cleared whenever routes change)
+        // Cache the miss too
         this.routeCache.set(cacheKey, undefined)
         return undefined
       },
@@ -254,7 +248,8 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
     clearRouteCache: {
       value() {
         if (this.routeCompiler) {
-          this.routeCompiler.clear()
+          // Clear ONLY the match cache, never wipe out the compiled RouteTrie!
+          this.routeCompiler.clearCache()
         }
         // Also clear legacy caches
         this.routeCache.clear()
@@ -264,7 +259,7 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
     },
 
     /**
-     * Rebuild route compiler with current routes
+     * Rebuild route compiler with current global routes
      */
     rebuildRouteCompiler: {
       value() {
@@ -276,14 +271,9 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
           precompilePatterns: true,
         })
 
-        // Re-add all routes
+        // Re-add only global routes (never poison the method+path trie with domain routes)
         for (const route of this.routes) {
-          this.routeCompiler.addRoute(route)
-        }
-
-        // Re-add domain-specific routes
-        for (const domainRoutes of Object.values(this.domains) as Route[][]) {
-          for (const route of domainRoutes) {
+          if (!route.domain) {
             this.routeCompiler.addRoute(route)
           }
         }

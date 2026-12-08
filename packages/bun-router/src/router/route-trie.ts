@@ -10,6 +10,8 @@ export interface RouteSegment {
   type: RouteSegmentType
   value: string
   paramName?: string
+  /** For mixed static/dynamic segments like `user-{id}` or `{a}-{b}` */
+  paramNames?: string[]
   pattern?: RegExp
   optional?: boolean
 }
@@ -30,31 +32,59 @@ export class TrieNode {
   children: Map<string, TrieNode> = new Map()
   paramChild: TrieNode | null = null
   wildcardChild: TrieNode | null = null
-  routes: Map<HTTPMethod, CompiledRoute> = new Map()
+  routes: Map<HTTPMethod, CompiledRoute[]> = new Map()
   paramName: string | null = null
   pattern: RegExp | null = null
   isEndpoint: boolean = false
 
   /**
-   * Add a route to this node
+   * Add a route to this node (preserves sibling routes sharing a param position
+   * with distinct constraints or names, ordered by descending priority then registration)
    */
   addRoute(method: HTTPMethod, compiledRoute: CompiledRoute): void {
-    this.routes.set(method, compiledRoute)
+    let list = this.routes.get(method)
+    if (!list) {
+      list = []
+      this.routes.set(method, list)
+    }
+    // Replace exact duplicate route reference if re-added; otherwise preserve siblings
+    const existingIdx = list.findIndex(r => r.route === compiledRoute.route)
+    if (existingIdx !== -1) {
+      list[existingIdx] = compiledRoute
+    }
+    else {
+      list.push(compiledRoute)
+      if (list.length > 1) {
+        // Constrained routes first, keeping registration order among equal priorities
+        list.sort((a, b) => b.priority - a.priority)
+      }
+    }
     this.isEndpoint = true
   }
 
   /**
-   * Get route for a specific HTTP method
+   * Get highest-priority route for a specific HTTP method
    */
   getRoute(method: HTTPMethod): CompiledRoute | undefined {
-    return this.routes.get(method)
+    return this.routes.get(method)?.[0]
+  }
+
+  /**
+   * Get all candidate routes for a specific HTTP method
+   */
+  getRoutes(method: HTTPMethod): CompiledRoute[] {
+    return this.routes.get(method) ?? []
   }
 
   /**
    * Get all routes at this node
    */
   getAllRoutes(): CompiledRoute[] {
-    return Array.from(this.routes.values())
+    const all: CompiledRoute[] = []
+    for (const list of this.routes.values()) {
+      all.push(...list)
+    }
+    return all
   }
 }
 
@@ -112,8 +142,9 @@ export class RouteTrie {
       const constraintsRecord = route.constraints as Record<string, string>
       for (const segment of segments) {
         if (segment.type === 'parameter' && segment.paramName
+          && !segment.paramNames
           && constraintsRecord[segment.paramName]) {
-          segment.pattern = new RegExp(`^${constraintsRecord[segment.paramName]}$`)
+          segment.pattern = new RegExp(`^(?:${constraintsRecord[segment.paramName]})$`)
         }
       }
     }
@@ -161,32 +192,48 @@ export class RouteTrie {
           paramName: part.slice(1, part.indexOf('}')),
         })
       }
-      else if (part.startsWith('{') && part.endsWith('}')) {
+      else if (part.startsWith('{') && part.endsWith('}') && part.indexOf('}') === part.length - 1) {
         const paramPart = part.slice(1, -1)
-        const [paramName, pattern] = paramPart.split(':')
+        const colonIdx = paramPart.indexOf(':')
+        const rawName = colonIdx === -1 ? paramPart : paramPart.slice(0, colonIdx)
+        const pattern = colonIdx === -1 ? undefined : paramPart.slice(colonIdx + 1)
+        const optional = rawName.endsWith('?')
+        const paramName = optional ? rawName.slice(0, -1) : rawName
 
         segments.push({
           type: 'parameter',
           value: part,
-          paramName: paramName.replace('?', ''),
-          pattern: pattern ? new RegExp(`^${pattern}$`) : undefined,
-          optional: paramPart.endsWith('?'),
+          paramName,
+          pattern: pattern ? new RegExp(`^(?:${pattern})$`) : undefined,
+          optional,
         })
       }
       else if (part.includes('{')) {
-        // Mixed static/dynamic segment like "user-{id}"
-        const regex = part.replace(/\{([^}:]+)(?::([^}]+))?\}/g, (_match, _name, pattern) => {
-          return pattern ? `(${pattern})` : '([^/]+)'
-        })
-
-        const paramNames = Array.from(part.matchAll(/\{([^}:]+)(?::([^}]+))?\}/g))
-          .map(match => match[1].replace('?', ''))
+        // Mixed static/dynamic segment like "user-{id}" or "{a}-{b}"
+        // Escape static literal chunks and capture each parameter group
+        const paramNames: string[] = []
+        let regexStr = ''
+        let lastIndex = 0
+        const re = /\{([^}:]+)(?::([^}]+))?\}/g
+        for (const m of part.matchAll(re)) {
+          const idx = m.index ?? 0
+          if (idx > lastIndex) {
+            regexStr += part.slice(lastIndex, idx).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          }
+          paramNames.push(m[1].replace(/\?$/, ''))
+          regexStr += m[2] ? `(${m[2]})` : '([^/]+)'
+          lastIndex = idx + m[0].length
+        }
+        if (lastIndex < part.length) {
+          regexStr += part.slice(lastIndex).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        }
 
         segments.push({
           type: 'parameter',
           value: part,
-          paramName: paramNames[0], // For simplicity, use first param name
-          pattern: new RegExp(`^${regex}$`),
+          paramName: paramNames[0],
+          paramNames,
+          pattern: new RegExp(`^${regexStr}$`),
         })
       }
       else {
@@ -267,11 +314,13 @@ export class RouteTrie {
         break
 
       case 'parameter':
+        // If optional, also register the branch skipping this segment
+        if (segment.optional) {
+          this.insertRoute(node, compiled, segmentIndex + 1)
+        }
         // One node for every route with a parameter here, whatever each
         // calls it or constrains it to. Its name and constraint are the
-        // route's own, applied once a route is matched (`paramsFor`): the
-        // first route registered used to name and constrain the node for
-        // all of them.
+        // route's own, applied once a route is matched (`paramsFor`).
         if (!node.paramChild)
           node.paramChild = new TrieNode()
         this.insertRoute(node.paramChild, compiled, segmentIndex + 1)
@@ -293,15 +342,14 @@ export class RouteTrie {
   match(path: string, method: HTTPMethod): RouteMatch | null {
     const segments = path.split('/').filter(seg => seg.length > 0)
 
-    // Try method-specific trie first for better performance
+    // Method-specific trie already contains every route registered for `method`;
+    // no need to redundantly traverse `this.root` on a miss!
     const methodTrie = this.methodTries.get(method)
     if (methodTrie) {
-      const result = this.matchSegments(methodTrie, segments, 0, [], method)
-      if (result)
-        return result
+      return this.matchSegments(methodTrie, segments, 0, [], method)
     }
 
-    // Fallback to main trie
+    // Fallback to main trie only for non-standard HTTP methods
     return this.matchSegments(this.root, segments, 0, [], method)
   }
 
@@ -316,11 +364,26 @@ export class RouteTrie {
     let capture = 0
     for (const segment of compiled.segments) {
       if (segment.type === 'parameter') {
-        const value = captures[capture++]
-        if (value === undefined || (segment.pattern && !segment.pattern.test(value)))
+        if (capture >= captures.length) {
+          if (segment.optional)
+            continue
           return null
-        if (segment.paramName)
-          params[segment.paramName] = value
+        }
+        const value = captures[capture++]
+        if (segment.paramNames && segment.pattern) {
+          const match = segment.pattern.exec(value)
+          if (!match)
+            return null
+          for (let i = 0; i < segment.paramNames.length; i++) {
+            params[segment.paramNames[i]] = match[i + 1] ?? ''
+          }
+        }
+        else {
+          if (segment.pattern && !segment.pattern.test(value))
+            return null
+          if (segment.paramName)
+            params[segment.paramName] = value
+        }
       }
       else if (segment.type === 'wildcard' && rest) {
         // Per segment, then joined: decoding the joined string would let an
@@ -335,9 +398,7 @@ export class RouteTrie {
    * Recursively match path segments.
    *
    * Candidates are tried in specificity order — static, then parameter,
-   * then wildcard — and the first full match wins. A parameter segment's
-   * decoded value is pushed onto `captures` and popped on backtrack; the
-   * names and constraints come from the route that matches (`paramsFor`).
+   * then wildcard — and the first full match wins.
    */
   private matchSegments(
     node: TrieNode,
@@ -346,15 +407,17 @@ export class RouteTrie {
     captures: string[],
     method: HTTPMethod,
   ): RouteMatch | null {
-    // If we've matched all segments, check for route
+    // If we've matched all segments, try all candidate routes at this node
     if (segmentIndex >= segments.length) {
-      const compiled = node.getRoute(method)
-      const params = compiled ? this.paramsFor(compiled, captures) : null
-      if (compiled && params) {
-        return {
-          route: compiled.route,
-          params,
-          score: compiled.priority,
+      const candidates = node.getRoutes(method)
+      for (const compiled of candidates) {
+        const params = this.paramsFor(compiled, captures)
+        if (params) {
+          return {
+            route: compiled.route,
+            params,
+            score: compiled.priority,
+          }
         }
       }
       return null
@@ -370,28 +433,27 @@ export class RouteTrie {
         return match
     }
 
-    // Try parameter match. Decoded BEFORE any constraint runs, so `{id}`
-    // constrained to `\d+` sees the `7` the client meant rather than the
-    // `%37` it sent. Testing the raw segment and storing the decoded one
-    // would be two different values.
+    // Try parameter match. Decoded BEFORE any constraint runs.
     if (node.paramChild) {
       captures.push(decodeParam(segment))
       const match = this.matchSegments(node.paramChild, segments, segmentIndex + 1, captures, method)
       if (match)
         return match
-      // Backtrack before trying lower-priority branches
       captures.pop()
     }
 
     // Try wildcard match (lowest priority) — consumes all remaining segments
     if (node.wildcardChild) {
-      const compiled = node.wildcardChild.getRoute(method)
-      const params = compiled ? this.paramsFor(compiled, captures, segments.slice(segmentIndex)) : null
-      if (compiled && params) {
-        return {
-          route: compiled.route,
-          params,
-          score: compiled.priority,
+      const rest = segments.slice(segmentIndex)
+      const candidates = node.wildcardChild.getRoutes(method)
+      for (const compiled of candidates) {
+        const params = this.paramsFor(compiled, captures, rest)
+        if (params) {
+          return {
+            route: compiled.route,
+            params,
+            score: compiled.priority,
+          }
         }
       }
     }
@@ -457,11 +519,13 @@ export class RouteTrie {
       methodDistribution: {} as Record<string, number>,
     }
 
-    // Calculate method distribution
+    let totalDepth = 0
     for (const compiled of this.compiledRoutes.values()) {
       const method = compiled.route.method
       stats.methodDistribution[method] = (stats.methodDistribution[method] || 0) + 1
+      totalDepth += compiled.segments.length
     }
+    stats.averageDepth = this.compiledRoutes.size > 0 ? totalDepth / this.compiledRoutes.size : 0
 
     return stats
   }

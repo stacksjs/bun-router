@@ -430,11 +430,19 @@ export class RouteCompiler {
   }
 
   /**
-   * Clear all caches and reset statistics
+   * Clear ONLY the match cache, keeping all compiled routes in the trie intact.
+   */
+  clearCache(): void {
+    this.matchCache.clear()
+  }
+
+  /**
+   * Clear all compiled routes, caches, and reset statistics
    */
   clear(): void {
     this.trie.clear()
     this.matchCache.clear()
+    this.patternCache.clear()
     this.routeKeys.clear()
     this.stats = {
       totalMatches: 0,

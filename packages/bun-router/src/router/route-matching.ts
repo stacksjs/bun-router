@@ -240,53 +240,66 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
     },
 
     /**
-     * Apply constraints to route parameters
+     * Apply constraints to route parameters.
+     * Supports both `where({ id: '\\d+' })` and `where('id', /\\d+/)`.
      */
     where: {
-      value(params: Record<string, string>): Router {
-        // Apply to the most recently added route(s)
-        const lastRoute = this.routes[this.routes.length - 1]
-        if (lastRoute) {
-          // Update constraints
-          lastRoute.constraints = { ...(lastRoute.constraints || {}), ...params }
+      value(paramOrRecord: string | Record<string, string | RegExp>, pattern?: string | RegExp): Router {
+        const normalized: Record<string, string> = {}
+        const toSource = (p: string | RegExp): string => {
+          if (p instanceof RegExp) {
+            return p.source.replace(/^\^/, '').replace(/\$$/, '')
+          }
+          return p
+        }
 
-          // Regenerate the route pattern with the new constraints
-          const routePath = lastRoute.path
-          const constraintsRecord = lastRoute.constraints && !Array.isArray(lastRoute.constraints)
-            ? lastRoute.constraints as Record<string, string>
-            : undefined
+        if (typeof paramOrRecord === 'string') {
+          if (pattern !== undefined) {
+            normalized[paramOrRecord] = toSource(pattern)
+          }
+        }
+        else if (paramOrRecord && typeof paramOrRecord === 'object') {
+          for (const [k, v] of Object.entries(paramOrRecord)) {
+            normalized[k] = toSource(v)
+          }
+        }
 
-          // Recreate the pattern with the updated constraints
-          lastRoute.pattern = {
-            exec: (url: URL): { pathname: { groups: Record<string, string> } } | null => {
-              const params: Record<string, string> = {}
-              const isMatch = matchPath(routePath, url.pathname, params, constraintsRecord)
+        // Apply to all routes registered by the most recent call (handles match/any/domain)
+        const targets: Route[] = (this._lastRegisteredRoutes && this._lastRegisteredRoutes.length > 0)
+          ? this._lastRegisteredRoutes
+          : (this.routes.length > 0 ? [this.routes[this.routes.length - 1]] : [])
 
-              if (!isMatch) {
-                return null
-              }
+        if (targets.length > 0) {
+          for (const target of targets) {
+            target.constraints = { ...(target.constraints || {}), ...normalized }
 
-              return {
-                pathname: {
-                  groups: params,
-                },
-              }
-            },
+            const routePath = target.path
+            const constraintsRecord = target.constraints && !Array.isArray(target.constraints)
+              ? target.constraints as Record<string, string>
+              : undefined
+
+            target.pattern = {
+              exec: (url: URL): { pathname: { groups: Record<string, string> } } | null => {
+                const params: Record<string, string> = {}
+                const isMatch = matchPath(routePath, url.pathname, params, constraintsRecord)
+                if (!isMatch)
+                  return null
+                return { pathname: { groups: params } }
+              },
+            }
           }
 
-          // Clear route cache when constraints are added
           this.routeCache.clear()
+          this._allowedMethodsCache?.clear()
 
-          // Force recompilation of the route in the trie
           if (this.routeCompiler) {
-            // We need to completely rebuild the trie to ensure constraints are applied
-            // This is more reliable than trying to selectively update just one route
+            // Recompile only global routes (never leak domain routes into the shared trie)
             const allRoutes = [...this.routes]
             this.routeCompiler.clear()
-
-            // Re-add all routes to ensure proper ordering and constraint application
             for (const route of allRoutes) {
-              this.routeCompiler.addRoute(route)
+              if (!route.domain) {
+                this.routeCompiler.addRoute(route)
+              }
             }
           }
         }
@@ -298,16 +311,16 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
     },
 
     /**
-     * Keep the most recently registered route on the fetch-handler
-     * matcher even when serving with `nativeRoutes: true`. Useful when a
-     * route must respect registration-order precedence against an
-     * overlapping pattern (Bun's native router resolves by specificity).
+     * Keep the most recently registered route(s) on the fetch-handler
+     * matcher even when serving with `nativeRoutes: true`.
      */
     withoutNativeDispatch: {
       value(): Router {
-        const lastRoute = this.routes[this.routes.length - 1]
-        if (lastRoute) {
-          lastRoute.nativeDispatch = false
+        const targets: Route[] = (this._lastRegisteredRoutes && this._lastRegisteredRoutes.length > 0)
+          ? this._lastRegisteredRoutes
+          : (this.routes.length > 0 ? [this.routes[this.routes.length - 1]] : [])
+        for (const target of targets) {
+          target.nativeDispatch = false
         }
         return this
       },
@@ -360,11 +373,12 @@ export function registerRouteMatching(RouterClass: typeof Router): void {
     },
 
     /**
-     * Apply an "in array" constraint to a parameter
+     * Apply an "in array" constraint to a parameter (escaped & grouped)
      */
     whereIn: {
       value(param: string, values: string[]): Router {
-        return this.where({ [param]: values.join('|') })
+        const escaped = values.map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        return this.where({ [param]: `(?:${escaped.join('|')})` })
       },
       writable: true,
       configurable: true,

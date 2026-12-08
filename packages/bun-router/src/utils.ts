@@ -1,5 +1,5 @@
 import type { ActionHandler, ActionHandlerClass, RouteHandler } from './types'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { decodeParam } from './utils/decode-param'
 
 // Re-export query preservation utilities
@@ -107,17 +107,36 @@ interface CompiledPattern {
 const PARAM_SEGMENT_RE = /\{([^}:]+)(?::[^}]+)?(\?)?\}/
 const OPTIONAL_SEGMENT_RE = /\{[^}]+\?\}/
 
+const MAX_PATTERN_CACHE = 4096
 const compiledPatternCache = new Map<string, CompiledPattern>()
 // Cached compiled constraint regexes; `null` marks an invalid pattern so we
 // don't re-attempt construction on every request.
 const constraintRegexCache = new Map<string, RegExp | null>()
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.size >= MAX_PATTERN_CACHE) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined)
+      map.delete(oldest)
+  }
+  map.set(key, value)
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;')
+}
 
 function compilePattern(pattern: string): CompiledPattern {
   const cached = compiledPatternCache.get(pattern)
   if (cached)
     return cached
 
-  const isWildcard = pattern.endsWith('/*')
+  const isWildcard = pattern.endsWith('/*') || pattern === '*'
   const normalizedPattern = normalizePath(pattern)
   let optionalCount = 0
   const segments: CompiledSegment[] = normalizedPattern
@@ -138,11 +157,11 @@ function compilePattern(pattern: string): CompiledPattern {
 
   const compiled: CompiledPattern = {
     isWildcard,
-    wildcardBase: isWildcard ? pattern.slice(0, -2) : '',
+    wildcardBase: pattern === '*' ? '' : (pattern.endsWith('/*') ? normalizePath(pattern.slice(0, -2)) : ''),
     segments,
     optionalCount,
   }
-  compiledPatternCache.set(pattern, compiled)
+  setBounded(compiledPatternCache, pattern, compiled)
   return compiled
 }
 
@@ -152,12 +171,13 @@ function getConstraintRegex(constraint: string): RegExp | null {
     return cached
   let regex: RegExp | null
   try {
-    regex = new RegExp(`^${constraint}$`)
+    // Wrap in non-capturing group so alternation like `a|b` binds inside `^...$`
+    regex = new RegExp(`^(?:${constraint})$`)
   }
   catch {
     regex = null
   }
-  constraintRegexCache.set(constraint, regex)
+  setBounded(constraintRegexCache, constraint, regex)
   return regex
 }
 
@@ -176,66 +196,87 @@ export function matchPath(
   constraints?: Record<string, string>,
 ): boolean {
   const compiled = compilePattern(pattern)
+  const normalizedPath = normalizePath(path)
 
-  // Special case for wildcard patterns. Matches the original semantics:
-  // a prefix hit short-circuits to true, otherwise we fall through to the
-  // per-segment match below.
-  if (compiled.isWildcard && path.startsWith(compiled.wildcardBase)) {
-    return true
+  // Wildcard patterns require a segment boundary (`/`), so `/api/*` matches
+  // `/api` and `/api/users` but NEVER `/apiv2/users` or `/api-keys`.
+  if (compiled.isWildcard) {
+    const base = compiled.wildcardBase
+    if (base === '' || base === '/') {
+      const rest = normalizedPath.startsWith('/') ? normalizedPath.slice(1) : normalizedPath
+      params.wildcard = rest ? rest.split('/').map(decodeParam).join('/') : ''
+      return true
+    }
+    if (normalizedPath === base) {
+      params.wildcard = ''
+      return true
+    }
+    if (normalizedPath.startsWith(`${base}/`)) {
+      const rest = normalizedPath.slice(base.length + 1)
+      params.wildcard = rest.split('/').map(decodeParam).join('/')
+      return true
+    }
+    return false
   }
 
   const patternSegments = compiled.segments
-  const pathSegments = normalizePath(path).split('/').filter(Boolean)
+  const pathSegments = normalizedPath.split('/').filter(Boolean)
 
   // Quick check - if segments don't match (accounting for optional params) then no match
-  // For mandatory parameters, the pattern and path must have same number of segments
   if (pathSegments.length < patternSegments.length - compiled.optionalCount
     || pathSegments.length > patternSegments.length) {
     return false
   }
 
-  // Match each segment
-  for (let i = 0; i < patternSegments.length; i++) {
-    const seg = patternSegments[i]
-    const pathSegment = pathSegments[i]
-
-    // If we've run out of path segments and this is not an optional parameter
-    if (pathSegment === undefined) {
-      if (seg.isOptional) {
-        // This is an optional parameter and we have no path segment for it
-        continue
-      }
-      // Required parameter or static segment with no matching path segment
-      return false
+  // Fast linear match when there are no middle optional segments, otherwise
+  // recursive backtracking supports `/a/{v?}/b` matching `/a/b`
+  const matchFrom = (pi: number, si: number): boolean => {
+    if (pi === patternSegments.length) {
+      return si === pathSegments.length
     }
+    const seg = patternSegments[pi]
 
-    if (seg.isParam) {
-      // Decoded before the constraint runs, so a constraint and the stored
-      // value never disagree about what the segment says. See `decodeParam`.
-      const decodedSegment = decodeParam(pathSegment)
-      params[seg.paramName] = decodedSegment
-
-      // Check constraints if they exist
-      if (constraints && constraints[seg.paramName]) {
-        const regex = getConstraintRegex(constraints[seg.paramName])
-        if (regex) {
-          if (!regex.test(decodedSegment)) {
-            return false
+    if (si < pathSegments.length) {
+      const pathSegment = pathSegments[si]
+      if (seg.isParam) {
+        const decodedSegment = decodeParam(pathSegment)
+        let valid = true
+        if (constraints && constraints[seg.paramName]) {
+          const regex = getConstraintRegex(constraints[seg.paramName])
+          if (regex) {
+            valid = regex.test(decodedSegment)
+          }
+          else {
+            console.warn(`Invalid constraint regex for parameter ${seg.paramName}: ${constraints[seg.paramName]}`)
           }
         }
-        else {
-          // If regex is invalid, treat as no constraint
-          console.warn(`Invalid constraint regex for parameter ${seg.paramName}: ${constraints[seg.paramName]}`)
+        if (valid) {
+          const prev = params[seg.paramName]
+          params[seg.paramName] = decodedSegment
+          if (matchFrom(pi + 1, si + 1)) {
+            return true
+          }
+          if (prev === undefined)
+            delete params[seg.paramName]
+          else
+            params[seg.paramName] = prev
+        }
+      }
+      else if (seg.literal === pathSegment) {
+        if (matchFrom(pi + 1, si + 1)) {
+          return true
         }
       }
     }
-    else if (seg.literal !== pathSegment) {
-      // Static segment doesn't match
-      return false
+
+    if (seg.isOptional) {
+      return matchFrom(pi + 1, si)
     }
+
+    return false
   }
 
-  return true
+  return matchFrom(0, 0)
 }
 
 /**
@@ -287,7 +328,7 @@ export async function fileExists(path: string): Promise<boolean> {
 }
 
 /**
- * Resolve a view name to an actual file path
+ * Resolve a view name to an actual file path safely contained within `viewsPath`
  * @param viewName The view name (without extension)
  * @param viewsPath The base path for views
  * @param extensions File extensions to try
@@ -297,10 +338,23 @@ export async function resolveViewPath(
   viewsPath: string,
   extensions: string[],
 ): Promise<string | null> {
+  if (!viewName || viewName.includes('\0')) {
+    return null
+  }
+
+  const baseDir = resolve(viewsPath)
+  const resolveContained = (candidate: string): string | null => {
+    const target = resolve(baseDir, candidate)
+    if (target !== baseDir && !target.startsWith(baseDir + sep)) {
+      return null
+    }
+    return target
+  }
+
   // If viewName already contains an extension, try it directly
   if (extensions.some(ext => viewName.endsWith(ext))) {
-    const fullPath = normalizePath(join(viewsPath, viewName))
-    if (await fileExists(fullPath)) {
+    const fullPath = resolveContained(viewName)
+    if (fullPath && await fileExists(fullPath)) {
       return fullPath
     }
     return null
@@ -308,8 +362,8 @@ export async function resolveViewPath(
 
   // Try each extension
   for (const ext of extensions) {
-    const fullPath = normalizePath(join(viewsPath, `${viewName}${ext}`))
-    if (await fileExists(fullPath)) {
+    const fullPath = resolveContained(`${viewName}${ext}`)
+    if (fullPath && await fileExists(fullPath)) {
       return fullPath
     }
   }
@@ -318,23 +372,28 @@ export async function resolveViewPath(
 }
 
 /**
- * Basic HTML template processing - replaces {{ varName }} with the corresponding value
+ * Basic HTML template processing - escapes {{ varName }} by default (use {{{ raw }}} for unescaped HTML)
  * @param template The HTML template string
  * @param data The data to inject into the template
  */
 export function processHtmlTemplate(template: string, data: Record<string, unknown>): string {
-  // Process general variables {{ varName }}
-  let result = template.replace(/\{\{([^}]+)\}\}/g, (match, key) => {
+  // Process blocks BEFORE variable interpolation so loop/conditional markers aren't touched
+  let result = processConditionals(template, data)
+  result = processLoops(result, data)
+
+  // Process unescaped triple-brace variables {{{ raw }}}
+  result = result.replace(/\{\{\{([^}]+)\}\}\}/g, (match, key) => {
     const trimmedKey = key.trim()
     const value = getNestedValue(data, trimmedKey)
     return value !== undefined ? String(value) : match
   })
 
-  // Process conditionals {{#if condition}} content {{/if}}
-  result = processConditionals(result, data)
-
-  // Process loops {{#each items}} content {{/each}}
-  result = processLoops(result, data)
+  // Process HTML-escaped general variables {{ varName }}
+  result = result.replace(/\{\{([^#/{][^}]*)\}\}/g, (match, key) => {
+    const trimmedKey = key.trim()
+    const value = getNestedValue(data, trimmedKey)
+    return value !== undefined ? escapeHtml(String(value)) : match
+  })
 
   return result
 }
@@ -367,16 +426,17 @@ function processLoops(template: string, data: Record<string, unknown>): string {
       if (!Array.isArray(array))
         return ''
 
-      return array.map((item) => {
-        // Replace {{@index}} with the current index
-        // Replace {{this}} with the current item
-        // Replace {{this.property}} with the current item's property
+      return array.map((item, index) => {
+        // Replace {{@index}}, {{{this}}}, {{this}}, and {{this.nested.prop}}
         return content
-          .replace(/\{\{@index\}\}/g, String(array.indexOf(item)))
-          .replace(/\{\{this\}\}/g, String(item))
+          .replace(/\{\{@index\}\}/g, String(index))
+          .replace(/\{\{\{this\}\}\}/g, String(item))
+          .replace(/\{\{this\}\}/g, escapeHtml(String(item)))
           .replace(/\{\{this\.([^}]+)\}\}/g, (_matchStr: string, prop: string) => {
-            const value = item[prop.trim()]
-            return value !== undefined ? String(value) : ''
+            if (!item || typeof item !== 'object')
+              return ''
+            const value = getNestedValue(item as Record<string, unknown>, prop.trim())
+            return value !== undefined ? escapeHtml(String(value)) : ''
           })
       }).join('')
     },
@@ -384,13 +444,16 @@ function processLoops(template: string, data: Record<string, unknown>): string {
 }
 
 /**
- * Get a nested value from an object using dot notation
+ * Get a nested own-property value from an object using dot notation
  * @param obj The object to extract value from
  * @param path The path to the value (e.g., 'user.profile.name')
  */
 function getNestedValue(obj: Record<string, unknown>, path: string): unknown {
   return path.split('.').reduce<unknown>((prev, curr) => {
-    if (prev && typeof prev === 'object' && curr in prev) {
+    if (curr === '__proto__' || curr === 'constructor' || curr === 'prototype') {
+      return undefined
+    }
+    if (prev && typeof prev === 'object' && Object.hasOwn(prev, curr)) {
       return (prev as Record<string, unknown>)[curr]
     }
     return undefined
