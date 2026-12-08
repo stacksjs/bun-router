@@ -1,6 +1,6 @@
 import type { EnhancedRequest, NextFunction } from '../types'
 import process from 'node:process'
-import { config } from '../config'
+import { getCurrentConfig } from '../config'
 
 // Default CORS headers.
 //
@@ -58,11 +58,11 @@ export default class Cors {
 
   /** The preflight answer the `server.cors` policy gives `req`. */
   preflight(req: Request): Response {
-    return new Response(null, { status: 204, headers: this.getCorsHeaders(req) })
+    return new Response(null, { status: 204, headers: this.getCorsHeaders(req, true) })
   }
 
-  private getCorsHeaders(req: Request): Record<string, string> {
-    const corsConfig = config.server?.cors
+  private getCorsHeaders(req: Request, isPreflight: boolean): Record<string, string> {
+    const corsConfig = getCurrentConfig().server?.cors
     const requestOrigin = req.headers.get('origin')
 
     // Respect explicit disabled flag — never fall back to wildcard "*"
@@ -74,11 +74,7 @@ export default class Cors {
       const credentials = Boolean(corsConfig.credentials)
       const { value: allowOrigin, vary } = this.resolveAllowOrigin(corsConfig.origin, credentials, requestOrigin)
 
-      const headers: Record<string, string> = {
-        'Access-Control-Allow-Methods': Array.isArray(corsConfig.methods) ? corsConfig.methods.join(', ') : DEFAULT_CORS_HEADERS['Access-Control-Allow-Methods'],
-        'Access-Control-Allow-Headers': Array.isArray(corsConfig.allowedHeaders) ? corsConfig.allowedHeaders.join(', ') : DEFAULT_CORS_HEADERS['Access-Control-Allow-Headers'],
-        'Access-Control-Max-Age': String(corsConfig.maxAge ?? 86400),
-      }
+      const headers: Record<string, string> = {}
 
       if (allowOrigin !== null) {
         headers['Access-Control-Allow-Origin'] = allowOrigin
@@ -90,6 +86,19 @@ export default class Cors {
         headers['Access-Control-Allow-Credentials'] = 'true'
       }
 
+      if (isPreflight) {
+        headers['Access-Control-Allow-Methods'] = Array.isArray(corsConfig.methods)
+          ? corsConfig.methods.join(', ')
+          : DEFAULT_CORS_HEADERS['Access-Control-Allow-Methods']
+        headers['Access-Control-Allow-Headers'] = Array.isArray(corsConfig.allowedHeaders)
+          ? corsConfig.allowedHeaders.join(', ')
+          : DEFAULT_CORS_HEADERS['Access-Control-Allow-Headers']
+        headers['Access-Control-Max-Age'] = String(corsConfig.maxAge ?? 86400)
+      }
+      else if (Array.isArray(corsConfig.exposedHeaders) && corsConfig.exposedHeaders.length > 0) {
+        headers['Access-Control-Expose-Headers'] = corsConfig.exposedHeaders.join(', ')
+      }
+
       if (vary) {
         headers.Vary = 'Origin'
       }
@@ -98,20 +107,32 @@ export default class Cors {
     }
 
     // No CORS config: fall back to the permissive (but credential-free) defaults.
-    return { ...DEFAULT_CORS_HEADERS }
+    if (isPreflight) {
+      return { ...DEFAULT_CORS_HEADERS }
+    }
+    return {
+      'Access-Control-Allow-Origin': '*',
+    }
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
-    const corsConfig = config.server?.cors
+    const corsConfig = getCurrentConfig().server?.cors
     if (corsConfig && corsConfig.enabled === false) {
       const response = await next()
       return response || new Response('Not Found', { status: 404 })
     }
 
-    const corsHeaders = this.getCorsHeaders(req)
+    // Fetch spec: an OPTIONS request is a CORS preflight ONLY when it carries
+    // both `Origin` and `Access-Control-Request-Method`. Plain `OPTIONS`
+    // probes must pass through to downstream route handlers.
+    const isPreflight = req.method === 'OPTIONS'
+      && req.headers.has('origin')
+      && req.headers.has('access-control-request-method')
+
+    const corsHeaders = this.getCorsHeaders(req, isPreflight)
 
     // Handle preflight OPTIONS request
-    if (req.method === 'OPTIONS') {
+    if (isPreflight) {
       return new Response(null, { status: 204, headers: corsHeaders })
     }
 
@@ -140,7 +161,7 @@ export default class Cors {
     }
 
     try {
-      // For non-OPTIONS requests, add CORS headers to the response
+      // For non-preflight requests, add CORS headers to the response
       const response = await next()
       if (!response) {
         return new Response(JSON.stringify({ error: 'Not Found' }), {
@@ -167,6 +188,8 @@ export default class Cors {
   }
 }
 
+const defaultCors = new Cors()
+
 /**
  * The default answer to a preflight for a path with no `OPTIONS` route: the
  * `server.cors` policy's headers. The router used to answer every such
@@ -175,5 +198,5 @@ export default class Cors {
  * browser would send credentialed PUTs, DELETEs and JSON POSTs from any site.
  */
 export function corsPreflightResponse(req: Request): Response {
-  return new Cors().preflight(req)
+  return defaultCors.preflight(req)
 }

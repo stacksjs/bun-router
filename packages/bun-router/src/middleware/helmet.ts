@@ -1,5 +1,5 @@
 import type { EnhancedRequest, NextFunction } from '../types'
-import { config } from '../config'
+import { getCurrentConfig } from '../config'
 
 export interface HelmetOptions {
   contentSecurityPolicy?: boolean | {
@@ -42,7 +42,7 @@ export interface HelmetOptions {
   permittedCrossDomainPolicies?: boolean | {
     permittedPolicies?: 'none' | 'master-only' | 'by-content-type' | 'all'
   }
-  referrerPolicy?: boolean | {
+  referrerPolicy?: boolean | string | {
     policy?: string | string[]
   }
   xssFilter?: boolean | {
@@ -54,7 +54,7 @@ export default class Helmet {
   private options: HelmetOptions
 
   constructor(options: HelmetOptions = {}) {
-    const helmetConfig = (config.server?.security?.helmet || {}) as any
+    const helmetConfig = (getCurrentConfig().server?.security?.helmet || {}) as any
 
     this.options = {
       contentSecurityPolicy: options.contentSecurityPolicy ?? helmetConfig.contentSecurityPolicy ?? {
@@ -103,7 +103,7 @@ export default class Helmet {
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
-    const helmetConfig = (config.server?.security?.helmet || {}) as any
+    const helmetConfig = (getCurrentConfig().server?.security?.helmet || {}) as any
 
     // If helmet is disabled, continue to next middleware
     if (helmetConfig.enabled === false) {
@@ -133,11 +133,19 @@ export default class Helmet {
       const directiveMap = typeof csp === 'object' && csp.directives ? csp.directives : defaultCspDirectives
       const parts = Object.entries(directiveMap)
         .map(([key, values]) => `${key} ${values.join(' ')}`)
-      if (typeof csp === 'object' && csp.upgradeInsecureRequests) {
+      if (typeof csp === 'object' && csp.upgradeInsecureRequests && !('upgrade-insecure-requests' in directiveMap)) {
         parts.push('upgrade-insecure-requests')
       }
-      if (typeof csp === 'object' && csp.blockAllMixedContent) {
+      if (typeof csp === 'object' && csp.blockAllMixedContent && !('block-all-mixed-content' in directiveMap)) {
         parts.push('block-all-mixed-content')
+      }
+      if (typeof csp === 'object' && csp.reportUri) {
+        if (!('report-uri' in directiveMap)) {
+          parts.push(`report-uri ${csp.reportUri}`)
+        }
+        if (!('report-to' in directiveMap)) {
+          parts.push('report-to csp-endpoint')
+        }
       }
 
       const headerName = typeof csp === 'object' && csp.reportOnly
@@ -263,7 +271,10 @@ export default class Helmet {
     // Referrer-Policy
     if (this.options.referrerPolicy) {
       const referrer = this.options.referrerPolicy
-      if (typeof referrer === 'object') {
+      if (typeof referrer === 'string') {
+        headers.set('Referrer-Policy', referrer)
+      }
+      else if (typeof referrer === 'object') {
         const policy = Array.isArray(referrer.policy)
           ? referrer.policy.join(', ')
           : referrer.policy || 'strict-origin-when-cross-origin'

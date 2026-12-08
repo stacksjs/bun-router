@@ -135,7 +135,11 @@ describe('Security middleware hardening', () => {
         async () => new Response('ok', { headers: { Vary: 'Accept-Encoding' } }),
       )
       expect(varyRes.headers.get('Vary')).toBe('Accept-Encoding, Origin')
-      expect(varyRes.headers.get('Access-Control-Max-Age')).toBe('0')
+      const preflightRes = cors.preflight(new Request('http://localhost/api', {
+        method: 'OPTIONS',
+        headers: { 'origin': 'https://good.test', 'access-control-request-method': 'POST' },
+      }))
+      expect(preflightRes.headers.get('Access-Control-Max-Age')).toBe('0')
     }
     finally {
       ;(config.server as any).cors = orig

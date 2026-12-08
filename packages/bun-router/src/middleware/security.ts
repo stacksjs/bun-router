@@ -1,6 +1,6 @@
 import type { ClientAddressOptions } from '../request/client-address'
 import type { EnhancedRequest, NextFunction } from '../types'
-import { config } from '../config'
+import { getCurrentConfig } from '../config'
 import { addressInRanges, clientAddress, PRIVATE_NETWORK_RANGES } from '../request/client-address'
 
 export interface SecurityOptions {
@@ -88,7 +88,7 @@ export default class Security {
   private commandInjectionPatterns: RegExp[] = []
 
   constructor(options: SecurityOptions = {}) {
-    const _securityConfig = config.server?.security || {}
+    const _securityConfig = getCurrentConfig().server?.security || {}
 
     this.options = {
       inputValidation: {
@@ -295,11 +295,20 @@ export default class Security {
       }
     }
 
-    // Check custom patterns
+    // Check custom patterns — honor configured action ('block' | 'log' | 'sanitize')
     if (this.options.attackPrevention.customPatterns) {
       for (const customPattern of this.options.attackPrevention.customPatterns) {
         if (customPattern.pattern.test(input)) {
-          threats.push(customPattern.name)
+          if (customPattern.action === 'log') {
+            console.warn(`[Security] Custom pattern "${customPattern.name}" matched`)
+          }
+          else if (customPattern.action === 'sanitize') {
+            // Non-blocking sanitize action: record only for logging if needed; caller strips/sanitizes
+            this.sanitizeInput(input)
+          }
+          else {
+            threats.push(customPattern.name)
+          }
         }
       }
     }
@@ -357,9 +366,12 @@ export default class Security {
     if (this.options.requestFiltering?.enabled) {
       const filterConfig = this.options.requestFiltering
 
-      // Check allowed methods
+      // Check allowed methods (RFC 9110 §15.5.6 requires Allow header on 405)
       if (filterConfig.allowedMethods && !filterConfig.allowedMethods.includes(req.method)) {
-        return new Response('Method Not Allowed', { status: 405 })
+        return new Response('Method Not Allowed', {
+          status: 405,
+          headers: { Allow: filterConfig.allowedMethods.join(', ') },
+        })
       }
 
       // Check user agent requirement
@@ -397,11 +409,13 @@ export default class Security {
         return new Response('URL Too Long', { status: 414 })
       }
 
-      // Check content type
+      // Check content type (compare base media type before `;` parameters to stop prefix spoofing)
       const contentType = req.headers.get('content-type')
       if (contentType && inputConfig.allowedContentTypes) {
+        const semiIdx = contentType.indexOf(';')
+        const mediaType = (semiIdx === -1 ? contentType : contentType.slice(0, semiIdx)).trim().toLowerCase()
         const isAllowed = inputConfig.allowedContentTypes.some(allowed =>
-          contentType.toLowerCase().startsWith(allowed.toLowerCase()),
+          mediaType === allowed.trim().toLowerCase(),
         )
         if (!isAllowed) {
           return new Response('Unsupported Media Type', { status: 415 })

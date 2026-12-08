@@ -270,7 +270,7 @@ export const defaultConfig: RouterConfig = {
           algorithm: 'HS256',
         },
         session: {
-          enabled: false,
+          enabled: true,
           secret: process.env.SESSION_SECRET,
           name: 'session',
           resave: false,

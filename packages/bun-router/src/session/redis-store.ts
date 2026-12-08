@@ -74,9 +74,14 @@ export class RedisSessionStore implements SessionStore<SessionData> {
       await this.client.set(key, payload, 'EX', seconds)
     }
     catch {
-      // Fallback for node-redis v4+ style options or plain set + expire
-      await this.client.set(key, payload)
-      await this.client.expire(key, seconds)
+      // Fallback for node-redis v4+ atomic `{ EX }` option, then plain set + expire
+      try {
+        await this.client.set(key, payload, { EX: seconds })
+      }
+      catch {
+        await this.client.set(key, payload)
+        await this.client.expire(key, seconds)
+      }
     }
   }
 

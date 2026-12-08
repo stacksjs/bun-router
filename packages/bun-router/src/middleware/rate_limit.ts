@@ -1,6 +1,6 @@
 import type { RateLimiter as TsRateLimiter, StorageProvider } from 'ts-rate-limiter'
 import type { EnhancedRequest, Middleware, MiddlewareHandler, NextFunction } from '../types'
-import { config } from '../config'
+import { getCurrentConfig } from '../config'
 
 export interface RateLimitOptions {
   windowMs?: number
@@ -45,8 +45,9 @@ export default class RateLimit implements Middleware {
 
   constructor(options: RateLimitOptions = {}) {
     // Get rate limit config from server config if available
-    const rateLimitConfig = config.server?.rateLimit || {}
-    const securityRateLimitConfig = config.server?.security?.rateLimit || {}
+    const currentConfig = getCurrentConfig()
+    const rateLimitConfig = currentConfig.server?.rateLimit || {}
+    const securityRateLimitConfig = currentConfig.server?.security?.rateLimit || {}
 
     // Merge options with configuration (options take precedence)
     this.options = {
@@ -68,11 +69,9 @@ export default class RateLimit implements Middleware {
       // Custom handlers
       keyGenerator: options.keyGenerator,
 
-      handler: options.handler || (
-        rateLimitConfig.message
-          ? (_req: Request, _limit: any) => new Response(rateLimitConfig.message, { status: 429 })
-          : undefined
-      ),
+      // Custom handler — leave undefined when caller did not supply one so
+      // `defaultHandler()` runs and emits Retry-After + RateLimit-* headers
+      handler: options.handler,
 
       skip: options.skip,
 
@@ -167,7 +166,7 @@ export default class RateLimit implements Middleware {
       headers['X-RateLimit-Reset'] = String(Math.ceil(result.resetTime / 1000))
     }
 
-    const message = config.server?.rateLimit?.message || 'Too Many Requests'
+    const message = getCurrentConfig().server?.rateLimit?.message || 'Too Many Requests'
 
     return new Response(message, {
       status: 429,
@@ -178,7 +177,7 @@ export default class RateLimit implements Middleware {
   // The middleware interface implementation
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
     // If rate limiting is disabled in config, skip it
-    if (config.server?.rateLimit?.enabled === false) {
+    if (getCurrentConfig().server?.rateLimit?.enabled === false) {
       const response = await next()
       return response || new Response('Not Found', { status: 404 })
     }

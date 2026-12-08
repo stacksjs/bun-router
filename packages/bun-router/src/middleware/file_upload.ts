@@ -4,6 +4,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
 import { basename, extname, resolve, sep } from 'node:path'
 import { getNodeCrypto } from '../crypto'
+import { BodyTooLargeError, createBoundedBodyStream } from '../request/bounded-body'
 import FileSecurity from './file_security'
 
 export interface UploadedFile {
@@ -53,11 +54,15 @@ export default class FileUpload {
       sanitizeFilenames: config.sanitizeFilenames ?? true,
       preventExecutableUploads: config.preventExecutableUploads ?? true,
       maxFilenameLength: config.maxFilenameLength ?? 255,
+      explicitlyAllowedExtensions: config.explicitlyAllowedExtensions ?? [],
       fieldName: config.fieldName,
     }
 
     this.resolvedDestination = resolve(this.config.destination)
-    this.fileSecurity = new FileSecurity(config)
+    this.fileSecurity = new FileSecurity({
+      ...config,
+      explicitlyAllowedExtensions: config.explicitlyAllowedExtensions,
+    })
 
     // Create destination directory if it doesn't exist
     if (this.config.createDestination && !existsSync(this.resolvedDestination)) {
@@ -77,11 +82,11 @@ export default class FileUpload {
       return response || new Response('Not Found', { status: 404 })
     }
 
-    // Reject oversized multipart payloads before buffering when Content-Length is known
+    // Reject oversized multipart payloads before buffering (handles BOTH Content-Length and chunked streams)
+    const maxTotalBytes = this.config.maxFileSize * this.config.maxFiles + 1024 * 1024
     const contentLengthHeader = req.headers.get('content-length')
     if (contentLengthHeader) {
       const contentLength = Number.parseInt(contentLengthHeader, 10)
-      const maxTotalBytes = this.config.maxFileSize * this.config.maxFiles + 1024 * 1024
       if (Number.isFinite(contentLength) && contentLength > maxTotalBytes) {
         return this.createErrorResponse('Upload payload exceeds maximum allowed size', 413)
       }
@@ -94,8 +99,31 @@ export default class FileUpload {
       ? (Array.isArray(this.config.fieldName) ? this.config.fieldName : [this.config.fieldName])
       : null
 
+    let formData: Awaited<ReturnType<Request['formData']>>
     try {
-      const formData = await req.formData()
+      if (req.body && typeof req.body.pipeThrough === 'function') {
+        const boundedReq = new Request(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: createBoundedBodyStream(req.body, maxTotalBytes),
+        })
+        formData = await boundedReq.formData()
+      }
+      else {
+        formData = await req.formData()
+      }
+    }
+    catch (error) {
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.cause instanceof BodyTooLargeError)) {
+        return this.createErrorResponse('Upload payload exceeds maximum allowed size', 413)
+      }
+      return this.createErrorResponse(
+        `Malformed multipart upload: ${error instanceof Error ? error.message : 'Invalid form data'}`,
+        400,
+      )
+    }
+
+    try {
 
       for (const [key, value] of (formData as any).entries()) {
         if (value instanceof File) {
@@ -176,7 +204,18 @@ export default class FileUpload {
             )
           }
 
-          await writeFile(filePath, new Uint8Array(buffer))
+          // Prevent concurrent overwrites when preserving original filename without UUID
+          const exclusiveWrite = this.config.preserveOriginalName && !this.config.generateUniqueFilename
+          try {
+            await writeFile(filePath, new Uint8Array(buffer), exclusiveWrite ? { flag: 'wx' } : undefined)
+          }
+          catch (writeErr: any) {
+            if (exclusiveWrite && writeErr?.code === 'EEXIST') {
+              await this.cleanupWrittenFiles(writtenPaths)
+              return this.createErrorResponse(`File ${filename} already exists`, 409)
+            }
+            throw writeErr
+          }
           writtenPaths.push(filePath)
           uploadedFiles.push(uploadedFile)
         }
@@ -249,9 +288,14 @@ export default class FileUpload {
 
     if (this.config.generateUniqueFilename) {
       const uuid = getNodeCrypto().randomUUID()
-      return this.config.preserveOriginalName
-        ? `${baseName}_${uuid}${extension}`
-        : `${uuid}${extension}`
+      const maxTotal = Math.min(255, this.config.maxFilenameLength)
+      if (this.config.preserveOriginalName) {
+        const suffix = `_${uuid}${extension}`
+        const maxBase = Math.max(0, maxTotal - suffix.length)
+        const trimmedBase = baseName.slice(0, maxBase)
+        return trimmedBase ? `${trimmedBase}${suffix}` : `${uuid}${extension}`
+      }
+      return `${uuid}${extension}`
     }
 
     return sanitizedName
@@ -309,6 +353,9 @@ export function imageUpload(config: FileUploadConfig & { allowSvg?: boolean } = 
     ...rest,
     allowedMimeTypes: rest.allowedMimeTypes ?? mimeTypes,
     allowedExtensions: rest.allowedExtensions ?? extensions,
+    explicitlyAllowedExtensions: allowSvg
+      ? [...(rest.explicitlyAllowedExtensions ?? []), '.svg']
+      : rest.explicitlyAllowedExtensions,
   })
 }
 

@@ -101,7 +101,10 @@ describe('CORS Middleware', () => {
     ;(config.server as any).cors = { enabled: true, origin: '*', credentials: true }
     const cors = new Cors()
 
-    const res = await cors.handle(createMockRequest({ method: 'OPTIONS', headers: { origin: 'https://evil.example' } }), mockNext)
+    const res = await cors.handle(createMockRequest({
+      method: 'OPTIONS',
+      headers: { 'origin': 'https://evil.example', 'access-control-request-method': 'POST' },
+    }), mockNext)
     expect(res.status).toBe(204)
     expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull()
     expect(res.headers.get('Access-Control-Allow-Credentials')).toBeNull()

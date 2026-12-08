@@ -77,15 +77,17 @@ export class SessionManager {
   private sessionId: string
   private data: SessionData
   private store: SessionStore<SessionData>
+  private ttl?: number
   private flashedKeys: string[] = []
   private previousFlash: Record<string, unknown> = {}
   private dirty = false
   private destroyed = false
 
-  constructor(sessionId: string, data: SessionData, store: SessionStore<SessionData>) {
+  constructor(sessionId: string, data: SessionData, store: SessionStore<SessionData>, ttl?: number) {
     this.sessionId = sessionId
     this.data = data
     this.store = store
+    this.ttl = ttl
 
     // Capture previous flash data to clear after this request
     this.previousFlash = { ...(data.flash || {}) }
@@ -122,13 +124,19 @@ export class SessionManager {
   }
 
   /**
-   * Set a value in the session
+   * Set a value in the session.
+   * If called after `destroy()`, rotates to a brand-new CSPRNG session ID so
+   * a logged-out / destroyed session ID can never be resurrected.
    */
   set(key: string, value: unknown): void {
+    if (this.destroyed) {
+      this.sessionId = generateSessionId()
+      this.data = { id: this.sessionId }
+      this.destroyed = false
+    }
     if (!this.data.data) this.data.data = {}
     this.data.data[key] = value
     this.dirty = true
-    this.destroyed = false
   }
 
   /**
@@ -162,6 +170,11 @@ export class SessionManager {
    * Flash a key-value pair for the next request only
    */
   flash(key: string, value: unknown): void {
+    if (this.destroyed) {
+      this.sessionId = generateSessionId()
+      this.data = { id: this.sessionId }
+      this.destroyed = false
+    }
     if (!this.data.flash) this.data.flash = {}
     this.data.flash[key] = value
     this.flashedKeys.push(key)
@@ -206,7 +219,7 @@ export class SessionManager {
     this.dirty = true
 
     // Move data to new session
-    await this.store.set(this.sessionId, this.data)
+    await this.store.set(this.sessionId, this.data, this.ttl)
     await this.store.destroy(oldId)
 
     return this.sessionId
@@ -223,9 +236,24 @@ export class SessionManager {
     this.dirty = true
 
     await this.store.destroy(oldId)
-    await this.store.set(this.sessionId, this.data)
+    await this.store.set(this.sessionId, this.data, this.ttl)
 
     return this.sessionId
+  }
+
+  /**
+   * Extend the session TTL in the store without rewriting dirty state.
+   */
+  async touch(): Promise<void> {
+    if (this.destroyed) {
+      return
+    }
+    if (typeof this.store.touch === 'function') {
+      await this.store.touch(this.sessionId, this.data, this.ttl)
+    }
+    else {
+      await this.store.set(this.sessionId, this.data, this.ttl)
+    }
   }
 
   /**
@@ -248,7 +276,7 @@ export class SessionManager {
       this.data.flash = Object.keys(newFlash).length > 0 ? newFlash : undefined
     }
 
-    await this.store.set(this.sessionId, this.data)
+    await this.store.set(this.sessionId, this.data, this.ttl)
     this.dirty = false
   }
 

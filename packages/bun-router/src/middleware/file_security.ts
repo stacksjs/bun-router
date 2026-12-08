@@ -6,6 +6,18 @@ export interface FileSecurityConfig {
   sanitizeFilenames?: boolean
   preventExecutableUploads?: boolean
   maxFilenameLength?: number
+  /** Explicitly permitted extensions that may override default executable blocks (e.g. `.svg` when opt-in). */
+  explicitlyAllowedExtensions?: string[]
+}
+
+const EXTENSION_TO_MIME: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
 }
 
 export default class FileSecurity {
@@ -36,7 +48,7 @@ export default class FileSecurity {
     ],
   }
 
-  // Dangerous file extensions
+  // Dangerous file extensions (including SVG which can carry inline script XSS)
   private readonly EXECUTABLE_EXTENSIONS = [
     '.exe',
     '.bat',
@@ -68,6 +80,8 @@ export default class FileSecurity {
     '.html',
     '.htm',
     '.hta',
+    '.svg',
+    '.svgz',
     '.wasm',
   ]
 
@@ -78,6 +92,7 @@ export default class FileSecurity {
       sanitizeFilenames: config.sanitizeFilenames ?? true,
       preventExecutableUploads: config.preventExecutableUploads ?? true,
       maxFilenameLength: config.maxFilenameLength ?? 255,
+      explicitlyAllowedExtensions: (config.explicitlyAllowedExtensions ?? []).map(e => e.toLowerCase()),
     }
   }
 
@@ -103,14 +118,19 @@ export default class FileSecurity {
     if (this.config.preventExecutableUploads) {
       const rawExtension = this.getFileExtension(file.originalName).toLowerCase()
       const sanitizedExtension = this.getFileExtension(sanitizedName).toLowerCase()
-      if (this.EXECUTABLE_EXTENSIONS.includes(rawExtension) || this.EXECUTABLE_EXTENSIONS.includes(sanitizedExtension)) {
+      const isAllowedRaw = this.config.explicitlyAllowedExtensions.includes(rawExtension)
+      const isAllowedSanitized = this.config.explicitlyAllowedExtensions.includes(sanitizedExtension)
+      if (
+        (this.EXECUTABLE_EXTENSIONS.includes(rawExtension) && !isAllowedRaw)
+        || (this.EXECUTABLE_EXTENSIONS.includes(sanitizedExtension) && !isAllowedSanitized)
+      ) {
         errors.push('Executable files are not allowed')
       }
     }
 
-    // Validate file signature (magic numbers)
+    // Validate file signature (magic numbers) against BOTH declared MIME and extension
     if (this.config.checkMagicNumbers) {
-      const isValidSignature = this.validateFileSignature(file)
+      const isValidSignature = this.validateFileSignature(file, sanitizedName)
       if (!isValidSignature) {
         errors.push('File signature does not match declared MIME type')
       }
@@ -130,15 +150,11 @@ export default class FileSecurity {
     }
   }
 
-  private validateFileSignature(file: UploadedFile): boolean {
-    const normalizedMime = file.mimetype.split(';')[0].trim().toLowerCase()
+  private matchesSignatureForMime(normalizedMime: string, fileBuffer: Uint8Array): boolean {
     const signatures = this.FILE_SIGNATURES[normalizedMime]
     if (!signatures) {
-      // If we don't have signatures for this MIME type, allow it
       return true
     }
-
-    const fileBuffer = new Uint8Array(file.buffer.slice(0, 16)) // Check first 16 bytes
 
     if (normalizedMime === 'image/webp') {
       // Must match RIFF....WEBP
@@ -158,6 +174,31 @@ export default class FileSecurity {
       }
       return true
     })
+  }
+
+  private validateFileSignature(file: UploadedFile, sanitizedName: string): boolean {
+    const rawMime = file.mimetype.split(';')[0].trim().toLowerCase()
+    const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
+    const ext = this.getFileExtension(sanitizedName || file.originalName).toLowerCase()
+    const extMime = EXTENSION_TO_MIME[ext]
+
+    // If both MIME and extension map to known signature types, they must agree
+    if (extMime && this.FILE_SIGNATURES[normalizedMime] && extMime !== normalizedMime) {
+      return false
+    }
+
+    const fileBuffer = new Uint8Array(file.buffer.slice(0, 16)) // Check first 16 bytes
+
+    if (this.FILE_SIGNATURES[normalizedMime] && !this.matchesSignatureForMime(normalizedMime, fileBuffer)) {
+      return false
+    }
+
+    // Also enforce magic bytes implied by the file extension (stops `fake.png` uploaded as `application/octet-stream`)
+    if (extMime && extMime !== normalizedMime && !this.matchesSignatureForMime(extMime, fileBuffer)) {
+      return false
+    }
+
+    return true
   }
 
   private sanitizeFilename(filename: string): string {

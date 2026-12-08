@@ -29,7 +29,7 @@ export class MemorySessionStore implements SessionStore<SessionData> {
       return null
     }
 
-    return stored.data
+    return structuredClone(stored.data)
   }
 
   async set(sid: string, session: SessionData, ttl?: number): Promise<void> {
@@ -46,7 +46,7 @@ export class MemorySessionStore implements SessionStore<SessionData> {
         this.sessions.delete(oldestKey)
       }
     }
-    this.sessions.set(sid, { data: session, expiresAt })
+    this.sessions.set(sid, { data: structuredClone(session), expiresAt })
   }
 
   async destroy(sid: string): Promise<void> {
@@ -57,7 +57,7 @@ export class MemorySessionStore implements SessionStore<SessionData> {
     const stored = this.sessions.get(sid)
     if (stored) {
       stored.expiresAt = Date.now() + (ttl ?? this.defaultTtl) * 1000
-      stored.data = session
+      stored.data = structuredClone(session)
     }
   }
 
@@ -67,7 +67,7 @@ export class MemorySessionStore implements SessionStore<SessionData> {
 
     for (const [sid, stored] of this.sessions) {
       if (now <= stored.expiresAt) {
-        result[sid] = stored.data
+        result[sid] = structuredClone(stored.data)
       }
     }
 

@@ -1,5 +1,5 @@
 import type { EnhancedRequest, NextFunction } from '../types'
-import { config } from '../config'
+import { getCurrentConfig } from '../config'
 import { getNodeCrypto } from '../crypto'
 
 export interface CSPDirectives {
@@ -48,10 +48,11 @@ export interface CSPOptions {
 
 export default class ContentSecurityPolicy {
   private options: CSPOptions
-  private nonces: Map<string, string> = new Map()
+  private hasExplicitDirectives: boolean
+  private requestNonces: WeakMap<object, string> = new WeakMap()
 
   constructor(options: CSPOptions = {}) {
-    const cspConfig = config.server?.security?.helmet?.contentSecurityPolicy
+    const cspConfig = getCurrentConfig().server?.security?.helmet?.contentSecurityPolicy
     const defaultDirectives: CSPDirectives = {
       'default-src': ['\'self\''],
       'script-src': ['\'self\''],
@@ -69,6 +70,7 @@ export default class ContentSecurityPolicy {
       'manifest-src': ['\'self\''],
     }
 
+    this.hasExplicitDirectives = Boolean(options.directives)
     this.options = {
       directives: options.directives || (typeof cspConfig === 'object' && cspConfig.directives) || defaultDirectives,
       reportOnly: options.reportOnly ?? (typeof cspConfig === 'object' && cspConfig.reportOnly) ?? false,
@@ -90,18 +92,24 @@ export default class ContentSecurityPolicy {
   private buildCSPHeader(nonce?: string): string {
     const directives: string[] = []
     const dirs = this.options.directives || {}
+    let hasUpgradeInsecure = false
+    let hasBlockMixed = false
 
     // Handle regular directives without mutating shared base arrays
     for (const [directive, values] of Object.entries(dirs)) {
-      if (directive === 'upgrade-insecure-requests' || directive === 'block-all-mixed-content' || directive === 'disown-opener') {
+      const directiveName = directive.replace(/([A-Z])/g, '-$1').toLowerCase()
+      if (directiveName === 'upgrade-insecure-requests' || directiveName === 'block-all-mixed-content' || directiveName === 'disown-opener') {
         if (values === true) {
-          directives.push(directive.replace(/([A-Z])/g, '-$1').toLowerCase())
+          directives.push(directiveName)
+          if (directiveName === 'upgrade-insecure-requests')
+            hasUpgradeInsecure = true
+          if (directiveName === 'block-all-mixed-content')
+            hasBlockMixed = true
         }
         continue
       }
 
       if (Array.isArray(values) && values.length > 0) {
-        const directiveName = directive.replace(/([A-Z])/g, '-$1').toLowerCase()
         const list = nonce && (directiveName === 'script-src' || directiveName === 'style-src')
           ? [...values, `'nonce-${nonce}'`]
           : values
@@ -109,13 +117,13 @@ export default class ContentSecurityPolicy {
       }
     }
 
-    // Add upgrade-insecure-requests if enabled
-    if (this.options.upgradeInsecureRequests) {
+    // Add upgrade-insecure-requests if enabled and not already emitted
+    if (this.options.upgradeInsecureRequests && !hasUpgradeInsecure) {
       directives.push('upgrade-insecure-requests')
     }
 
-    // Add block-all-mixed-content if enabled
-    if (this.options.blockAllMixedContent) {
+    // Add block-all-mixed-content if enabled and not already emitted
+    if (this.options.blockAllMixedContent && !hasBlockMixed) {
       directives.push('block-all-mixed-content')
     }
 
@@ -133,63 +141,56 @@ export default class ContentSecurityPolicy {
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
-    const helmetConfig = (config.server?.security?.helmet || {}) as any
+    const helmetConfig = (getCurrentConfig().server?.security?.helmet || {}) as any
 
     // If CSP is disabled globally and no explicit directives were passed, skip
-    if (helmetConfig.contentSecurityPolicy === false && !this.options.directives) {
+    if (helmetConfig.contentSecurityPolicy === false && !this.hasExplicitDirectives) {
       const response = await next()
       return response || new Response('Not Found', { status: 404 })
     }
 
-    // Generate per-request CSPRNG nonce without mutating shared options
+    // Generate per-request CSPRNG nonce isolated by Request identity (WeakMap — no concurrent URL race)
     let nonce: string | undefined
     if (this.options.useNonces) {
       nonce = this.generateNonce()
-      this.nonces.set(req.url, nonce)
+      this.requestNonces.set(req, nonce)
       req.nonce = nonce
     }
 
-    try {
-      const response = await next()
-      if (!response) {
-        return new Response('Not Found', { status: 404 })
-      }
-
-      const headers = new Headers(response.headers)
-      const cspHeader = this.buildCSPHeader(nonce)
-
-      if (cspHeader) {
-        const headerName = this.options.reportOnly
-          ? 'Content-Security-Policy-Report-Only'
-          : 'Content-Security-Policy'
-        headers.set(headerName, cspHeader)
-      }
-
-      // Set up reporting endpoint if specified
-      if (this.options.reportTo) {
-        headers.set('Report-To', JSON.stringify({
-          group: this.options.reportTo,
-          max_age: 10886400,
-          endpoints: [{ url: this.options.reportUri || '/csp-report' }],
-        }))
-      }
-
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      })
+    const response = await next()
+    if (!response) {
+      return new Response('Not Found', { status: 404 })
     }
-    finally {
-      if (nonce) {
-        this.nonces.delete(req.url)
-      }
+
+    const headers = new Headers(response.headers)
+    const cspHeader = this.buildCSPHeader(nonce)
+
+    if (cspHeader) {
+      const headerName = this.options.reportOnly
+        ? 'Content-Security-Policy-Report-Only'
+        : 'Content-Security-Policy'
+      headers.set(headerName, cspHeader)
     }
+
+    // Set up reporting endpoint if specified
+    if (this.options.reportTo) {
+      headers.set('Report-To', JSON.stringify({
+        group: this.options.reportTo,
+        max_age: 10886400,
+        endpoints: [{ url: this.options.reportUri || '/csp-report' }],
+      }))
+    }
+
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
   }
 
-  // Helper method to get nonce for templates
-  getNonce(url: string): string | undefined {
-    return this.nonces.get(url)
+  // Helper method to get per-request nonce for templates
+  getNonce(req: Request | EnhancedRequest): string | undefined {
+    return this.requestNonces.get(req) ?? (req as EnhancedRequest).nonce
   }
 }
 

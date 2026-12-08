@@ -64,7 +64,10 @@ describe('Session middleware & stores', () => {
 
     expect(await store.get(sid)).toBeNull()
     expect(req._cookiesToSet).toBeUndefined()
-    expect(req._cookiesToDelete).toEqual([{ name: 'session', options: { path: '/' } }])
+    expect(req._cookiesToDelete).toEqual([{
+      name: 'session',
+      options: { path: '/', httpOnly: true, sameSite: 'strict', secure: true },
+    }])
   })
 
   test('does not persist untouched uninitialized sessions on read-only requests', async () => {

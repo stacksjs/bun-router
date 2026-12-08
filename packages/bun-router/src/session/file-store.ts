@@ -1,6 +1,6 @@
 import type { SessionData, SessionStore } from '../types/core'
 import { existsSync, mkdirSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -77,8 +77,14 @@ export class FileSessionStore implements SessionStore<SessionData> {
 
     await mkdir(this.dir, { recursive: true, mode: 0o700 })
     const tmpPath = `${path}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
-    await writeFile(tmpPath, JSON.stringify(stored), { encoding: 'utf-8', mode: 0o600 })
-    await rename(tmpPath, path)
+    try {
+      await writeFile(tmpPath, JSON.stringify(stored), { encoding: 'utf-8', mode: 0o600 })
+      await rename(tmpPath, path)
+    }
+    catch (err) {
+      await unlink(tmpPath).catch(() => {})
+      throw err
+    }
   }
 
   async destroy(sid: string): Promise<void> {
@@ -91,8 +97,15 @@ export class FileSessionStore implements SessionStore<SessionData> {
 
   async touch(sid: string, session: SessionData, ttl?: number): Promise<void> {
     const path = this.filePath(sid)
-    if (!path || !existsSync(path))
+    if (!path)
       return
+
+    try {
+      await access(path)
+    }
+    catch {
+      return
+    }
 
     await this.set(sid, session, ttl)
   }

@@ -1,6 +1,6 @@
 import type { ClientAddressOptions } from '../request/client-address'
 import type { EnhancedRequest, NextFunction } from '../types'
-import { config } from '../config'
+import { getCurrentConfig } from '../config'
 import { addressInRanges, clientAddress } from '../request/client-address'
 
 export interface DDoSProtectionOptions {
@@ -37,6 +37,8 @@ interface RequestInfo {
   count: number
   burstCount: number
   burstWindowStart: number
+  hourCount: number
+  hourWindowStart: number
   firstRequest: number
   lastRequest: number
   blocked: boolean
@@ -62,11 +64,11 @@ export default class DDoSProtection {
   private cleanupInterval: ReturnType<typeof setInterval> | null = null
 
   constructor(options: DDoSProtectionOptions = {}) {
-    const ddosConfig = config.server?.security?.ddos || {}
+    const ddosConfig = getCurrentConfig().server?.security?.ddos || {}
 
     this.options = {
       enabled: options.enabled ?? ddosConfig.enabled ?? true,
-      maxRequestsPerSecond: options.maxRequestsPerSecond ?? ddosConfig.maxRequestsPerSecond ?? 10,
+      maxRequestsPerSecond: options.maxRequestsPerSecond ?? ddosConfig.maxRequestsPerSecond,
       maxRequestsPerMinute: options.maxRequestsPerMinute ?? ddosConfig.maxRequestsPerMinute ?? 100,
       maxRequestsPerHour: options.maxRequestsPerHour ?? ddosConfig.maxRequestsPerHour ?? 1000,
       burstLimit: options.burstLimit ?? ddosConfig.burstLimit ?? 20,
@@ -104,14 +106,21 @@ export default class DDoSProtection {
     this.cleanupInterval = setInterval(() => {
       const now = Date.now()
       for (const [key, info] of this.requestStore.entries()) {
-        // Remove expired entries
-        if (now - info.lastRequest > this.options.windowSize! * 2) {
-          this.requestStore.delete(key)
+        // Never evict an entry whose block is still active
+        if (info.blocked && info.blockExpires && now < info.blockExpires) {
+          continue
         }
         // Remove expired blocks
-        if (info.blocked && info.blockExpires && now > info.blockExpires) {
+        if (info.blocked && info.blockExpires && now >= info.blockExpires) {
           info.blocked = false
           info.blockExpires = undefined
+        }
+        // Remove idle expired entries (retain while hour window is still active if near limit)
+        if (now - info.lastRequest > this.options.windowSize! * 2 && now - info.hourWindowStart >= 3_600_000) {
+          this.requestStore.delete(key)
+        }
+        else if (now - info.lastRequest > this.options.windowSize! * 2 && info.hourCount < (this.options.maxRequestsPerHour ?? Infinity) / 2) {
+          this.requestStore.delete(key)
         }
       }
     }, this.options.windowSize! / 2) // Cleanup every half window
@@ -149,6 +158,8 @@ export default class DDoSProtection {
         count: 0,
         burstCount: 0,
         burstWindowStart: now,
+        hourCount: 0,
+        hourWindowStart: now,
         firstRequest: now,
         lastRequest: now,
         blocked: false,
@@ -178,12 +189,23 @@ export default class DDoSProtection {
       info.burstWindowStart = now
     }
 
+    // Reset 1-hour bucket if 1h has elapsed
+    if (now - info.hourWindowStart >= 3_600_000) {
+      info.hourCount = 0
+      info.hourWindowStart = now
+    }
+
     return info
   }
 
   private shouldBlock(info: RequestInfo, now: number): boolean {
     // Check if already blocked and block hasn't expired
     if (info.blocked && info.blockExpires && now < info.blockExpires) {
+      return true
+    }
+
+    // Check explicit per-second limit when configured
+    if (this.options.maxRequestsPerSecond !== undefined && info.burstCount >= this.options.maxRequestsPerSecond) {
       return true
     }
 
@@ -194,6 +216,11 @@ export default class DDoSProtection {
 
     // Check requests per window (minute)
     if (info.count >= this.options.maxRequestsPerMinute!) {
+      return true
+    }
+
+    // Check requests per hour
+    if (this.options.maxRequestsPerHour !== undefined && info.hourCount >= this.options.maxRequestsPerHour) {
       return true
     }
 
@@ -269,6 +296,7 @@ export default class DDoSProtection {
     // Increment request counts
     info.count++
     info.burstCount++
+    info.hourCount++
     info.lastRequest = now
 
     // Process request
@@ -282,10 +310,12 @@ export default class DDoSProtection {
     if (this.options.skipSuccessfulRequests && response.status < 400) {
       info.count = Math.max(0, info.count - 1)
       info.burstCount = Math.max(0, info.burstCount - 1)
+      info.hourCount = Math.max(0, info.hourCount - 1)
     }
     if (this.options.skipFailedRequests && response.status >= 400) {
       info.count = Math.max(0, info.count - 1)
       info.burstCount = Math.max(0, info.burstCount - 1)
+      info.hourCount = Math.max(0, info.hourCount - 1)
     }
 
     // Add rate limit headers

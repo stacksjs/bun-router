@@ -88,12 +88,18 @@ export class DatabaseSessionStore implements SessionStore<SessionData> {
   async all(): Promise<Record<string, SessionData>> {
     const records = await this.adapter.getAllSessions()
     const result: Record<string, SessionData> = {}
-    const maxAge = Date.now() - this.defaultTtl * 1000
+    const now = Date.now()
+    const maxAge = now - this.defaultTtl * 1000
 
     for (const record of records) {
       if (record.last_activity >= maxAge) {
         try {
-          result[record.id] = JSON.parse(record.payload)
+          const parsed = JSON.parse(record.payload) as SessionData & { __expiresAt?: number }
+          if (typeof parsed.__expiresAt === 'number' && now > parsed.__expiresAt) {
+            continue
+          }
+          delete parsed.__expiresAt
+          result[record.id] = parsed
         }
         catch { /* skip invalid data */ }
       }

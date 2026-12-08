@@ -1,8 +1,8 @@
 import type { CookieOptions, EnhancedRequest, NextFunction } from '../types'
-import type { SessionStore, SessionData } from '../types/core'
-import { config } from '../config'
+import type { SessionData, SessionStore } from '../types/core'
+import { getCurrentConfig } from '../config'
+import { generateSessionId, SessionManager } from '../session/index'
 import { MemorySessionStore } from '../session/memory-store'
-import { SessionManager, generateSessionId } from '../session/index'
 
 /**
  * Session middleware with pluggable store support.
@@ -20,15 +20,26 @@ import { SessionManager, generateSessionId } from '../session/index'
  */
 export default class Session {
   private store: SessionStore<SessionData>
+  private enabled?: boolean
 
-  constructor(options?: { store?: SessionStore<SessionData> }) {
+  constructor(options?: { store?: SessionStore<SessionData>, enabled?: boolean }) {
     this.store = options?.store || new MemorySessionStore()
+    this.enabled = options?.enabled
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
-    const sessionConfig = config.server?.security?.auth?.session
+    const sessionConfig = getCurrentConfig().server?.security?.auth?.session as (
+      NonNullable<NonNullable<NonNullable<ReturnType<typeof getCurrentConfig>['server']>['security']>['auth']>['session']
+      & { enabled?: boolean, cookie?: { domain?: string } }
+    ) | undefined
+
+    if (this.enabled === false || (this.enabled === undefined && sessionConfig?.enabled === false)) {
+      const response = await next()
+      return response || new Response('Not Found', { status: 404 })
+    }
 
     const cookieName = sessionConfig?.name || 'session'
+    const ttlSeconds = sessionConfig?.cookie?.maxAge
 
     // Get session ID from cookie or generate a new one
     const incomingSessionId = req.cookies?.get(cookieName) || ''
@@ -45,12 +56,20 @@ export default class Session {
       isNewSession = true
     }
 
-    // Create session manager and attach to request
-    const manager = new SessionManager(sessionId, sessionData, this.store)
+    // Create session manager (propagating configured TTL) and attach to request
+    const manager = new SessionManager(sessionId, sessionData, this.store, ttlSeconds)
     req.session = manager
 
     // Continue to next middleware/handler
     const response = await next()
+
+    const baseCookieOptions: CookieOptions = {
+      path: sessionConfig?.cookie?.path || '/',
+      httpOnly: sessionConfig?.cookie?.httpOnly !== false,
+      sameSite: sessionConfig?.cookie?.sameSite ?? 'lax',
+      ...(sessionConfig?.cookie?.secure ? { secure: true } : {}),
+      ...(sessionConfig?.cookie?.domain ? { domain: sessionConfig.cookie.domain } : {}),
+    }
 
     if (manager.isDestroyed) {
       if (!req._cookiesToDelete) {
@@ -58,7 +77,7 @@ export default class Session {
       }
       req._cookiesToDelete.push({
         name: cookieName,
-        options: { path: sessionConfig?.cookie?.path || '/' },
+        options: baseCookieOptions,
       })
       return response || new Response('Not Found', { status: 404 })
     }
@@ -71,6 +90,10 @@ export default class Session {
     if (shouldSave) {
       await manager.save()
     }
+    else if (sessionConfig?.rolling && !isNewSession) {
+      // Extend server-side store TTL on rolling read-only requests
+      await manager.touch()
+    }
 
     const shouldSetCookie = manager.isDirty
       || manager.id !== incomingSessionId
@@ -79,14 +102,8 @@ export default class Session {
 
     if (shouldSetCookie && (shouldSave || !isNewSession)) {
       const cookieOptions: CookieOptions = {
-        maxAge: sessionConfig?.cookie?.maxAge ?? 86400,
-        path: sessionConfig?.cookie?.path || '/',
-        httpOnly: sessionConfig?.cookie?.httpOnly !== false,
-        sameSite: sessionConfig?.cookie?.sameSite ?? 'lax',
-      }
-
-      if (sessionConfig?.cookie?.secure) {
-        cookieOptions.secure = true
+        ...baseCookieOptions,
+        maxAge: ttlSeconds ?? 86400,
       }
 
       if (!req._cookiesToSet) {

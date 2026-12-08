@@ -1,5 +1,6 @@
 import type { ActionHandler, ActionHandlerClass, RouteHandler } from './types'
-import { join, resolve, sep } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { resolve, sep } from 'node:path'
 import { decodeParam } from './utils/decode-param'
 
 // Re-export query preservation utilities
@@ -10,15 +11,29 @@ export * from './utils/query-preservation'
  * @param path The path to normalize
  */
 export function normalizePath(path: string): string {
-  // First replace double (or more) slashes with a single slash
-  let normalizedPath = path.replace(/\/+/g, '/')
+  // Zero-allocation fast path for already-normalized paths (most HTTP requests)
+  const len = path.length
+  if (len === 1 && path.charCodeAt(0) === 47) {
+    return path
+  }
+  if (
+    len > 1
+    && path.charCodeAt(0) === 47
+    && path.charCodeAt(len - 1) !== 47
+    && !path.includes('//')
+  ) {
+    return path
+  }
 
-  // Then ensure there's a leading slash and no trailing slash (unless it's just /)
-  if (!normalizedPath.startsWith('/')) {
+  // Replace double (or more) slashes with a single slash
+  let normalizedPath = path.includes('//') ? path.replace(/\/+/g, '/') : path
+
+  // Ensure there's a leading slash and no trailing slash (unless it's just /)
+  if (normalizedPath.charCodeAt(0) !== 47) {
     normalizedPath = `/${normalizedPath}`
   }
 
-  if (normalizedPath.length > 1 && normalizedPath.endsWith('/')) {
+  if (normalizedPath.length > 1 && normalizedPath.charCodeAt(normalizedPath.length - 1) === 47) {
     normalizedPath = normalizedPath.slice(0, -1)
   }
 
@@ -343,27 +358,50 @@ export async function resolveViewPath(
   }
 
   const baseDir = resolve(viewsPath)
-  const resolveContained = (candidate: string): string | null => {
+  let realBaseDir: string | null = null
+  const getRealBase = async (): Promise<string> => {
+    if (realBaseDir === null) {
+      try {
+        realBaseDir = await realpath(baseDir)
+      }
+      catch {
+        realBaseDir = baseDir
+      }
+    }
+    return realBaseDir
+  }
+
+  const resolveContained = async (candidate: string): Promise<string | null> => {
     const target = resolve(baseDir, candidate)
     if (target !== baseDir && !target.startsWith(baseDir + sep)) {
       return null
     }
-    return target
+    if (!(await fileExists(target))) {
+      return null
+    }
+    // Verify symlink targets stay inside viewsPath
+    try {
+      const realBase = await getRealBase()
+      const realTarget = await realpath(target)
+      if (realTarget !== realBase && !realTarget.startsWith(realBase + sep)) {
+        return null
+      }
+      return target
+    }
+    catch {
+      return null
+    }
   }
 
   // If viewName already contains an extension, try it directly
   if (extensions.some(ext => viewName.endsWith(ext))) {
-    const fullPath = resolveContained(viewName)
-    if (fullPath && await fileExists(fullPath)) {
-      return fullPath
-    }
-    return null
+    return await resolveContained(viewName)
   }
 
   // Try each extension
   for (const ext of extensions) {
-    const fullPath = resolveContained(`${viewName}${ext}`)
-    if (fullPath && await fileExists(fullPath)) {
+    const fullPath = await resolveContained(`${viewName}${ext}`)
+    if (fullPath) {
       return fullPath
     }
   }
@@ -372,28 +410,45 @@ export async function resolveViewPath(
 }
 
 /**
- * Basic HTML template processing - escapes {{ varName }} by default (use {{{ raw }}} for unescaped HTML)
+ * Basic HTML template processing - escapes {{ varName }} by default (use {{{ raw }}} for unescaped HTML).
+ * Uses single-pass interpolation and opaque placeholders so user data containing `{{...}}`
+ * or `$&` can never trigger second-pass template injection or replacement-pattern corruption.
  * @param template The HTML template string
  * @param data The data to inject into the template
  */
 export function processHtmlTemplate(template: string, data: Record<string, unknown>): string {
-  // Process blocks BEFORE variable interpolation so loop/conditional markers aren't touched
+  // Collect rendered loop segments behind unique sentinel tokens so top-level
+  // variable interpolation cannot re-evaluate `{{...}}` emitted from user data
+  const protectedOutputs: string[] = []
+  const sentinelPrefix = `\u0000__BR_TPL_${Math.random().toString(36).slice(2)}_`
+  const protect = (rendered: string): string => {
+    const idx = protectedOutputs.length
+    protectedOutputs.push(rendered)
+    return `${sentinelPrefix}${idx}__\u0000`
+  }
+
+  // Process conditionals and loops first
   let result = processConditionals(template, data)
-  result = processLoops(result, data)
+  result = processLoops(result, data, protect)
 
-  // Process unescaped triple-brace variables {{{ raw }}}
-  result = result.replace(/\{\{\{([^}]+)\}\}\}/g, (match, key) => {
-    const trimmedKey = key.trim()
-    const value = getNestedValue(data, trimmedKey)
-    return value !== undefined ? String(value) : match
-  })
-
-  // Process HTML-escaped general variables {{ varName }}
-  result = result.replace(/\{\{([^#/{][^}]*)\}\}/g, (match, key) => {
-    const trimmedKey = key.trim()
-    const value = getNestedValue(data, trimmedKey)
+  // Single-pass variable interpolation: matches {{{ raw }}} OR {{ escaped }} in one scan
+  // so raw output containing `{{...}}` is NEVER re-scanned by the escaped pass!
+  result = result.replace(/\{\{\{([^}]+)\}\}\}|\{\{([^#/{][^}]*)\}\}/g, (match, rawKey, escKey) => {
+    if (rawKey !== undefined) {
+      const value = getNestedValue(data, rawKey.trim())
+      return value !== undefined ? String(value) : match
+    }
+    const value = getNestedValue(data, escKey.trim())
     return value !== undefined ? escapeHtml(String(value)) : match
   })
+
+  // Restore protected loop outputs using a callback replacer (immune to `$&` / `$1` sequences)
+  if (protectedOutputs.length > 0) {
+    const escapedPrefix = sentinelPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    result = result.replace(new RegExp(`${escapedPrefix}(\\d+)__\u0000`, 'g'), (_m, idxStr) => {
+      return protectedOutputs[Number(idxStr)] ?? ''
+    })
+  }
 
   return result
 }
@@ -415,9 +470,14 @@ function processConditionals(template: string, data: Record<string, unknown>): s
 }
 
 /**
- * Process loop statements in templates
+ * Process loop statements in templates using single-pass replacement (immune to
+ * second-pass injection and `$&` substitution artifacts)
  */
-function processLoops(template: string, data: Record<string, unknown>): string {
+function processLoops(
+  template: string,
+  data: Record<string, unknown>,
+  protect: (rendered: string) => string,
+): string {
   // Match {{#each items}} content {{/each}}
   return template.replace(
     /\{\{#each ([^}]+)\}\}([\s\S]*?)\{\{\/each\}\}/g,
@@ -426,19 +486,28 @@ function processLoops(template: string, data: Record<string, unknown>): string {
       if (!Array.isArray(array))
         return ''
 
-      return array.map((item, index) => {
-        // Replace {{@index}}, {{{this}}}, {{this}}, and {{this.nested.prop}}
-        return content
-          .replace(/\{\{@index\}\}/g, String(index))
-          .replace(/\{\{\{this\}\}\}/g, String(item))
-          .replace(/\{\{this\}\}/g, escapeHtml(String(item)))
-          .replace(/\{\{this\.([^}]+)\}\}/g, (_matchStr: string, prop: string) => {
-            if (!item || typeof item !== 'object')
-              return ''
-            const value = getNestedValue(item as Record<string, unknown>, prop.trim())
-            return value !== undefined ? escapeHtml(String(value)) : ''
-          })
+      const rendered = array.map((item, index) => {
+        return content.replace(
+          /\{\{\{this\}\}\}|\{\{@index\}\}|\{\{this\}\}|\{\{this\.([^}]+)\}\}/g,
+          (token: string, prop?: string) => {
+            if (token === '{{@index}}')
+              return String(index)
+            if (token === '{{{this}}}')
+              return String(item)
+            if (token === '{{this}}')
+              return escapeHtml(String(item))
+            if (prop !== undefined) {
+              if (!item || typeof item !== 'object')
+                return ''
+              const value = getNestedValue(item as Record<string, unknown>, prop.trim())
+              return value !== undefined ? escapeHtml(String(value)) : ''
+            }
+            return token
+          },
+        )
       }).join('')
+
+      return protect(rendered)
     },
   )
 }
@@ -449,13 +518,25 @@ function processLoops(template: string, data: Record<string, unknown>): string {
  * @param path The path to the value (e.g., 'user.profile.name')
  */
 function getNestedValue(obj: Record<string, unknown>, path: string): unknown {
-  return path.split('.').reduce<unknown>((prev, curr) => {
+  if (!path.includes('.')) {
+    if (path === '__proto__' || path === 'constructor' || path === 'prototype') {
+      return undefined
+    }
+    return Object.hasOwn(obj, path) ? obj[path] : undefined
+  }
+  const parts = path.split('.')
+  let current: unknown = obj
+  for (let i = 0; i < parts.length; i++) {
+    const curr = parts[i]
     if (curr === '__proto__' || curr === 'constructor' || curr === 'prototype') {
       return undefined
     }
-    if (prev && typeof prev === 'object' && Object.hasOwn(prev, curr)) {
-      return (prev as Record<string, unknown>)[curr]
+    if (current && typeof current === 'object' && Object.hasOwn(current, curr)) {
+      current = (current as Record<string, unknown>)[curr]
     }
-    return undefined
-  }, obj)
+    else {
+      return undefined
+    }
+  }
+  return current
 }
