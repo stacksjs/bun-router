@@ -183,11 +183,17 @@ export class CollectionImpl<T> implements Collection<T> {
   }
 
   take(count: number): Collection<T> {
-    return new CollectionImpl(this.items.slice(0, count), false)
+    if (!Number.isFinite(count) || count <= 0) {
+      return new CollectionImpl([], false)
+    }
+    return new CollectionImpl(this.items.slice(0, Math.trunc(count)), false)
   }
 
   skip(count: number): Collection<T> {
-    return new CollectionImpl(this.items.slice(count), false)
+    if (!Number.isFinite(count) || count <= 0) {
+      return new CollectionImpl([...this.items], false)
+    }
+    return new CollectionImpl(this.items.slice(Math.trunc(count)), false)
   }
 
   reverse(): Collection<T> {
@@ -195,7 +201,7 @@ export class CollectionImpl<T> implements Collection<T> {
   }
 
   sum(key?: keyof T): number {
-    if (key) {
+    if (key !== undefined) {
       return this.items.reduce((acc, item) => acc + (Number(item[key]) || 0), 0)
     }
     return this.items.reduce((acc, item) => acc + (Number(item) || 0), 0)
@@ -210,7 +216,7 @@ export class CollectionImpl<T> implements Collection<T> {
   min(key?: keyof T): T | undefined {
     if (this.items.length === 0)
       return undefined
-    if (key) {
+    if (key !== undefined) {
       return this.items.reduce((min, item) =>
         item[key] < min[key] ? item : min,
       )
@@ -221,7 +227,7 @@ export class CollectionImpl<T> implements Collection<T> {
   max(key?: keyof T): T | undefined {
     if (this.items.length === 0)
       return undefined
-    if (key) {
+    if (key !== undefined) {
       return this.items.reduce((max, item) =>
         item[key] > max[key] ? item : max,
       )
@@ -240,9 +246,11 @@ export class CollectionImpl<T> implements Collection<T> {
 export function createSafeData<T extends Record<string, unknown>>(data: T): SafeData<T> {
   return {
     only: <K extends keyof T>(keys: K[]): Pick<T, K> => {
-      const result = {} as Pick<T, K>
+      const result = Object.create(null) as Pick<T, K>
       for (const key of keys) {
-        if (key in data) {
+        if (typeof key === 'string' && UNSAFE_INPUT_KEYS.has(key))
+          continue
+        if (Object.hasOwn(data, key)) {
           result[key] = data[key]
         }
       }
@@ -250,7 +258,7 @@ export function createSafeData<T extends Record<string, unknown>>(data: T): Safe
     },
 
     except: <K extends keyof T>(keys: K[]): Omit<T, K> => {
-      const result = { ...data }
+      const result = Object.assign(Object.create(null), data) as Record<PropertyKey, unknown>
       for (const key of keys) {
         delete result[key]
       }
@@ -259,14 +267,23 @@ export function createSafeData<T extends Record<string, unknown>>(data: T): Safe
 
     // eslint-disable-next-line pickier/no-unused-vars
     merge: <U extends Record<string, unknown>>(mergeData: U): T & U => {
-      return { ...data, ...mergeData }
+      const result = Object.assign(Object.create(null), data) as Record<string, unknown>
+      for (const [k, v] of Object.entries(mergeData)) {
+        if (!UNSAFE_INPUT_KEYS.has(k)) {
+          result[k] = v
+        }
+      }
+      return result as T & U
     },
 
     all: (): T => ({ ...data }),
 
-    has: (key: keyof T): boolean => key in data,
+    has: (key: keyof T): boolean => !(typeof key === 'string' && UNSAFE_INPUT_KEYS.has(key)) && Object.hasOwn(data, key),
 
-    get: <K extends keyof T>(key: K): T[K] => data[key],
+    get: <K extends keyof T>(key: K): T[K] =>
+      (typeof key === 'string' && UNSAFE_INPUT_KEYS.has(key)) || !Object.hasOwn(data, key)
+        ? (undefined as T[K])
+        : data[key],
   }
 }
 
@@ -353,7 +370,10 @@ export interface EnhancedRequestMethods {
   /**
    * Get old input (for form repopulation)
    */
-  old: <T = unknown>(key: string, defaultValue?: T) => T
+  old: {
+    <T = InputValue>(key: string): T
+    <T>(key: string, defaultValue: T): T
+  }
 
   /**
    * Flash input to session for form repopulation
@@ -379,7 +399,10 @@ export interface EnhancedRequestMethods {
    * Get input value from any source (query, body, params)
    * Laravel-style request.get()
    */
-  get: <T = unknown>(key: string, defaultValue?: T) => T
+  get: {
+    <T = InputValue>(key: string): T
+    <T>(key: string, defaultValue: T): T
+  }
 
   /**
    * Get all input data
@@ -424,7 +447,10 @@ export interface EnhancedRequestMethods {
   /**
    * Get input value or fail
    */
-  input: <T = unknown>(key: string, defaultValue?: T) => T
+  input: {
+    <T = InputValue>(key: string): T
+    <T>(key: string, defaultValue: T): T
+  }
 }
 
 // ============================================================================
@@ -434,53 +460,127 @@ export interface EnhancedRequestMethods {
 type InternalEnhancedRequest = EnhancedRequest & EnhancedRequestMethods & {
   _validatedData?: ValidatedData
   _oldInput?: RequestInput
+  _mergedInput?: RequestInput
   _cachedInput?: RequestInput | null
+  _cachedQuery?: unknown
   _cachedJsonBody?: unknown
   _cachedFormBody?: unknown
+  _cachedParams?: unknown
+  _cachedValidated?: unknown
+  _cachedMerged?: unknown
+}
+
+function projectValidatedPath(
+  source: unknown,
+  target: Record<string, unknown> | unknown[],
+  segments: string[],
+  index: number,
+): void {
+  if (index >= segments.length || source === null || source === undefined || typeof source !== 'object')
+    return
+
+  const segment = segments[index]!
+  if (UNSAFE_INPUT_KEYS.has(segment))
+    return
+
+  const isLast = index === segments.length - 1
+
+  if (segment === '*') {
+    if (Array.isArray(source)) {
+      const arrTarget = Array.isArray(target) ? target : []
+      for (let i = 0; i < source.length; i++) {
+        const item = source[i]
+        if (isLast) {
+          arrTarget[i] = item
+        }
+        else if (item !== null && typeof item === 'object') {
+          const nextIsWildcard = segments[index + 1] === '*' && Array.isArray(item)
+          if (arrTarget[i] === undefined || typeof arrTarget[i] !== 'object' || arrTarget[i] === null) {
+            arrTarget[i] = nextIsWildcard ? [] : Object.create(null)
+          }
+          projectValidatedPath(item, arrTarget[i] as Record<string, unknown> | unknown[], segments, index + 1)
+        }
+      }
+    }
+    else {
+      const objTarget = target as Record<string, unknown>
+      for (const [k, item] of Object.entries(source as Record<string, unknown>)) {
+        if (UNSAFE_INPUT_KEYS.has(k))
+          continue
+        if (isLast) {
+          objTarget[k] = item
+        }
+        else if (item !== null && typeof item === 'object') {
+          const nextIsWildcard = segments[index + 1] === '*' && Array.isArray(item)
+          if (objTarget[k] === undefined || typeof objTarget[k] !== 'object' || objTarget[k] === null) {
+            objTarget[k] = nextIsWildcard ? [] : Object.create(null)
+          }
+          projectValidatedPath(item, objTarget[k] as Record<string, unknown> | unknown[], segments, index + 1)
+        }
+      }
+    }
+    return
+  }
+
+  if (!Object.hasOwn(source, segment))
+    return
+
+  const value = (source as Record<string, unknown>)[segment]
+  const objTarget = target as Record<string, unknown>
+
+  if (isLast) {
+    objTarget[segment] = value
+    return
+  }
+
+  if (value === null || value === undefined || typeof value !== 'object')
+    return
+
+  const nextIsArray = segments[index + 1] === '*' && Array.isArray(value)
+  if (objTarget[segment] === undefined || typeof objTarget[segment] !== 'object' || objTarget[segment] === null) {
+    objTarget[segment] = nextIsArray ? [] : Object.create(null)
+  }
+  projectValidatedPath(value, objTarget[segment] as Record<string, unknown> | unknown[], segments, index + 1)
 }
 
 function getMergedRequestInput(req: InternalEnhancedRequest): RequestInput {
   if (
     req._cachedInput
+    && req._cachedQuery === req.query
     && req._cachedJsonBody === req.jsonBody
     && req._cachedFormBody === req.formBody
+    && req._cachedParams === req.params
+    && req._cachedValidated === req.validated
+    && req._cachedMerged === req._mergedInput
   ) {
     return req._cachedInput
   }
 
   const input = Object.create(null) as RequestInput
 
-  if (req.query) {
-    for (const [key, value] of Object.entries(req.query)) {
+  const copySource = (src: unknown): void => {
+    if (!src || typeof src !== 'object' || Array.isArray(src))
+      return
+    for (const [key, value] of Object.entries(src as Record<string, unknown>)) {
       if (!UNSAFE_INPUT_KEYS.has(key))
         input[key] = value as InputValue
     }
   }
 
-  if (req.jsonBody && typeof req.jsonBody === 'object' && !Array.isArray(req.jsonBody)) {
-    for (const [key, value] of Object.entries(req.jsonBody as Record<string, unknown>)) {
-      if (!UNSAFE_INPUT_KEYS.has(key))
-        input[key] = value as InputValue
-    }
-  }
-
-  if (req.formBody && typeof req.formBody === 'object') {
-    for (const [key, value] of Object.entries(req.formBody)) {
-      if (!UNSAFE_INPUT_KEYS.has(key))
-        input[key] = value as InputValue
-    }
-  }
-
-  if (req.params) {
-    for (const [key, value] of Object.entries(req.params)) {
-      if (!UNSAFE_INPUT_KEYS.has(key))
-        input[key] = value
-    }
-  }
+  copySource(req.query)
+  copySource(req.jsonBody)
+  copySource(req.formBody)
+  copySource(req.params)
+  copySource(req.validated)
+  copySource(req._mergedInput)
 
   req._cachedInput = input
+  req._cachedQuery = req.query
   req._cachedJsonBody = req.jsonBody
   req._cachedFormBody = req.formBody
+  req._cachedParams = req.params
+  req._cachedValidated = req.validated
+  req._cachedMerged = req._mergedInput
   return input
 }
 
@@ -503,11 +603,17 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
       throw error
     }
 
-    const validated: Record<string, unknown> = {}
+    const validated = Object.create(null) as Record<string, unknown>
     for (const ruleKey of Object.keys(rules)) {
-      const topKey = ruleKey.split('.')[0]!
-      if (!UNSAFE_INPUT_KEYS.has(topKey) && Object.hasOwn(input, topKey)) {
-        validated[topKey] = input[topKey]
+      const segments = ruleKey.split('.')
+      if (segments.length === 1) {
+        const topKey = segments[0]!
+        if (!UNSAFE_INPUT_KEYS.has(topKey) && Object.hasOwn(input, topKey)) {
+          validated[topKey] = input[topKey]
+        }
+      }
+      else {
+        projectValidatedPath(input, validated, segments, 0)
       }
     }
 
@@ -561,10 +667,14 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
 
   date(this: InternalEnhancedRequest, key: string, _format?: string): Date | null {
     const input = getMergedRequestInput(this)
-    const value = input[key]
-    if (!value)
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
+    if (value === undefined || value === null || value === '')
       return null
-    const date = new Date(String(value))
+    const date = typeof value === 'number'
+      ? new Date(value)
+      : value instanceof Date
+        ? new Date(value.getTime())
+        : new Date(String(value))
     return Number.isNaN(date.getTime()) ? null : date
   },
 
@@ -574,17 +684,39 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
     enumType: T,
   ): T[keyof T] | null {
     const input = getMergedRequestInput(this)
-    const value = input[key]
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
     if (value === undefined || value === null)
       return null
-    const enumValues = Object.values(enumType)
-    if (enumValues.includes(value as T[keyof T])) {
+
+    // Exclude TypeScript numeric enum reverse-mapping entries (`enumType[0] === 'Active'`)
+    const validEntries = Object.entries(enumType).filter(([k, v]) => {
+      if (typeof v === 'string' && typeof enumType[v] === 'number' && String(enumType[v]) === k) {
+        return false
+      }
+      return true
+    })
+
+    const validValues = validEntries.map(([, v]) => v)
+    if (validValues.includes(value as T[keyof T])) {
       return value as T[keyof T]
     }
-    const stringValue = String(value)
-    if (Object.hasOwn(enumType, stringValue)) {
-      return enumType[stringValue as keyof T]
+
+    if (typeof value === 'string') {
+      // Match numeric string against numeric enum values (e.g. '0' -> 0)
+      if (/^[+-]?\d+$/.test(value.trim())) {
+        const asNum = Number(value.trim())
+        if (validValues.includes(asNum as T[keyof T])) {
+          return asNum as T[keyof T]
+        }
+      }
+      // Match member name against non-reverse keys (e.g. 'Active' -> 0)
+      for (const [k, v] of validEntries) {
+        if (k === value) {
+          return v as T[keyof T]
+        }
+      }
     }
+
     return null
   },
 
@@ -609,54 +741,94 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
 
   integer(this: InternalEnhancedRequest, key: string, defaultValue: number = 0): number {
     const input = getMergedRequestInput(this)
-    const value = input[key]
-    const parsed = Number.parseInt(String(value), 10)
-    return Number.isNaN(parsed) ? defaultValue : parsed
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
+    if (typeof value === 'number') {
+      return Number.isSafeInteger(value) ? value : defaultValue
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (/^[+-]?\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed)
+        if (Number.isSafeInteger(parsed))
+          return parsed
+      }
+    }
+    return defaultValue
   },
 
   float(this: InternalEnhancedRequest, key: string, defaultValue: number = 0): number {
     const input = getMergedRequestInput(this)
-    const value = input[key]
-    const parsed = Number.parseFloat(String(value))
-    return Number.isNaN(parsed) ? defaultValue : parsed
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
+    if (typeof value === 'number') {
+      return Number.isFinite(value) ? value : defaultValue
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+        const parsed = Number(trimmed)
+        if (Number.isFinite(parsed))
+          return parsed
+      }
+    }
+    return defaultValue
   },
 
   boolean(this: InternalEnhancedRequest, key: string, defaultValue: boolean = false): boolean {
     const input = getMergedRequestInput(this)
-    const value = input[key]
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
     if (value === undefined || value === null)
       return defaultValue
     if (typeof value === 'boolean')
       return value
-    if (value === 'true' || value === '1' || value === 1)
+    if (value === 1)
       return true
-    if (value === 'false' || value === '0' || value === 0)
+    if (value === 0)
       return false
+    if (typeof value === 'string') {
+      const lower = value.trim().toLowerCase()
+      if (lower === 'true' || lower === '1' || lower === 'yes' || lower === 'on')
+        return true
+      if (lower === 'false' || lower === '0' || lower === 'no' || lower === 'off')
+        return false
+    }
     return defaultValue
   },
 
   isValue(this: InternalEnhancedRequest, key: string, value: unknown): boolean {
-    return getMergedRequestInput(this)[key] === value
+    const input = getMergedRequestInput(this)
+    return Object.hasOwn(input, key) && input[key] === value
   },
 
   old<T = unknown>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
-    const oldInput = this._oldInput || {}
-    return (oldInput[key] as T) ?? (defaultValue as T)
+    if (UNSAFE_INPUT_KEYS.has(key))
+      return defaultValue as T
+    const oldInput = this._oldInput ?? ((this.session as any)?._flash_input as RequestInput | undefined)
+    if (oldInput && Object.hasOwn(oldInput, key)) {
+      return (oldInput[key] as T) ?? (defaultValue as T)
+    }
+    return defaultValue as T
   },
 
   flashInput(this: InternalEnhancedRequest, keys?: string[]): void {
     const input = getMergedRequestInput(this)
+    const flashed = Object.create(null) as RequestInput
     if (keys) {
-      const filtered: RequestInput = {}
       for (const key of keys) {
-        if (Object.hasOwn(input, key)) {
-          filtered[key] = input[key]
+        if (!UNSAFE_INPUT_KEYS.has(key) && Object.hasOwn(input, key)) {
+          flashed[key] = input[key]
         }
       }
-      this._oldInput = filtered
     }
     else {
-      this._oldInput = { ...input }
+      for (const [key, value] of Object.entries(input)) {
+        if (!UNSAFE_INPUT_KEYS.has(key)) {
+          flashed[key] = value
+        }
+      }
+    }
+    this._oldInput = flashed
+    if (this.session && typeof this.session === 'object') {
+      Reflect.set(this.session, '_flash_input', { ...flashed })
     }
   },
 
@@ -666,18 +838,22 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
 
   flashInputExcept(this: InternalEnhancedRequest, keys: string[]): void {
     const input = getMergedRequestInput(this)
-    const filtered: RequestInput = {}
+    const excluded = new Set(keys)
+    const filtered = Object.create(null) as RequestInput
     for (const [key, value] of Object.entries(input)) {
-      if (!keys.includes(key)) {
+      if (!UNSAFE_INPUT_KEYS.has(key) && !excluded.has(key)) {
         filtered[key] = value
       }
     }
     this._oldInput = filtered
+    if (this.session && typeof this.session === 'object') {
+      Reflect.set(this.session, '_flash_input', { ...filtered })
+    }
   },
 
   array<T = unknown>(this: InternalEnhancedRequest, key: string): T[] {
     const input = getMergedRequestInput(this)
-    const value = input[key]
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
     if (Array.isArray(value)) {
       return value as T[]
     }
@@ -686,12 +862,12 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
 
   get<T = unknown>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
     const input = getMergedRequestInput(this)
-    const value = input[key]
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
     return (value !== undefined ? value : defaultValue) as T
   },
 
   all(this: InternalEnhancedRequest): RequestInput {
-    return getMergedRequestInput(this)
+    return { ...getMergedRequestInput(this) }
   },
 
   only<T extends Record<string, unknown> = Record<string, unknown>>(this: InternalEnhancedRequest, keys: string[]): T {
@@ -751,22 +927,19 @@ const SHARED_ENHANCED_METHODS: EnhancedRequestMethods = {
   },
 
   merge(this: InternalEnhancedRequest, data: Record<string, unknown>): void {
-    const safeData: Record<string, unknown> = {}
+    if (!this._mergedInput) {
+      this._mergedInput = Object.create(null) as RequestInput
+    }
     for (const [k, v] of Object.entries(data)) {
-      if (!UNSAFE_INPUT_KEYS.has(k))
-        safeData[k] = v
-    }
-    if (this.jsonBody && typeof this.jsonBody === 'object' && !Array.isArray(this.jsonBody)) {
-      Object.assign(this.jsonBody, safeData)
-    }
-    else {
-      (this as any).jsonBody = safeData
+      if (!UNSAFE_INPUT_KEYS.has(k)) {
+        this._mergedInput[k] = v as InputValue
+      }
     }
     this._cachedInput = null
   },
 
-  input<T = unknown>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
-    return this.get(key, defaultValue)
+  input<T = InputValue>(this: InternalEnhancedRequest, key: string, defaultValue?: T): T {
+    return (defaultValue !== undefined ? this.get(key, defaultValue) : this.get(key)) as T
   },
 }
 

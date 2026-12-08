@@ -2128,7 +2128,7 @@ export interface RequestMacroMethods {
   basicAuth: () => { username: string, password: string } | null
 
   /** Raw unparsed request body as a string (cached). Needed for webhook signature verification (Stripe/GitHub/Slack), where a re-serialized jsonBody won't match the HMAC. */
-  rawBody: () => Promise<string>
+  rawBody: (maxBytes?: number) => Promise<string>
 
   // Headers
   hasHeader: (name: string) => boolean

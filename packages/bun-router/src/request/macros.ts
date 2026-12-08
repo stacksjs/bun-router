@@ -9,8 +9,47 @@ import type { EnhancedRequest } from '../types'
 import type { ClientAddressOptions } from './client-address'
 import { clientAddress, clientAddressChain, isTrustedProxyPeer } from './client-address'
 import { parseBearerToken } from './bearer'
+import { readBoundedText } from './bounded-body'
+import { Validator } from '../validation/validator'
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/**
+ * Linear-time glob matcher supporting `*` (any sequence) and `?` (single char).
+ * Zero regex compilation and immune to catastrophic backtracking (ReDoS).
+ */
+export function matchGlob(pattern: string, input: string): boolean {
+  let p = 0
+  let s = 0
+  let starIdx = -1
+  let matchIdx = 0
+
+  while (s < input.length) {
+    if (p < pattern.length && (pattern[p] === '?' || pattern[p] === input[s])) {
+      p++
+      s++
+    }
+    else if (p < pattern.length && pattern[p] === '*') {
+      starIdx = p
+      matchIdx = s
+      p++
+    }
+    else if (starIdx !== -1) {
+      p = starIdx + 1
+      matchIdx++
+      s = matchIdx
+    }
+    else {
+      return false
+    }
+  }
+
+  while (p < pattern.length && pattern[p] === '*') {
+    p++
+  }
+
+  return p === pattern.length
+}
 
 function acceptAllowsMediaType(acceptHeader: string, exactTypes: string[], subTypeToken: string): boolean {
   if (!acceptHeader)
@@ -20,7 +59,7 @@ function acceptAllowsMediaType(acceptHeader: string, exactTypes: string[], subTy
     const media = (segments[0] ?? '').toLowerCase()
     if (!media)
       continue
-    const matches = exactTypes.includes(media) || media.includes(`+${subTypeToken}`) || media.endsWith(`/${subTypeToken}`)
+    const matches = exactTypes.includes(media) || media.endsWith(`+${subTypeToken}`) || media.endsWith(`/${subTypeToken}`)
     if (!matches)
       continue
     let q = 1
@@ -52,7 +91,6 @@ export interface RequestMacro {
 // Hoisted hot-path helpers — compiled once instead of per call
 const MOBILE_REGEX = /Mobile|Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i
 const BOT_REGEX = /bot|crawler|spider|crawling/i
-const GLOB_PATTERN_CACHE = new Map<string, RegExp>()
 
 /** Parsed-state cache slots attached to a request on first use. */
 interface RequestParseCache {
@@ -71,12 +109,30 @@ export function getParsedURL(req: EnhancedRequest): URL {
 
 function extractFastPathname(rawUrl: string): string {
   const schemeEnd = rawUrl.indexOf('://')
-  const pathStart = schemeEnd === -1 ? 0 : rawUrl.indexOf('/', schemeEnd + 3)
-  if (pathStart === -1)
-    return '/'
+  const authorityStart = schemeEnd === -1 ? 0 : schemeEnd + 3
+  let pathStart = -1
+  let end = rawUrl.length
+
+  if (schemeEnd === -1) {
+    pathStart = 0
+  }
+  else {
+    for (let i = authorityStart; i < rawUrl.length; i++) {
+      const ch = rawUrl.charCodeAt(i)
+      if (ch === 47) { // '/'
+        pathStart = i
+        break
+      }
+      if (ch === 63 || ch === 35) { // '?' or '#' before any '/'
+        return '/'
+      }
+    }
+    if (pathStart === -1)
+      return '/'
+  }
+
   const qIdx = rawUrl.indexOf('?', pathStart)
   const hIdx = rawUrl.indexOf('#', pathStart)
-  let end = rawUrl.length
   if (qIdx !== -1 && qIdx < end)
     end = qIdx
   if (hIdx !== -1 && hIdx < end)
@@ -239,8 +295,8 @@ export class RequestWithMacros {
       return request
     }
 
-    if (base[MACRO_PROTO]) {
-      // Request was already enhanced. Current generation: nothing to do.
+    if (Object.hasOwn(base, MACRO_PROTO)) {
+      // Request was already enhanced directly with a macro prototype. Current generation: nothing to do.
       if (macroProtoCache.get(base[MACRO_BASE] as object) === base) {
         return request
       }
@@ -426,43 +482,9 @@ export const BuiltInRequestMacros = {
   async rawBody(this: EnhancedRequest, maxBytes: number = 10 * 1024 * 1024): Promise<string> {
     if (typeof this._rawBody === 'string')
       return this._rawBody
-    try {
-      const cloned = this.clone()
-      if (!cloned.body) {
-        this._rawBody = ''
-        return ''
-      }
-      const reader = cloned.body.getReader()
-      const chunks: Uint8Array[] = []
-      let total = 0
-      try {
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done)
-            break
-          if (value) {
-            total += value.byteLength
-            if (total > maxBytes) {
-              void reader.cancel().catch(() => {})
-              throw new Error(`Request body exceeds maximum size of ${maxBytes} bytes`)
-            }
-            chunks.push(value)
-          }
-        }
-      }
-      finally {
-        reader.releaseLock()
-      }
-      const merged = Buffer.concat(chunks, total)
-      const text = merged.toString('utf8')
-      this._rawBody = text
-      return text
-    }
-    catch (err) {
-      if (err instanceof Error && err.message.includes('exceeds maximum size'))
-        throw err
-      return ''
-    }
+    const text = await readBoundedText(this, maxBytes, true)
+    this._rawBody = text
+    return text
   },
 
   /**
@@ -508,9 +530,10 @@ export const BuiltInRequestMacros = {
    * Get all headers as object
    */
   allHeaders(this: EnhancedRequest): Record<string, string> {
-    const headers: Record<string, string> = {}
+    const headers = Object.create(null) as Record<string, string>
     this.headers.forEach((value, key) => {
-      headers[key] = value
+      if (!UNSAFE_KEYS.has(key))
+        headers[key] = value
     })
     return headers
   },
@@ -682,7 +705,7 @@ export const BuiltInRequestMacros = {
    * Get file from upload
    */
   file(this: EnhancedRequest, name: string): any {
-    return this.files?.find(f => f.fieldName === name)
+    return this.files?.find(f => f.fieldName === name) ?? null
   },
 
   /**
@@ -721,21 +744,7 @@ export const BuiltInRequestMacros = {
   is(this: EnhancedRequest, pattern: string): boolean {
     const cached = (this as EnhancedRequest & RequestParseCache)._parsedURL
     const path = cached ? cached.pathname : extractFastPathname(this.url)
-
-    // Compiled glob patterns are memoized — escape regex metacharacters before translating * and ?
-    let regex = GLOB_PATTERN_CACHE.get(pattern)
-    if (!regex) {
-      const regexPattern = pattern
-        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*/g, '.*')
-        .replace(/\?/g, '.')
-      regex = new RegExp(`^${regexPattern}$`)
-      if (GLOB_PATTERN_CACHE.size >= 1000) {
-        GLOB_PATTERN_CACHE.clear()
-      }
-      GLOB_PATTERN_CACHE.set(pattern, regex)
-    }
-    return regex.test(path)
+    return matchGlob(pattern, path)
   },
 
   /**
@@ -776,16 +785,26 @@ export const BuiltInRequestMacros = {
    */
   merge(this: EnhancedRequest, data: Record<string, any>): void {
     if (!this.validated) {
-      this.validated = {}
+      this.validated = Object.create(null)
     }
-    Object.assign(this.validated, data)
+    for (const [k, v] of Object.entries(data)) {
+      if (!UNSAFE_KEYS.has(k)) {
+        this.validated![k] = v
+      }
+    }
   },
 
   /**
    * Replace request data
    */
   replace(this: EnhancedRequest, data: Record<string, any>): void {
-    this.validated = { ...data }
+    const clean = Object.create(null) as Record<string, any>
+    for (const [k, v] of Object.entries(data)) {
+      if (!UNSAFE_KEYS.has(k)) {
+        clean[k] = v
+      }
+    }
+    this.validated = clean
   },
 
   /**
@@ -810,8 +829,11 @@ export const BuiltInRequestMacros = {
    * Get request content length
    */
   contentLength(this: EnhancedRequest): number {
-    const length = this.headers.get('content-length')
-    return length ? Number.parseInt(length, 10) : 0
+    const length = this.headers.get('content-length')?.trim()
+    if (!length || !/^\d+$/.test(length))
+      return 0
+    const parsed = Number(length)
+    return Number.isSafeInteger(parsed) ? parsed : 0
   },
 
   /**
@@ -822,11 +844,22 @@ export const BuiltInRequestMacros = {
   },
 
   /**
-   * Check if request content type matches
+   * Check if request content type matches (case-insensitive against media essence, ignoring parameters)
    */
   isContentType(this: EnhancedRequest, type: string): boolean {
     const contentType = this.contentType()
-    return contentType ? contentType.includes(type) : false
+    if (!contentType || !type)
+      return false
+    const essence = contentType.split(';')[0]!.trim().toLowerCase()
+    const target = type.split(';')[0]!.trim().toLowerCase()
+    if (!target)
+      return false
+    if (essence === target)
+      return true
+    if (!target.includes('/')) {
+      return essence.endsWith(`/${target}`) || essence.endsWith(`+${target}`)
+    }
+    return false
   },
 }
 
@@ -844,14 +877,14 @@ export function registerBuiltInRequestMacros(): void {
  */
 export const RequestMacroFactory = {
   /**
-   * Create input validation macro
+   * Create input validation macro backed by the real Validator
    */
-  validateInput: (_rules: Record<string, string>) => {
-    // eslint-disable-next-line pickier/no-unused-vars
-    return function (this: EnhancedRequest): boolean {
-      // This would integrate with the validation system
-      // For now, return true as placeholder
-      return true
+  validateInput: (rules: Record<string, string>) => {
+    const validator = new Validator()
+    return async function (this: EnhancedRequest): Promise<boolean> {
+      const data = typeof this.all === 'function' ? this.all() : {}
+      const errors = await validator.validate(data as Record<string, unknown>, rules)
+      return Object.keys(errors).length === 0
     }
   },
 

@@ -20,16 +20,27 @@ export class BodyTooLargeError extends Error {
 const utf8Decoder = new TextDecoder('utf-8')
 const utf8Encoder = new TextEncoder()
 
+function assertValidMaxBytes(maxBytes: number): void {
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+    throw new RangeError(`maxBytes must be a finite non-negative number, got ${maxBytes}`)
+  }
+}
+
 /**
  * Read raw bytes from a Request (cloned so the original stream remains readable)
  * while strictly enforcing `maxBytes` even on chunked requests without Content-Length.
  */
 export async function readBoundedBytes(req: Request, maxBytes: number, clone = true): Promise<Uint8Array> {
+  assertValidMaxBytes(maxBytes)
+
   const clHeader = req.headers.get('content-length')
   if (clHeader !== null) {
-    const declared = Number.parseInt(clHeader, 10)
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new BodyTooLargeError(maxBytes)
+    const trimmed = clHeader.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const declared = Number(trimmed)
+      if (declared > maxBytes) {
+        throw new BodyTooLargeError(maxBytes)
+      }
     }
   }
 
@@ -124,6 +135,7 @@ export function createBoundedBodyStream(
   body: ReadableStream<Uint8Array>,
   maxBytes: number,
 ): ReadableStream<Uint8Array> {
+  assertValidMaxBytes(maxBytes)
   let total = 0
   const limiter = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {

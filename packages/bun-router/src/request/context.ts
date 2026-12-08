@@ -32,7 +32,7 @@ export function enableRequestContext(): void {
  * `getCurrentRequest()` resolve to `initial`. The Router calls this around
  * each request automatically.
  */
-export function runWithRequest<T>(initial: EnhancedRequest | Request, fn: () => T | Promise<T>): T | Promise<T> {
+export function runWithRequest<T>(initial: EnhancedRequest | Request, fn: () => T): T {
   return storage.run({ current: initial as EnhancedRequest }, fn)
 }
 
@@ -43,10 +43,10 @@ export function runWithRequest<T>(initial: EnhancedRequest | Request, fn: () => 
  */
 export function runWithRequestArguments<T, A, B>(
   initial: EnhancedRequest | Request,
-  fn: (first: A, second: B) => T | Promise<T>,
+  fn: (first: A, second: B) => T,
   first: A,
   second: B,
-): T | Promise<T> {
+): T {
   return storage.run({ current: initial as EnhancedRequest }, fn, first, second)
 }
 

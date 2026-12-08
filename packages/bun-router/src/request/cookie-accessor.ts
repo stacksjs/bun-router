@@ -43,7 +43,27 @@ const RESERVED_ACCESSOR_PROPS = new Set([
 // eslint-disable-next-line pickier/no-unused-vars -- sinks is read by the destructuring assignment below
 export function createCookieAccessor(sinks: CookieAccessorSinks): CookieAccessor {
   const { read, write, remove } = sinks
-  const accessor = ((): Record<string, string> => ({ ...read() })) as CookieAccessor
+  const writes = new Map<string, string>()
+  const deletes = new Set<string>()
+
+  const isUnsafeKey = (name: string): boolean =>
+    name === '__proto__' || name === 'constructor' || name === 'prototype'
+
+  const mergedSnapshot = (): Record<string, string> => {
+    const out: Record<string, string> = {}
+    const base = read()
+    for (const [k, v] of Object.entries(base)) {
+      if (!isUnsafeKey(k) && !deletes.has(k)) {
+        out[k] = v
+      }
+    }
+    for (const [k, v] of writes) {
+      out[k] = v
+    }
+    return out
+  }
+
+  const accessor = ((): Record<string, string> => mergedSnapshot()) as CookieAccessor
 
   const defineDirectProp = (key: string, value: string): void => {
     if (RESERVED_ACCESSOR_PROPS.has(key))
@@ -62,25 +82,37 @@ export function createCookieAccessor(sinks: CookieAccessorSinks): CookieAccessor
    * collide with the function's own non-writable properties and throw.
    */
   for (const [key, value] of Object.entries(read())) {
-    defineDirectProp(key, value)
+    if (!isUnsafeKey(key)) {
+      defineDirectProp(key, value)
+    }
   }
 
   accessor.get = (name: string) => {
-    if (name === '__proto__' || name === 'constructor' || name === 'prototype')
+    if (isUnsafeKey(name) || deletes.has(name))
       return undefined
+    if (writes.has(name))
+      return writes.get(name)
     const map = read()
     return Object.hasOwn(map, name) ? map[name] : undefined
   }
   accessor.set = (name: string, value: string, options: CookieOptions = {}) => {
+    if (isUnsafeKey(name))
+      return
+    deletes.delete(name)
+    writes.set(name, value)
     write?.(name, value, options)
     defineDirectProp(name, value)
   }
   accessor.delete = (name: string, options: CookieOptions = {}) => {
+    if (isUnsafeKey(name))
+      return
+    writes.delete(name)
+    deletes.add(name)
     remove?.(name, options)
     if (!RESERVED_ACCESSOR_PROPS.has(name))
       delete (accessor as unknown as Record<string, unknown>)[name]
   }
-  accessor.getAll = () => ({ ...read() })
+  accessor.getAll = () => mergedSnapshot()
 
   return accessor
 }
