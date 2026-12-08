@@ -1,6 +1,9 @@
+import { generateKeyPairSync } from 'node:crypto'
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { ApiKeyManager, JWT, OAuth2Helper } from '../src/auth'
-import { apiKeyAuth, basicAuth, bearerAuth, extractApiKey, extractBasicAuth, extractBearerToken } from '../src/middleware'
+import { apiKeyAuth, auth, basicAuth, bearerAuth, extractApiKey, extractBasicAuth, extractBearerToken } from '../src/middleware'
+import { MiddlewareFactory } from '../src/middleware/pipeline'
+import { MiddlewareFactory as IntegrationMiddlewareFactory } from '../src/router/middleware-integration'
 
 // Mock Request for testing
 function createMockRequest(options: {
@@ -390,6 +393,136 @@ describe('Authentication Middleware', () => {
       expect(url).toContain('display=popup')
     })
 
-    // Note: We can't easily test token exchange without mocking fetch
+    test('should preserve caller state and existing query params in authorizeUrl', () => {
+      const oauthWithQuery = new OAuth2Helper({
+        clientId: 'client123',
+        clientSecret: 'secret456',
+        authorizeUrl: 'https://auth.example.com/authorize?tenant=acme',
+        tokenUrl: 'https://auth.example.com/token',
+        redirectUri: 'http://myapp.com/callback',
+        state: 'default-state',
+      })
+
+      const url = new URL(oauthWithQuery.getAuthorizationUrl({ state: 'per-request-nonce' }))
+      expect(url.searchParams.get('tenant')).toBe('acme')
+      expect(url.searchParams.get('state')).toBe('per-request-nonce')
+    })
+  })
+
+  describe('Security & Hardening', () => {
+    test('JWT produces real HMAC signatures without leaking secret material', () => {
+      const secret = 'super-secret-signing-key-2026'
+      const jwt = new JWT(secret)
+      const token = jwt.sign({ sub: '42', name: 'José 🚀' }, {
+        algorithm: 'HS256',
+        audience: ['web', 'mobile'],
+        keyid: 'k1',
+        noTimestamp: true,
+      })
+
+      // Signature must be 32-byte SHA-256 base64url (43 chars) and must never contain secret text
+      const [h, p, sig] = token.split('.')
+      expect(sig.length).toBe(43)
+      expect(Buffer.from(sig, 'base64url').toString('utf8')).not.toContain(secret.slice(0, 5))
+
+      const decoded = jwt.decode(token)
+      expect(decoded?.header.kid).toBe('k1')
+      expect(decoded?.payload.iat).toBeUndefined()
+      expect(decoded?.payload.name).toBe('José 🚀')
+
+      // Valid verification with array audience
+      expect(jwt.verify(token, { audience: 'mobile' })).toMatchObject({ sub: '42', name: 'José 🚀' })
+      expect(jwt.verify(token, { audience: 'other' })).toBeNull()
+
+      // Wrong secret fails
+      expect(new JWT('wrong-secret').verify(token)).toBeNull()
+
+      // Tampered payload fails
+      const tamperedPayload = Buffer.from(JSON.stringify({ sub: 'admin' })).toString('base64url')
+      expect(jwt.verify(`${h}.${tamperedPayload}.${sig}`)).toBeNull()
+
+      // alg: none is always rejected even if caller passes it in algorithms
+      const noneHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')
+      expect(jwt.verify(`${noneHeader}.${p}.`, { algorithms: ['none', 'HS256'] })).toBeNull()
+      expect(jwt.verify(`${noneHeader}.${p}.fake`, { algorithms: ['none'] })).toBeNull()
+
+      // exp: 0 is treated as expired (not falsy/skipped)
+      const expiredAtEpoch = jwt.sign({ sub: '1', exp: 0 }, { noTimestamp: true })
+      expect(jwt.verify(expiredAtEpoch)).toBeNull()
+    })
+
+    test('JWT supports RS256 asymmetric signing and verification', () => {
+      const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      })
+
+      const signer = new JWT(privateKey)
+      const verifier = new JWT(publicKey)
+      const token = signer.sign({ sub: 'rsa-user' }, { algorithm: 'RS256' })
+
+      expect(verifier.verify(token, { algorithms: ['RS256'] })).toMatchObject({ sub: 'rsa-user' })
+      // Default verify allowlist (HMAC only) rejects RS256 unless explicitly allowed
+      expect(verifier.verify(token)).toBeNull()
+    })
+
+    test('extractBasicAuth handles colons in password, case-insensitive scheme, UTF-8, and rejects missing colon', () => {
+      const creds = Buffer.from('alice:p@ss:w0rd:✓', 'utf8').toString('base64')
+      expect(extractBasicAuth(`basic ${creds}`)).toEqual({
+        username: 'alice',
+        password: 'p@ss:w0rd:✓',
+      })
+
+      const noColon = Buffer.from('justusername', 'utf8').toString('base64')
+      expect(extractBasicAuth(`Basic ${noColon}`)).toBeNull()
+    })
+
+    test('basicAuth escapes realm and emits WWW-Authenticate on invalid credentials', async () => {
+      const mw = basicAuth(() => false, { realm: 'Admin"\r\nX-Injected: 1' })
+      const req = createMockRequest({
+        headers: { Authorization: `Basic ${Buffer.from('u:p').toString('base64')}` },
+      })
+      const res = await mw.handle(req, async () => new Response('OK'))
+      expect(res.status).toBe(401)
+      expect(res.headers.get('WWW-Authenticate')).toBe('Basic realm="AdminX-Injected: 1"')
+    })
+
+    test('apiKeyAuth defaults key name to api_key for query/cookie sources', async () => {
+      const mw = apiKeyAuth(k => k === 'secret-key', { source: 'query' })
+      const req = createMockRequest({ url: 'http://localhost:3000/items?api_key=secret-key' })
+      let called = false
+      const res = await mw.handle(req, async () => {
+        called = true
+        return new Response('OK')
+      })
+      expect(res.status).toBe(200)
+      expect(called).toBe(true)
+    })
+
+    test('built-in auth factories fail closed by default and verify real JWTs when configured', async () => {
+      const defaultAuth = auth()
+      const reqWithFake = createMockRequest({ headers: { Authorization: 'Bearer fake-token' } })
+      expect((await defaultAuth.handle(reqWithFake, async () => new Response('OK'))).status).toBe(401)
+
+      const unconfiguredPipelineAuth = MiddlewareFactory.auth()
+      expect((await unconfiguredPipelineAuth(reqWithFake, async () => new Response('OK')))?.status).toBe(401)
+
+      const secret = 'pipeline-secret-key'
+      const validJwt = new JWT(secret).sign({ id: 'u1', roles: ['admin'] })
+      const reqWithValid = createMockRequest({ headers: { Authorization: `Bearer ${validJwt}` } })
+
+      const configuredPipelineAuth = MiddlewareFactory.auth({ secret })
+      expect((await configuredPipelineAuth(reqWithFake, async () => new Response('OK')))?.status).toBe(401)
+      expect((await configuredPipelineAuth(reqWithValid, async () => new Response('OK')))?.status).toBe(200)
+      expect(reqWithValid.user).toMatchObject({ id: 'u1', roles: ['admin'] })
+
+      const integrationAuth = new IntegrationMiddlewareFactory({ registerSkipConditions: () => {} } as any).createAuthMiddleware({
+        jwtSecret: secret,
+        requireRoles: ['admin'],
+      })
+      expect((await integrationAuth(reqWithFake, async () => new Response('OK')))?.status).toBe(401)
+      expect((await integrationAuth(reqWithValid, async () => new Response('OK')))?.status).toBe(200)
+    })
   })
 })

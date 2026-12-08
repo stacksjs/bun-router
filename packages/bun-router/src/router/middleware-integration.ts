@@ -1,7 +1,8 @@
 import type { EnhancedRequest, MiddlewareHandler, Route } from '../types'
 import type { Router } from './router'
-import { clientAddress } from '../request/client-address'
+import { JWT } from '../auth'
 import { parseBearerToken } from '../request/bearer'
+import { clientAddress } from '../request/client-address'
 
 // Type placeholders for middleware pipeline
 export type SkipConditionFn = (_req: EnhancedRequest) => boolean
@@ -90,7 +91,10 @@ export class MiddlewareFactory {
     skipMethods?: string[]
     requireRoles?: string[]
     jwtSecret?: string
+    verify?: (token: string, req: EnhancedRequest) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null
   } = {}): MiddlewareHandler {
+    const jwt = options.jwtSecret ? new JWT(options.jwtSecret) : null
+
     const middleware: MiddlewareHandler = async (req, next) => {
       // Skip authentication for public paths
       if (options.skipPaths) {
@@ -100,38 +104,44 @@ export class MiddlewareFactory {
         }
       }
 
-      // Extract JWT token
-      const _token = parseBearerToken(req.headers.get('Authorization'))
-      if (!_token) {
+      if (options.skipMethods && options.skipMethods.includes(req.method)) {
+        return next()
+      }
+
+      // Extract Bearer token
+      const token = parseBearerToken(req.headers.get('Authorization'))
+      if (!token) {
         return new Response('Unauthorized', { status: 401 })
       }
 
-      // In a real implementation, this would verify the JWT
-      // For demo purposes, we'll simulate user extraction
       try {
-        // Simulate JWT verification
-        const user = {
-          id: 1,
-          name: 'John Doe',
-          roles: ['user'],
-          // In real implementation: jwt.verify(token, options.jwtSecret)
+        let user: Record<string, unknown> | null = null
+        if (options.verify) {
+          user = await options.verify(token, req)
+        }
+        else if (jwt) {
+          user = jwt.verify(token) as Record<string, unknown> | null
+        }
+
+        if (!user) {
+          return new Response('Unauthorized', { status: 401 })
         }
 
         // Check required roles
         if (options.requireRoles && options.requireRoles.length > 0) {
+          const userRoles = Array.isArray(user.roles) ? user.roles : []
           const hasRequiredRole = options.requireRoles.some(role =>
-            user.roles.includes(role),
+            userRoles.includes(role),
           )
           if (!hasRequiredRole) {
             return new Response('Forbidden', { status: 403 })
           }
         }
 
-        req.user = user
+        req.user = user as EnhancedRequest['user']
         return next()
       }
-      catch (error) {
-        console.error(error)
+      catch {
         return new Response('Invalid token', { status: 401 })
       }
     }

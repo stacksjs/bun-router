@@ -305,16 +305,10 @@ export class FluentRouter {
       return adapted
     })
 
-    // Auth middleware
+    // Auth middleware — fails closed until application registers a real verifier
     this.namedMiddleware.set('auth', () => {
-      return async (req: EnhancedRequest, next: NextFunction) => {
-        const token = req.headers.get('Authorization')?.replace('Bearer ', '')
-        if (!token) {
-          return new Response('Unauthorized', { status: 401 })
-        }
-        // Mock JWT verification
-        ;(req as any).user = { id: '123', roles: ['user'] }
-        return await next()
+      return async (_req: EnhancedRequest, _next: NextFunction) => {
+        return new Response('Unauthorized: auth middleware is not configured', { status: 401 })
       }
     })
 

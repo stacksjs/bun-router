@@ -1,3 +1,5 @@
+import type { AuthOptions } from './auth'
+import process from 'node:process'
 import Auth, {
   apiKeyAuth,
   basicAuth,
@@ -67,10 +69,12 @@ export const jsonBody = (): JsonBody => new JsonBody()
 export const requestId = (): RequestId => new RequestId()
 export const session = (): Session => new Session()
 export const csrf = (): Csrf => new Csrf()
-export function auth(): Auth {
+export function auth(options?: Partial<AuthOptions>): Auth {
   return new Auth({
     type: 'bearer',
-    validator: () => true, // Default just passes through - must be configured correctly
+    // Fail closed by default — callers must supply a real validator
+    validator: () => false,
+    ...options,
   })
 }
 
@@ -87,11 +91,12 @@ function getMiddleware(): Record<string, any> {
       'Middleware/Csrf': new Csrf(),
       'Middleware/Auth': new Auth({
         type: 'bearer',
-        validator: () => true,
+        // Fail closed until configured with a real validator
+        validator: () => false,
       }),
       'Middleware/RateLimit': createRateLimit(),
       'Middleware/RequestSigning': new RequestSigning({
-        secret: '',
+        secret: process.env.REQUEST_SIGNING_SECRET || '',
       }),
     }
   }

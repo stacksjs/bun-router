@@ -44,23 +44,37 @@ export interface AuthOptions {
 }
 
 /**
- * Extracts and decodes Basic Auth credentials from Authorization header
+ * Extracts and decodes Basic Auth credentials from Authorization header (RFC 7617)
  */
 export function extractBasicAuth(authHeader: string): { username: string, password: string } | null {
-  if (!authHeader || !authHeader.startsWith('Basic ')) {
+  if (!authHeader) {
+    return null
+  }
+
+  const match = authHeader.match(/^basic\s+(\S+)$/i)
+  if (!match) {
+    return null
+  }
+
+  const base64Credentials = match[1]
+  // Validate standard base64 syntax so garbage does not silently decode
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64Credentials)) {
     return null
   }
 
   try {
-    const base64Credentials = authHeader.split(' ')[1]
-    const credentials = atob(base64Credentials)
-    const [username, password] = credentials.split(':')
+    const credentials = Buffer.from(base64Credentials, 'base64').toString('utf8')
+    const colonIdx = credentials.indexOf(':')
+    if (colonIdx === -1) {
+      return null
+    }
 
-    return { username, password }
+    return {
+      username: credentials.slice(0, colonIdx),
+      password: credentials.slice(colonIdx + 1),
+    }
   }
-  catch (error) {
-    void error
-
+  catch {
     return null
   }
 }
@@ -99,12 +113,32 @@ export default class AuthMiddleware implements Middleware {
   private options: AuthOptions
 
   constructor(options: AuthOptions) {
+    const source = options.source ?? 'header'
+    const defaultKey = options.type === 'api-key'
+      ? (source === 'header' ? 'X-API-Key' : 'api_key')
+      : 'Authorization'
+
     this.options = {
-      source: 'header',
-      key: 'Authorization',
+      source,
+      key: defaultKey,
       attachUser: true,
       ...options,
     }
+  }
+
+  private buildUnauthorizedResponse(): Response {
+    const headers: Record<string, string> = {}
+
+    if (this.options.type === 'basic') {
+      const rawRealm = this.options.realm || 'Secure Area'
+      const safeRealm = rawRealm.replace(/[\r\n"\\]/g, '')
+      headers['WWW-Authenticate'] = `Basic realm="${safeRealm}"`
+    }
+
+    return new Response('Unauthorized', {
+      status: 401,
+      headers,
+    })
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
@@ -142,25 +176,14 @@ export default class AuthMiddleware implements Middleware {
 
     // If no credentials were found, return 401
     if (!credentials) {
-      const headers: Record<string, string> = {}
-
-      // For Basic auth, include WWW-Authenticate header
-      if (this.options.type === 'basic') {
-        const realm = this.options.realm || 'Secure Area'
-        headers['WWW-Authenticate'] = `Basic realm="${realm}"`
-      }
-
-      return new Response('Unauthorized', {
-        status: 401,
-        headers,
-      })
+      return this.buildUnauthorizedResponse()
     }
 
     // Validate credentials
     const isValid = await this.options.validator(credentials, req)
 
     if (!isValid) {
-      return new Response('Unauthorized', { status: 401 })
+      return this.buildUnauthorizedResponse()
     }
 
     // If user extractor provided and attachUser is true, attach user to request

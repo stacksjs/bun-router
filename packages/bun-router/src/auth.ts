@@ -14,7 +14,7 @@ export interface JwtVerifyOptions {
 }
 
 export interface JwtSignOptions {
-  algorithm?: 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512' | 'PS256' | 'PS384' | 'PS512' | 'none'
+  algorithm?: 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512' | 'PS256' | 'PS384' | 'PS512'
   expiresIn?: string | number
   notBefore?: string | number
   audience?: string | string[]
@@ -61,29 +61,54 @@ export interface OAuth2Config {
 // Re-export JwtPayload from types for backwards compatibility
 export type { JwtPayload }
 
-// Base64URL encoding/decoding functions
+// UTF-8 safe Base64URL encoding/decoding using native Buffer
 function base64UrlEncode(str: string): string {
-  return btoa(str)
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '')
+  return Buffer.from(str, 'utf8').toString('base64url')
 }
 
 function base64UrlDecode(str: string): string {
-  str = str.replace(/-/g, '+').replace(/_/g, '/')
-  while (str.length % 4) {
-    str += '='
+  if (!/^[A-Za-z0-9_-]+$/.test(str)) {
+    throw new Error('Invalid base64url string')
   }
-  return atob(str)
+  return Buffer.from(str, 'base64url').toString('utf8')
 }
 
+const HMAC_ALGORITHMS: Record<string, string> = {
+  HS256: 'sha256',
+  HS384: 'sha384',
+  HS512: 'sha512',
+}
+
+const RSA_ALGORITHMS: Record<string, string> = {
+  RS256: 'RSA-SHA256',
+  RS384: 'RSA-SHA384',
+  RS512: 'RSA-SHA512',
+}
+
+const ECDSA_ALGORITHMS: Record<string, string> = {
+  ES256: 'SHA256',
+  ES384: 'SHA384',
+  ES512: 'SHA512',
+}
+
+const PSS_ALGORITHMS: Record<string, string> = {
+  PS256: 'SHA256',
+  PS384: 'SHA384',
+  PS512: 'SHA512',
+}
+
+const DEFAULT_VERIFY_ALGORITHMS = ['HS256', 'HS384', 'HS512']
+
 /**
- * Simple JWT implementation for signing and verifying tokens
+ * Cryptographic JWT implementation for signing and verifying tokens
  */
 export class JWT {
   private secret: string
 
   constructor(secret: string) {
+    if (!secret) {
+      throw new Error('JWT secret or key must be non-empty')
+    }
     this.secret = secret
   }
 
@@ -91,11 +116,22 @@ export class JWT {
    * Sign payload into a JWT token
    */
   sign(payload: JwtPayload, options: JwtSignOptions = {}): string {
+    const alg = options.algorithm || 'HS256'
+    if (String(alg).toLowerCase() === 'none') {
+      throw new Error('Unsigned JWT algorithm "none" is not allowed')
+    }
+
     // Default header
-    const header = {
-      alg: options.algorithm || 'HS256',
+    const header: JwtHeader = {
+      alg,
       typ: 'JWT',
       ...options.header,
+    }
+    if (options.keyid) {
+      header.kid = options.keyid
+    }
+    if (String(header.alg).toLowerCase() === 'none') {
+      throw new Error('Unsigned JWT algorithm "none" is not allowed')
     }
 
     // Prepare payload with registered claims
@@ -103,11 +139,14 @@ export class JWT {
 
     const jwtPayload: JwtPayload = {
       ...payload,
-      iat: now,
+    }
+
+    if (!options.noTimestamp && jwtPayload.iat === undefined) {
+      jwtPayload.iat = now
     }
 
     // Add registered claims from options
-    if (options.expiresIn) {
+    if (options.expiresIn !== undefined) {
       const expiresIn = typeof options.expiresIn === 'string'
         ? this.parseTimespan(options.expiresIn)
         : options.expiresIn
@@ -115,7 +154,7 @@ export class JWT {
       jwtPayload.exp = now + expiresIn
     }
 
-    if (options.notBefore) {
+    if (options.notBefore !== undefined) {
       const notBefore = typeof options.notBefore === 'string'
         ? this.parseTimespan(options.notBefore)
         : options.notBefore
@@ -136,12 +175,9 @@ export class JWT {
     const encodedHeader = base64UrlEncode(JSON.stringify(header))
     const encodedPayload = base64UrlEncode(JSON.stringify(jwtPayload))
 
-    // Create signature - Note: In a production environment, you'd use Bun's crypto APIs
-    // or a proper JWT library. This is a simplified implementation.
     const data = `${encodedHeader}.${encodedPayload}`
     const signature = this.createSignature(data, this.secret, header.alg)
 
-    // Return the JWT
     return `${data}.${signature}`
   }
 
@@ -157,41 +193,43 @@ export class JWT {
       }
 
       const [encodedHeader, encodedPayload, signature] = parts
+      if (!encodedHeader || !encodedPayload || !signature) {
+        throw new Error('Token structure invalid')
+      }
 
       // Decode header and payload
       const header = JSON.parse(base64UrlDecode(encodedHeader)) as JwtHeader
       const payload = JSON.parse(base64UrlDecode(encodedPayload)) as JwtPayload
 
-      // Verify algorithm if specified
-      if (options.algorithms && !options.algorithms.includes(header.alg)) {
+      if (!header || typeof header.alg !== 'string' || header.alg.toLowerCase() === 'none') {
+        throw new Error('Algorithm "none" is not allowed')
+      }
+
+      // Enforce algorithm allowlist (never allow 'none' even if caller passed it)
+      const allowedAlgorithms = (options.algorithms ?? DEFAULT_VERIFY_ALGORITHMS)
+        .filter(a => a.toLowerCase() !== 'none')
+      if (!allowedAlgorithms.includes(header.alg)) {
         throw new Error(`Algorithm ${header.alg} not allowed`)
       }
 
-      // Verify signature - Note: In a production environment, you'd use Bun's crypto APIs
-      // or a proper JWT library. This is a simplified implementation.
+      // Verify cryptographic signature
       const data = `${encodedHeader}.${encodedPayload}`
-      const expectedSignature = this.createSignature(data, this.secret, header.alg)
-
-      // Constant-time comparison — `!==` leaks how much of the signature
-      // matched through response timing
-      const sigBuf = Buffer.from(signature)
-      const expectedBuf = Buffer.from(expectedSignature)
-      if (sigBuf.length !== expectedBuf.length || !getNodeCrypto().timingSafeEqual(sigBuf, expectedBuf)) {
+      if (!this.verifySignature(data, signature, this.secret, header.alg)) {
         throw new Error('Invalid signature')
       }
 
-      // Verify time-based claims
+      // Verify time-based claims (check !== undefined so epoch 0 is enforced)
       const now = Math.floor(Date.now() / 1000)
 
-      if (payload.exp && !options.ignoreExpiration && now >= payload.exp) {
+      if (payload.exp !== undefined && !options.ignoreExpiration && now >= payload.exp) {
         throw new Error('Token expired')
       }
 
-      if (payload.nbf && now < payload.nbf) {
+      if (payload.nbf !== undefined && now < payload.nbf) {
         throw new Error('Token not active yet')
       }
 
-      if (payload.iat && payload.iat > now) {
+      if (payload.iat !== undefined && payload.iat > now) {
         throw new Error('Token used before issued')
       }
 
@@ -200,9 +238,14 @@ export class JWT {
         throw new Error('Invalid issuer')
       }
 
-      // Verify audience
-      if (options.audience && payload.aud !== options.audience) {
-        throw new Error('Invalid audience')
+      // Verify audience (supports string or string[] aud claim per RFC 7519)
+      if (options.audience) {
+        const audMatches = Array.isArray(payload.aud)
+          ? payload.aud.includes(options.audience)
+          : payload.aud === options.audience
+        if (!audMatches) {
+          throw new Error('Invalid audience')
+        }
       }
 
       // Verify subject
@@ -241,14 +284,82 @@ export class JWT {
   }
 
   /**
-   * Simple signature creation - Note: This is NOT secure for production
-   * In a real app, use Bun's crypto functionality or a dedicated JWT library
+   * Create a cryptographic JWT signature using HMAC or asymmetric keys
    */
   private createSignature(data: string, secret: string, algorithm: string): string {
-    // This is a placeholder. In a real implementation, you'd use
-    // proper HMAC or RSA signing based on the algorithm.
-    // For demonstration purposes only!
-    return base64UrlEncode(JSON.stringify({ data, secret: secret.slice(0, 5), alg: algorithm }))
+    const nodeCrypto = getNodeCrypto()
+
+    if (HMAC_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createHmac(HMAC_ALGORITHMS[algorithm], secret)
+        .update(data)
+        .digest('base64url')
+    }
+
+    if (RSA_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createSign(RSA_ALGORITHMS[algorithm])
+        .update(data)
+        .sign(secret, 'base64url')
+    }
+
+    if (ECDSA_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createSign(ECDSA_ALGORITHMS[algorithm])
+        .update(data)
+        .sign({ key: secret, dsaEncoding: 'ieee-p1363' }, 'base64url')
+    }
+
+    if (PSS_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createSign(PSS_ALGORITHMS[algorithm])
+        .update(data)
+        .sign({ key: secret, padding: nodeCrypto.constants.RSA_PKCS1_PSS_PADDING }, 'base64url')
+    }
+
+    throw new Error(`Unsupported JWT algorithm: ${algorithm}`)
+  }
+
+  /**
+   * Verify a cryptographic JWT signature in constant time
+   */
+  private verifySignature(data: string, signature: string, secret: string, algorithm: string): boolean {
+    const nodeCrypto = getNodeCrypto()
+
+    if (HMAC_ALGORITHMS[algorithm]) {
+      const expected = nodeCrypto
+        .createHmac(HMAC_ALGORITHMS[algorithm], secret)
+        .update(data)
+        .digest()
+      if (!/^[A-Za-z0-9_-]+$/.test(signature)) {
+        return false
+      }
+      const actual = Buffer.from(signature, 'base64url')
+      return actual.length === expected.length && nodeCrypto.timingSafeEqual(actual, expected)
+    }
+
+    if (RSA_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createVerify(RSA_ALGORITHMS[algorithm])
+        .update(data)
+        .verify(secret, signature, 'base64url')
+    }
+
+    if (ECDSA_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createVerify(ECDSA_ALGORITHMS[algorithm])
+        .update(data)
+        .verify({ key: secret, dsaEncoding: 'ieee-p1363' }, signature, 'base64url')
+    }
+
+    if (PSS_ALGORITHMS[algorithm]) {
+      return nodeCrypto
+        .createVerify(PSS_ALGORITHMS[algorithm])
+        .update(data)
+        .verify({ key: secret, padding: nodeCrypto.constants.RSA_PKCS1_PSS_PADDING }, signature, 'base64url')
+    }
+
+    return false
   }
 
   /**
@@ -318,8 +429,9 @@ export class ApiKeyManager {
       return false
     }
 
-    // Check expiration
-    if (keyInfo.expiresAt && keyInfo.expiresAt < new Date()) {
+    // Check expiration and prune expired keys
+    if (keyInfo.expiresAt && keyInfo.expiresAt <= new Date()) {
+      this.keys.delete(key)
       return false
     }
 
@@ -332,10 +444,32 @@ export class ApiKeyManager {
   }
 
   /**
+   * Remove all expired keys from memory
+   */
+  cleanupExpired(): number {
+    const now = new Date()
+    let removed = 0
+    for (const [key, info] of this.keys) {
+      if (info.expiresAt && info.expiresAt <= now) {
+        this.keys.delete(key)
+        removed++
+      }
+    }
+    return removed
+  }
+
+  /**
    * Get key information
    */
   getKeyInfo(key: string): { owner: string, scopes: string[], expiresAt?: Date } | null {
-    return this.keys.get(key) || null
+    const info = this.keys.get(key)
+    if (!info)
+      return null
+    if (info.expiresAt && info.expiresAt <= new Date()) {
+      this.keys.delete(key)
+      return null
+    }
+    return info
   }
 
   /**
@@ -372,15 +506,22 @@ export class ApiKeyManager {
   }
 
   /**
-   * Generate a random string for keys
+   * Generate a cryptographically secure random alphanumeric string for keys
    */
   private randomString(length: number): string {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    const maxUnbiased = 256 - (256 % chars.length) // 248 (62 * 4)
+    const nodeCrypto = getNodeCrypto()
     let result = ''
 
-    // This is a simple implementation - for production, use crypto.getRandomValues()
-    for (let i = 0; i < length; i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length))
+    while (result.length < length) {
+      const bytes = nodeCrypto.randomBytes(Math.max(length - result.length, 32))
+      for (let i = 0; i < bytes.length && result.length < length; i++) {
+        const byte = bytes[i]
+        if (byte < maxUnbiased) {
+          result += chars.charAt(byte % chars.length)
+        }
+      }
     }
 
     return result
@@ -401,22 +542,24 @@ export class OAuth2Helper {
    * Generate authorization URL for redirect
    */
   getAuthorizationUrl(additionalParams: Record<string, string> = {}): string {
-    const params = new URLSearchParams({
-      client_id: this.config.clientId,
-      redirect_uri: this.config.redirectUri,
-      response_type: 'code',
-      ...additionalParams,
-    })
+    const url = new URL(this.config.authorizeUrl)
+    url.searchParams.set('client_id', this.config.clientId)
+    url.searchParams.set('redirect_uri', this.config.redirectUri)
+    url.searchParams.set('response_type', 'code')
 
     if (this.config.scope) {
-      params.set('scope', this.config.scope)
+      url.searchParams.set('scope', this.config.scope)
     }
 
     if (this.config.state) {
-      params.set('state', this.config.state)
+      url.searchParams.set('state', this.config.state)
     }
 
-    return `${this.config.authorizeUrl}?${params.toString()}`
+    for (const [key, value] of Object.entries(additionalParams)) {
+      url.searchParams.set(key, value)
+    }
+
+    return url.toString()
   }
 
   /**

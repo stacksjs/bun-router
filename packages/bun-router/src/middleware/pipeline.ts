@@ -1,5 +1,7 @@
 import type { EnhancedRequest, MiddlewareHandler, NextFunction } from '../types'
 import process from 'node:process'
+import { JWT } from '../auth'
+import { parseBearerToken } from '../request/bearer'
 import { clientAddress } from '../request/client-address'
 
 /**
@@ -395,21 +397,38 @@ export const Dependencies = {
  * Middleware factory functions
  */
 export const MiddlewareFactory = {
-  auth: (options: { secret?: string, skipPaths?: string[] } = {}): MiddlewareHandler => {
+  auth: (options: {
+    secret?: string
+    skipPaths?: string[]
+    verify?: (token: string, req: EnhancedRequest) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null
+  } = {}): MiddlewareHandler => {
+    const jwt = options.secret ? new JWT(options.secret) : null
+
     return async (req, next) => {
       const url = new URL(req.url)
       if (options.skipPaths?.some(path => url.pathname.startsWith(path))) {
         return await next()
       }
 
-      const token = req.headers.get('Authorization')?.replace('Bearer ', '')
+      const token = parseBearerToken(req.headers.get('Authorization'))
       if (!token) {
         return new Response('Unauthorized', { status: 401 })
       }
 
-      // Mock JWT verification
       try {
-        ;(req as any).user = { id: '123', roles: ['user'] }
+        let user: Record<string, unknown> | null = null
+        if (options.verify) {
+          user = await options.verify(token, req)
+        }
+        else if (jwt) {
+          user = jwt.verify(token) as Record<string, unknown> | null
+        }
+
+        if (!user) {
+          return new Response('Unauthorized', { status: 401 })
+        }
+
+        ;(req as any).user = user
         return await next()
       }
       catch {

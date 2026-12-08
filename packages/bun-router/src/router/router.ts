@@ -140,13 +140,9 @@ export class Router {
    * Initialize default named middleware
    */
   private initializeDefaultMiddleware(): void {
-    // Auth middleware
-    this.namedMiddleware.set('auth', () => async (req: EnhancedRequest, next: NextFunction) => {
-      const token = req.headers.get('authorization')?.replace('Bearer ', '')
-      if (!token) {
-        return new Response('Unauthorized', { status: 401 })
-      }
-      return await next()
+    // Auth middleware — fails closed until replaced with an application verifier
+    this.namedMiddleware.set('auth', () => async (_req: EnhancedRequest, _next: NextFunction) => {
+      return new Response('Unauthorized: auth middleware is not configured', { status: 401 })
     })
 
     // Throttle middleware with parameters
