@@ -4,10 +4,39 @@
  * Laravel-style request macros for enhanced request functionality
  */
 
+import { Buffer } from 'node:buffer'
 import type { EnhancedRequest } from '../types'
 import type { ClientAddressOptions } from './client-address'
 import { clientAddress, clientAddressChain, isTrustedProxyPeer } from './client-address'
 import { parseBearerToken } from './bearer'
+
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function acceptAllowsMediaType(acceptHeader: string, exactTypes: string[], subTypeToken: string): boolean {
+  if (!acceptHeader)
+    return false
+  for (const part of acceptHeader.split(',')) {
+    const segments = part.split(';').map(s => s.trim())
+    const media = (segments[0] ?? '').toLowerCase()
+    if (!media)
+      continue
+    const matches = exactTypes.includes(media) || media.includes(`+${subTypeToken}`) || media.endsWith(`/${subTypeToken}`)
+    if (!matches)
+      continue
+    let q = 1
+    for (let i = 1; i < segments.length; i++) {
+      const m = /^q\s*=\s*(.+)$/i.exec(segments[i]!)
+      if (m) {
+        const parsed = Number(m[1])
+        q = Number.isFinite(parsed) ? parsed : 0
+        break
+      }
+    }
+    if (q > 0)
+      return true
+  }
+  return false
+}
 
 export interface RequestMacro {
   name: string
@@ -43,7 +72,7 @@ export function getParsedURL(req: EnhancedRequest): URL {
 export function getParsedCookies(req: EnhancedRequest): Record<string, string> {
   const cache = req as EnhancedRequest & RequestParseCache
   if (!cache._parsedCookies) {
-    const cookies: Record<string, string> = {}
+    const cookies = Object.create(null) as Record<string, string>
     const cookieHeader = req.headers.get('cookie')
     if (cookieHeader) {
       for (const cookie of cookieHeader.split(';')) {
@@ -51,7 +80,7 @@ export function getParsedCookies(req: EnhancedRequest): Record<string, string> {
         if (eqIndex === -1)
           continue
         const key = cookie.slice(0, eqIndex).trim()
-        if (!key)
+        if (!key || UNSAFE_KEYS.has(key))
           continue
         const value = cookie.slice(eqIndex + 1).trim()
         try {
@@ -241,7 +270,7 @@ export const BuiltInRequestMacros = {
    */
   wantsJson(this: EnhancedRequest): boolean {
     const accept = this.headers.get('accept') || ''
-    return accept.includes('application/json') || accept.includes('json')
+    return acceptAllowsMediaType(accept, ['application/json', 'text/json'], 'json')
   },
 
   /**
@@ -249,7 +278,7 @@ export const BuiltInRequestMacros = {
    */
   wantsHtml(this: EnhancedRequest): boolean {
     const accept = this.headers.get('accept') || ''
-    return accept.includes('text/html') || accept.includes('html')
+    return acceptAllowsMediaType(accept, ['text/html', 'application/xhtml+xml'], 'html')
   },
 
   /**
@@ -257,7 +286,7 @@ export const BuiltInRequestMacros = {
    */
   wantsXml(this: EnhancedRequest): boolean {
     const accept = this.headers.get('accept') || ''
-    return accept.includes('application/xml') || accept.includes('xml')
+    return acceptAllowsMediaType(accept, ['application/xml', 'text/xml'], 'xml')
   },
 
   /**
@@ -296,12 +325,17 @@ export const BuiltInRequestMacros = {
   },
 
   /**
-   * Check if request is secure (HTTPS)
+   * Check if request is secure (HTTPS).
+   * Only trusts `X-Forwarded-Proto` / `X-Forwarded-Ssl` when the socket peer
+   * is a trusted proxy (prevents client header spoofing).
    */
   isSecure(this: EnhancedRequest): boolean {
-    return this.url.startsWith('https://')
-      || this.headers.get('x-forwarded-proto') === 'https'
-      || this.headers.get('x-forwarded-ssl') === 'on'
+    if (this.url.startsWith('https://'))
+      return true
+    if (!isTrustedProxyPeer(this))
+      return false
+    const proto = this.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+    return proto === 'https' || this.headers.get('x-forwarded-ssl')?.toLowerCase() === 'on'
   },
 
   /**
@@ -359,15 +393,44 @@ export const BuiltInRequestMacros = {
    * A framework body parser that has already read the body may populate
    * `_rawBody` up front so this returns without re-reading.
    */
-  async rawBody(this: EnhancedRequest): Promise<string> {
+  async rawBody(this: EnhancedRequest, maxBytes: number = 10 * 1024 * 1024): Promise<string> {
     if (typeof this._rawBody === 'string')
       return this._rawBody
     try {
-      const text = await this.clone().text()
+      const cloned = this.clone()
+      if (!cloned.body) {
+        this._rawBody = ''
+        return ''
+      }
+      const reader = cloned.body.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done)
+            break
+          if (value) {
+            total += value.byteLength
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {})
+              throw new Error(`Request body exceeds maximum size of ${maxBytes} bytes`)
+            }
+            chunks.push(value)
+          }
+        }
+      }
+      finally {
+        reader.releaseLock()
+      }
+      const merged = Buffer.concat(chunks, total)
+      const text = merged.toString('utf8')
       this._rawBody = text
       return text
     }
-    catch {
+    catch (err) {
+      if (err instanceof Error && err.message.includes('exceeds maximum size'))
+        throw err
       return ''
     }
   },
@@ -377,11 +440,17 @@ export const BuiltInRequestMacros = {
    */
   basicAuth(this: EnhancedRequest): { username: string, password: string } | null {
     const auth = this.headers.get('authorization')
-    if (auth && auth.startsWith('Basic ')) {
+    const match = auth ? /^basic\s+([A-Za-z0-9+/=]+)$/i.exec(auth.trim()) : null
+    if (match) {
       try {
-        const decoded = atob(auth.substring(6))
-        const [username, password] = decoded.split(':')
-        return { username, password }
+        const decoded = Buffer.from(match[1]!, 'base64').toString('utf8')
+        const colonIdx = decoded.indexOf(':')
+        if (colonIdx === -1)
+          return null
+        return {
+          username: decoded.slice(0, colonIdx),
+          password: decoded.slice(colonIdx + 1),
+        }
       }
       catch {
         return null
@@ -401,7 +470,8 @@ export const BuiltInRequestMacros = {
    * Get header value with default
    */
   header(this: EnhancedRequest, name: string, defaultValue?: string): string | null {
-    return this.headers.get(name.toLowerCase()) || defaultValue || null
+    const val = this.headers.get(name.toLowerCase())
+    return val !== null ? val : (defaultValue ?? null)
   },
 
   /**
@@ -419,29 +489,28 @@ export const BuiltInRequestMacros = {
    * Get input value from query, body, or params
    */
   input(this: EnhancedRequest, key: string, defaultValue?: any): any {
-    // Check validated data first
-    if (this.validated && key in this.validated) {
+    if (UNSAFE_KEYS.has(key))
+      return defaultValue
+
+    // Precedence: validated > route params > formBody > jsonBody > query
+    if (this.validated && Object.hasOwn(this.validated, key)) {
       return this.validated[key]
     }
 
-    // Check query parameters
-    if (this.query && key in this.query) {
-      return this.query[key]
-    }
-
-    // Check route parameters
-    if (this.params && key in this.params) {
+    if (this.params && Object.hasOwn(this.params, key)) {
       return this.params[key]
     }
 
-    // Check JSON body
-    if (this.jsonBody && typeof this.jsonBody === 'object' && key in this.jsonBody) {
+    if (this.formBody && typeof this.formBody === 'object' && Object.hasOwn(this.formBody, key)) {
+      return (this.formBody as Record<string, unknown>)[key]
+    }
+
+    if (this.jsonBody && typeof this.jsonBody === 'object' && !Array.isArray(this.jsonBody) && Object.hasOwn(this.jsonBody, key)) {
       return (this.jsonBody as Record<string, unknown>)[key]
     }
 
-    // Check form body
-    if (this.formBody && typeof this.formBody === 'object' && key in this.formBody) {
-      return (this.formBody as Record<string, unknown>)[key]
+    if (this.query && Object.hasOwn(this.query, key)) {
+      return this.query[key]
     }
 
     return defaultValue
@@ -451,13 +520,21 @@ export const BuiltInRequestMacros = {
    * Get all input data
    */
   all(this: EnhancedRequest): Record<string, unknown> {
-    return {
-      ...this.params,
-      ...this.query,
-      ...(typeof this.jsonBody === 'object' && this.jsonBody !== null ? this.jsonBody : {}),
-      ...(typeof this.formBody === 'object' && this.formBody !== null ? this.formBody : {}),
-      ...(typeof this.validated === 'object' && this.validated !== null ? this.validated : {}),
+    const result = Object.create(null) as Record<string, unknown>
+    const copySafe = (src: unknown): void => {
+      if (!src || typeof src !== 'object' || Array.isArray(src))
+        return
+      for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+        if (!UNSAFE_KEYS.has(k))
+          result[k] = v
+      }
     }
+    copySafe(this.query)
+    copySafe(this.jsonBody)
+    copySafe(this.formBody)
+    copySafe(this.params)
+    copySafe(this.validated)
+    return result
   },
 
   /**
@@ -465,13 +542,13 @@ export const BuiltInRequestMacros = {
    */
   only(this: EnhancedRequest, keys: string[]): Record<string, any> {
     const all = this.all()
-    const result: Record<string, any> = {}
+    const result = Object.create(null) as Record<string, any>
 
-    keys.forEach((key) => {
-      if (key in all) {
+    for (const key of keys) {
+      if (!UNSAFE_KEYS.has(key) && Object.hasOwn(all, key)) {
         result[key] = all[key]
       }
-    })
+    }
 
     return result
   },
@@ -481,13 +558,14 @@ export const BuiltInRequestMacros = {
    */
   except(this: EnhancedRequest, keys: string[]): Record<string, any> {
     const all = this.all()
-    const result: Record<string, any> = {}
+    const excluded = new Set(keys)
+    const result = Object.create(null) as Record<string, any>
 
-    Object.keys(all).forEach((key) => {
-      if (!keys.includes(key)) {
+    for (const key of Object.keys(all)) {
+      if (!excluded.has(key)) {
         result[key] = all[key]
       }
-    })
+    }
 
     return result
   },
@@ -496,22 +574,22 @@ export const BuiltInRequestMacros = {
    * Check if input has specific key
    */
   has(this: EnhancedRequest, key: string): boolean {
-    const all = this.all()
-    return key in all && all[key] !== undefined && all[key] !== null && all[key] !== ''
+    const value = BuiltInRequestMacros.input.call(this, key)
+    return value !== undefined && value !== null && value !== ''
   },
 
   /**
    * Check if input has any of the specified keys
    */
   hasAny(this: EnhancedRequest, keys: string[]): boolean {
-    return keys.some(key => this.has(key))
+    return keys.some(key => BuiltInRequestMacros.has.call(this, key))
   },
 
   /**
    * Check if input is missing specific key
    */
   missing(this: EnhancedRequest, key: string): boolean {
-    return !this.has(key)
+    return !BuiltInRequestMacros.has.call(this, key)
   },
 
   /**
@@ -536,22 +614,31 @@ export const BuiltInRequestMacros = {
   getQuery(this: EnhancedRequest, key?: string, defaultValue?: any): any {
     if (!key)
       return this.query || {}
-    return this.query?.[key] || defaultValue
+    if (UNSAFE_KEYS.has(key))
+      return defaultValue
+    const val = this.query && Object.hasOwn(this.query, key) ? this.query[key] : undefined
+    return val !== undefined ? val : defaultValue
   },
 
   /**
    * Get route parameter
    */
   param(this: EnhancedRequest, key: string, defaultValue?: any): any {
-    return this.params?.[key] || defaultValue
+    if (UNSAFE_KEYS.has(key))
+      return defaultValue
+    const val = this.params && Object.hasOwn(this.params, key) ? this.params[key] : undefined
+    return val !== undefined ? val : defaultValue
   },
 
   /**
    * Get cookie value
    */
   cookie(this: EnhancedRequest, name: string, defaultValue?: string): string | null {
-    const value = getParsedCookies(this)[name]
-    return value !== undefined ? value : (defaultValue || null)
+    if (UNSAFE_KEYS.has(name))
+      return defaultValue ?? null
+    const parsed = getParsedCookies(this)
+    const value = Object.hasOwn(parsed, name) ? parsed[name] : undefined
+    return value !== undefined ? value : (defaultValue ?? null)
   },
 
   /**
@@ -601,13 +688,13 @@ export const BuiltInRequestMacros = {
    * Check if path matches pattern
    */
   is(this: EnhancedRequest, pattern: string): boolean {
-    const path = this.path()
+    const path = getParsedURL(this).pathname
 
-    // Compiled glob patterns are memoized — route checks tend to reuse a
-    // small set of patterns across many requests
+    // Compiled glob patterns are memoized — escape regex metacharacters before translating * and ?
     let regex = GLOB_PATTERN_CACHE.get(pattern)
     if (!regex) {
       const regexPattern = pattern
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
         .replace(/\*/g, '.*')
         .replace(/\?/g, '.')
       regex = new RegExp(`^${regexPattern}$`)
@@ -627,7 +714,7 @@ export const BuiltInRequestMacros = {
   },
 
   /**
-   * Get request fingerprint for caching
+   * Get request fingerprint for caching (UTF-8 safe)
    */
   fingerprint(this: EnhancedRequest): string {
     const url = getParsedURL(this)
@@ -638,24 +725,18 @@ export const BuiltInRequestMacros = {
       ip: BuiltInRequestMacros.ip.call(this),
     }
 
-    return btoa(JSON.stringify(data))
+    return Buffer.from(JSON.stringify(data), 'utf8').toString('base64url')
   },
 
   /**
-   * Get request signature for security
+   * Get cryptographic HMAC-SHA256 request signature for security
    */
   signature(this: EnhancedRequest, secret: string): string {
-    const data = `${this.method}${this.url}${BuiltInRequestMacros.ip.call(this)}${secret}`
-
-    // Simple hash function (in production, use crypto)
-    let hash = 0
-    for (let i = 0; i < data.length; i++) {
-      const char = data.charCodeAt(i)
-      hash = ((hash << 5) - hash) + char
-      hash = hash & hash // Convert to 32-bit integer
-    }
-
-    return Math.abs(hash).toString(36)
+    const ip = BuiltInRequestMacros.ip.call(this)
+    const canonical = `${this.method.length}:${this.method}|${this.url.length}:${this.url}|${ip.length}:${ip}`
+    const hasher = new Bun.CryptoHasher('sha256', secret)
+    hasher.update(canonical)
+    return hasher.digest('hex')
   },
 
   /**
@@ -796,10 +877,11 @@ export const RequestHelpers = {
    */
   parseQuery: (queryString: string): Record<string, string> => {
     const params = new URLSearchParams(queryString)
-    const result: Record<string, string> = {}
+    const result = Object.create(null) as Record<string, string>
 
     params.forEach((value, key) => {
-      result[key] = value
+      if (!UNSAFE_KEYS.has(key))
+        result[key] = value
     })
 
     return result
@@ -809,14 +891,23 @@ export const RequestHelpers = {
    * Parse cookies from header
    */
   parseCookies: (cookieHeader: string): Record<string, string> => {
-    const cookies: Record<string, string> = {}
+    const cookies = Object.create(null) as Record<string, string>
 
-    cookieHeader.split(';').forEach((cookie) => {
-      const [key, value] = cookie.trim().split('=')
-      if (key && value) {
-        cookies[key] = decodeURIComponent(value)
+    for (const cookie of cookieHeader.split(';')) {
+      const eqIdx = cookie.indexOf('=')
+      if (eqIdx === -1)
+        continue
+      const key = cookie.slice(0, eqIdx).trim()
+      if (!key || UNSAFE_KEYS.has(key))
+        continue
+      const rawValue = cookie.slice(eqIdx + 1).trim()
+      try {
+        cookies[key] = decodeURIComponent(rawValue)
       }
-    })
+      catch {
+        cookies[key] = rawValue
+      }
+    }
 
     return cookies
   },
@@ -827,24 +918,17 @@ registerBuiltInRequestMacros()
 
 /**
  * `request.query`, built once per request.
- *
- * `EnhancedRequest` declares `query` as a non-optional
- * `Record<string, string | string[]>`, and on the server path nothing ever
- * assigned it - so `req.query.a` type-checked and then threw
- * `undefined is not an object`. A declared property that does not exist is the
- * worst version of a type-versus-runtime gap: not a wrong value, a 500.
- *
- * A repeated key (`?a=1&a=2`) becomes an array, which is what the declared type
- * has always promised.
  */
 export function getParsedQuery(req: EnhancedRequest): Record<string, string | string[]> {
   const cache = req as EnhancedRequest & RequestParseCache
   if (!cache._parsedQuery) {
-    const query: Record<string, string | string[]> = {}
+    const query = Object.create(null) as Record<string, string | string[]>
     // Reuse a URL another helper already exposed, including searchParams edits.
     // Otherwise a query-free request needs only its own empty query cache.
     if (cache._parsedURL || req.url.includes('?')) {
       for (const [key, value] of getParsedURL(req).searchParams) {
+        if (UNSAFE_KEYS.has(key))
+          continue
         const existing = query[key]
         if (existing === undefined)
           query[key] = value

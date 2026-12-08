@@ -25,17 +25,29 @@ export interface CookieAccessorSinks {
   remove?: (name: string, options: CookieOptions) => void
 }
 
+const RESERVED_ACCESSOR_PROPS = new Set([
+  'get',
+  'set',
+  'delete',
+  'getAll',
+  'call',
+  'apply',
+  'bind',
+  'prototype',
+  '__proto__',
+  'constructor',
+  'toString',
+  'valueOf',
+])
+
 // eslint-disable-next-line pickier/no-unused-vars -- sinks is read by the destructuring assignment below
 export function createCookieAccessor(sinks: CookieAccessorSinks): CookieAccessor {
   const { read, write, remove } = sinks
   const accessor = ((): Record<string, string> => ({ ...read() })) as CookieAccessor
 
-  /*
-   * `defineProperty` rather than `Object.assign`, because the target is a
-   * function: a cookie literally named `name`, `length` or `caller` would
-   * collide with the function's own non-writable properties and throw.
-   */
-  for (const [key, value] of Object.entries(read())) {
+  const defineDirectProp = (key: string, value: string): void => {
+    if (RESERVED_ACCESSOR_PROPS.has(key))
+      return
     Object.defineProperty(accessor, key, {
       value,
       writable: true,
@@ -44,9 +56,30 @@ export function createCookieAccessor(sinks: CookieAccessorSinks): CookieAccessor
     })
   }
 
-  accessor.get = (name: string) => read()[name]
-  accessor.set = (name: string, value: string, options: CookieOptions = {}) => write?.(name, value, options)
-  accessor.delete = (name: string, options: CookieOptions = {}) => remove?.(name, options)
+  /*
+   * `defineProperty` rather than `Object.assign`, because the target is a
+   * function: a cookie literally named `name`, `length` or `caller` would
+   * collide with the function's own non-writable properties and throw.
+   */
+  for (const [key, value] of Object.entries(read())) {
+    defineDirectProp(key, value)
+  }
+
+  accessor.get = (name: string) => {
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype')
+      return undefined
+    const map = read()
+    return Object.hasOwn(map, name) ? map[name] : undefined
+  }
+  accessor.set = (name: string, value: string, options: CookieOptions = {}) => {
+    write?.(name, value, options)
+    defineDirectProp(name, value)
+  }
+  accessor.delete = (name: string, options: CookieOptions = {}) => {
+    remove?.(name, options)
+    if (!RESERVED_ACCESSOR_PROPS.has(name))
+      delete (accessor as unknown as Record<string, unknown>)[name]
+  }
   accessor.getAll = () => ({ ...read() })
 
   return accessor
@@ -60,12 +93,13 @@ export function createCookieAccessor(sinks: CookieAccessorSinks): CookieAccessor
  * not exist.
  */
 export function createInMemoryCookieAccessor(initial: Record<string, string> = {}): CookieAccessor {
-  const store = { ...initial }
+  const store = Object.assign(Object.create(null), initial) as Record<string, string>
 
   return createCookieAccessor({
     read: () => store,
     write: (name, value) => {
-      store[name] = value
+      if (name !== '__proto__' && name !== 'constructor' && name !== 'prototype')
+        store[name] = value
     },
     remove: (name) => {
       delete store[name]

@@ -87,7 +87,7 @@ describe('DDoSProtection', () => {
     for (let i = 0; i < 4; i++)
       codes.push((await ddos.handle(plain({ 'x-forwarded-for': `198.18.0.${i}, ${VISITOR}` }), ok)).status)
     ddos.destroy()
-    expect(codes).toEqual([200, 200, 200, 429])
+    expect(codes).toEqual([200, 200, 429, 429])
   })
 
   test('naming a whitelisted address does not skip the limit', async () => {
@@ -96,7 +96,7 @@ describe('DDoSProtection', () => {
     for (let i = 0; i < 3; i++)
       codes.push((await ddos.handle(plain({ 'x-forwarded-for': `${ALLOWED}, ${VISITOR}` }), ok)).status)
     ddos.destroy()
-    expect(codes).toEqual([200, 200, 429])
+    expect(codes).toEqual([200, 429, 429])
   })
 })
 
@@ -174,6 +174,6 @@ describe('over a real socket', () => {
     const codes: number[] = []
     for (let i = 0; i < 4; i++)
       codes.push((await fetch(`${base}/limited`, { headers: { 'x-forwarded-for': `198.18.4.${i}` } })).status)
-    expect(codes).toEqual([200, 200, 200, 429])
+    expect(codes).toEqual([200, 200, 429, 429])
   })
 })

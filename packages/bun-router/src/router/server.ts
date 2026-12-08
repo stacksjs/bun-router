@@ -4,7 +4,7 @@ import type { EnhancedRequest, HTTPMethod, Route, ServerOptions } from '../types
 import type { Router } from './router'
 import process from 'node:process'
 import { corsPreflightResponse } from '../middleware/cors'
-import { registerPeerSource } from '../request/client-address'
+import { registerPeerSource, unregisterPeerSource } from '../request/client-address'
 import { runWithRequest, runWithRequestArguments, setCurrentRequest } from '../request/context'
 import { getParsedCookies, getParsedQuery, getParsedURL, RequestWithMacros } from '../request/macros'
 import { applyResponseCompression } from '../response/compression'
@@ -338,8 +338,10 @@ export function registerServerHandling(RouterClass: typeof Router): void {
     stop: {
       async value(closeActiveConnections = false): Promise<void> {
         if (this.serverInstance) {
-          await this.serverInstance.stop(closeActiveConnections)
+          const srv = this.serverInstance
           this.serverInstance = null
+          unregisterPeerSource(srv)
+          await srv.stop(closeActiveConnections)
         }
       },
       writable: true,
@@ -363,6 +365,7 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         const hostname = this.serverInstance.hostname
 
         // Close the current server cleanly before rebinding
+        unregisterPeerSource(this.serverInstance)
         await this.serverInstance.stop()
 
         // Start a new server preserving TLS, idleTimeout, development, static, etc.

@@ -10,7 +10,11 @@ import type {
   RequestInput,
   ValidatedData,
 } from '../types'
+import { ValidationException } from '../errors/exceptions'
 import { Validator } from '../validation/validator'
+
+const UNSAFE_INPUT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const sharedDefaultValidator = new Validator()
 
 // ============================================================================
 // Types
@@ -168,6 +172,9 @@ export class CollectionImpl<T> implements Collection<T> {
   }
 
   chunk(size: number): Collection<Collection<T>> {
+    if (!Number.isInteger(size) || size <= 0) {
+      throw new RangeError('Chunk size must be a positive integer')
+    }
     const chunks: Collection<T>[] = []
     for (let i = 0; i < this.items.length; i += size) {
       chunks.push(new CollectionImpl(this.items.slice(i, i + size)))
@@ -448,33 +455,37 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
       return cachedInput
     }
 
-    const input: RequestInput = {}
+    const input = Object.create(null) as RequestInput
 
     // Query parameters
     if (request.query) {
       for (const [key, value] of Object.entries(request.query)) {
-        input[key] = value as InputValue
+        if (!UNSAFE_INPUT_KEYS.has(key))
+          input[key] = value as InputValue
       }
     }
 
-    // JSON body
-    if (request.jsonBody) {
+    // JSON body (plain object only)
+    if (request.jsonBody && typeof request.jsonBody === 'object' && !Array.isArray(request.jsonBody)) {
       for (const [key, value] of Object.entries(request.jsonBody as Record<string, unknown>)) {
-        input[key] = value as InputValue
+        if (!UNSAFE_INPUT_KEYS.has(key))
+          input[key] = value as InputValue
       }
     }
 
     // Form body
-    if (request.formBody) {
+    if (request.formBody && typeof request.formBody === 'object') {
       for (const [key, value] of Object.entries(request.formBody)) {
-        input[key] = value as InputValue
+        if (!UNSAFE_INPUT_KEYS.has(key))
+          input[key] = value as InputValue
       }
     }
 
     // Route params
     if (request.params) {
       for (const [key, value] of Object.entries(request.params)) {
-        input[key] = value
+        if (!UNSAFE_INPUT_KEYS.has(key))
+          input[key] = value
       }
     }
 
@@ -485,27 +496,37 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
   }
 
   /**
-   * Validate the request
+   * Validate the request and return ONLY validated keys declared in `rules`
+   * (prevents mass assignment of undeclared fields).
    */
   enhanced.validate = async <T extends Record<string, unknown>>(
     rules: ValidationRules,
     messages?: Record<string, string>,
   ): Promise<T> => {
     const input = getAllInput()
-    const validator = new Validator({
-      customMessages: messages,
-    })
+    const validator = messages && Object.keys(messages).length > 0
+      ? new Validator({ customMessages: messages })
+      : sharedDefaultValidator
 
     const errors = await validator.validate(input as Record<string, unknown>, rules as Record<string, string>)
 
     if (Object.keys(errors).length > 0) {
-      const error = new Error('Validation failed') as Error & { errors: Record<string, string[]> }
+      const error = new ValidationException('Validation failed', errors) as ValidationException & { errors: Record<string, string[]> }
       error.errors = errors
       throw error
     }
 
-    enhanced._validatedData = input as ValidatedData
-    return input as T
+    // Extract ONLY fields explicitly declared in `rules`
+    const validated: Record<string, unknown> = {}
+    for (const ruleKey of Object.keys(rules)) {
+      const topKey = ruleKey.split('.')[0]!
+      if (!UNSAFE_INPUT_KEYS.has(topKey) && Object.hasOwn(input, topKey)) {
+        validated[topKey] = input[topKey]
+      }
+    }
+
+    enhanced._validatedData = validated as ValidatedData
+    return validated as T
   }
 
   /**
@@ -531,7 +552,7 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
     defaultCallback?: () => void,
   ): void => {
     const input = getAllInput()
-    if (key in input && input[key] !== undefined) {
+    if (Object.hasOwn(input, key) && input[key] !== undefined) {
       callback(input[key] as T)
     }
     else if (defaultCallback) {
@@ -596,7 +617,7 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
 
     // Try to match by key
     const stringValue = String(value)
-    if (stringValue in enumType) {
+    if (Object.hasOwn(enumType, stringValue)) {
       return enumType[stringValue as keyof T]
     }
 
@@ -608,13 +629,13 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
    */
   enhanced.collect = <T = unknown>(key: string): Collection<T> => {
     const input = getAllInput()
-    const value = input[key]
+    const value = Object.hasOwn(input, key) ? input[key] : undefined
 
     if (Array.isArray(value)) {
       return new CollectionImpl(value as T[])
     }
 
-    return new CollectionImpl(value ? [value as T] : [])
+    return new CollectionImpl(value !== undefined && value !== null ? [value as T] : [])
   }
 
   /**
@@ -696,14 +717,14 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
     if (keys) {
       const filtered: RequestInput = {}
       for (const key of keys) {
-        if (key in input) {
+        if (Object.hasOwn(input, key)) {
           filtered[key] = input[key]
         }
       }
       enhanced._oldInput = filtered
     }
     else {
-      enhanced._oldInput = input
+      enhanced._oldInput = { ...input }
     }
   }
 
@@ -765,7 +786,7 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
     const input = getAllInput()
     const result = {} as T
     for (const key of keys) {
-      if (key in input) {
+      if (!UNSAFE_INPUT_KEYS.has(key) && Object.hasOwn(input, key)) {
         (result as Record<string, unknown>)[key] = input[key]
       }
     }
@@ -790,9 +811,9 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
   enhanced.has = (key: string | string[]): boolean => {
     const input = getAllInput()
     if (Array.isArray(key)) {
-      return key.every(k => k in input && input[k] !== undefined)
+      return key.every(k => Object.hasOwn(input, k) && input[k] !== undefined)
     }
-    return key in input && input[key] !== undefined
+    return Object.hasOwn(input, key) && input[key] !== undefined
   }
 
   /**
@@ -800,7 +821,7 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
    */
   enhanced.hasAny = (keys: string[]): boolean => {
     const input = getAllInput()
-    return keys.some(k => k in input && input[k] !== undefined)
+    return keys.some(k => Object.hasOwn(input, k) && input[k] !== undefined)
   }
 
   /**
@@ -809,7 +830,7 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
   enhanced.filled = (key: string | string[]): boolean => {
     const input = getAllInput()
     const isFilled = (k: string): boolean => {
-      const value = input[k]
+      const value = Object.hasOwn(input, k) ? input[k] : undefined
       return value !== undefined
         && value !== null
         && value !== ''
@@ -828,20 +849,25 @@ export function enhanceRequestWithMethods(request: EnhancedRequest): EnhancedReq
   enhanced.missing = (key: string | string[]): boolean => {
     const input = getAllInput()
     if (Array.isArray(key)) {
-      return key.every(k => !(k in input) || input[k] === undefined)
+      return key.every(k => !Object.hasOwn(input, k) || input[k] === undefined)
     }
-    return !(key in input) || input[key] === undefined
+    return !Object.hasOwn(input, key) || input[key] === undefined
   }
 
   /**
    * Merge additional data into input
    */
   enhanced.merge = (data: Record<string, unknown>): void => {
-    if (request.jsonBody && typeof request.jsonBody === 'object') {
-      Object.assign(request.jsonBody, data)
+    const safeData: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(data)) {
+      if (!UNSAFE_INPUT_KEYS.has(k))
+        safeData[k] = v
+    }
+    if (request.jsonBody && typeof request.jsonBody === 'object' && !Array.isArray(request.jsonBody)) {
+      Object.assign(request.jsonBody, safeData)
     }
     else {
-      (request as any).jsonBody = data
+      (request as any).jsonBody = safeData
     }
     // In-place mutation doesn't change jsonBody's identity, so drop the
     // memoized merge explicitly

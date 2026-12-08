@@ -8,6 +8,6 @@
 export function parseBearerToken(header: string | null | undefined): string | null {
   if (!header)
     return null
-  const match = /^bearer +([^\s\x00-\x1f\x7f]+)$/i.exec(header.trim())
+  const match = /^bearer +([\x21-\x7e]+)$/i.exec(header.trim())
   return match ? match[1]! : null
 }

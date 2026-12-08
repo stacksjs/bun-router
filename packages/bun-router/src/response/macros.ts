@@ -4,7 +4,24 @@
  * Laravel-style response macros for common response patterns
  */
 
+import { Buffer } from 'node:buffer'
 import process from 'node:process'
+
+const nativeResponseError = Response.error?.bind(Response)
+
+function buildMacroContentDisposition(filename: string): string {
+  const safeName = filename
+    .replace(/[/\\]/g, '_')
+    .replace(/[\r\n\0"]/g, '')
+    .trim() || 'download'
+  const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_')
+  if (safeName === asciiFallback && safeName === filename && /^[\w.-]+$/.test(safeName)) {
+    return `attachment; filename="${asciiFallback}"`
+  }
+  const encoded = encodeURIComponent(safeName)
+    .replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`
+}
 
 export interface ResponseMacro {
   name: string
@@ -136,30 +153,42 @@ export class ResponseWithMacros extends Response {
 function resolveResponseInit(
   statusOrInit: number | ResponseInit,
   headers: Record<string, string>,
-): { status: number, mergedHeaders: Record<string, string> } {
-  if (typeof statusOrInit === 'number')
-    return { status: statusOrInit, mergedHeaders: headers }
+  defaultContentType?: string,
+): { status: number, statusText?: string, headers: Headers } {
+  let status = 200
+  let statusText: string | undefined
+  let resolvedHeaders: Headers
 
-  if (statusOrInit && typeof statusOrInit === 'object') {
-    const status = typeof statusOrInit.status === 'number' ? statusOrInit.status : 200
-    let mergedHeaders = headers
-    if (statusOrInit.headers) {
-      mergedHeaders = {}
-      if (statusOrInit.headers instanceof Headers) {
-        statusOrInit.headers.forEach((value, key) => { mergedHeaders[key] = value })
-      }
-      else if (Array.isArray(statusOrInit.headers)) {
-        for (const [key, value] of statusOrInit.headers)
-          mergedHeaders[key] = value
-      }
-      else {
-        Object.assign(mergedHeaders, statusOrInit.headers as Record<string, string>)
-      }
-    }
-    return { status, mergedHeaders }
+  if (typeof statusOrInit === 'number') {
+    status = statusOrInit
+    resolvedHeaders = new Headers(headers)
+  }
+  else if (statusOrInit && typeof statusOrInit === 'object') {
+    status = typeof statusOrInit.status === 'number' ? statusOrInit.status : 200
+    statusText = statusOrInit.statusText
+    resolvedHeaders = statusOrInit.headers ? new Headers(statusOrInit.headers as any) : new Headers(headers)
+  }
+  else {
+    resolvedHeaders = new Headers(headers)
   }
 
-  return { status: 200, mergedHeaders: headers }
+  if (defaultContentType && !resolvedHeaders.has('content-type')) {
+    resolvedHeaders.set('Content-Type', defaultContentType)
+  }
+
+  return { status, statusText, headers: resolvedHeaders }
+}
+
+function sizedTextResponse(
+  body: string,
+  status: number,
+  headers: Headers,
+  statusText?: string,
+): Response {
+  if (!headers.has('content-length')) {
+    headers.set('Content-Length', String(Buffer.byteLength(body)))
+  }
+  return new Response(body, statusText !== undefined ? { status, statusText, headers } : { status, headers })
 }
 
 /**
@@ -176,23 +205,35 @@ export const BuiltInResponseMacros = {
     if (message !== undefined)
       body.message = message
 
-    return new Response(JSON.stringify(body), {
+    const serialized = JSON.stringify(body)
+    return new Response(serialized, {
       status,
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(serialized)),
+      },
     })
   },
 
   /**
-   * Error response with message and errors
+   * Error response with message and errors.
+   * When invoked with 0 arguments, preserves native WHATWG `Response.error()`.
    */
-  error: (message: string, errors?: Record<string, string[]>, status = 400): Response => {
-    const body: Record<string, unknown> = { error: message }
+  error: (message?: string, errors?: Record<string, string[]>, status = 400): Response => {
+    if (message === undefined && errors === undefined && nativeResponseError) {
+      return nativeResponseError()
+    }
+    const body: Record<string, unknown> = { error: message ?? 'Error' }
     if (errors !== undefined)
       body.errors = errors
 
-    return new Response(JSON.stringify(body), {
+    const serialized = JSON.stringify(body)
+    return new Response(serialized, {
       status,
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(serialized)),
+      },
     })
   },
 
@@ -279,58 +320,54 @@ export const BuiltInResponseMacros = {
     },
     message?: string,
   ): Response => {
-    const lastPage = Math.ceil(pagination.total / pagination.per_page)
-    const from = (pagination.current_page - 1) * pagination.per_page + 1
-    const to = Math.min(from + pagination.per_page - 1, pagination.total)
+    const perPage = Math.max(1, Math.trunc(pagination.per_page) || 1)
+    const total = Math.max(0, Math.trunc(pagination.total) || 0)
+    const currentPage = Math.max(1, Math.trunc(pagination.current_page) || 1)
+    const lastPage = Math.max(1, Math.ceil(total / perPage))
+    const from = total === 0 ? 0 : (currentPage - 1) * perPage + 1
+    const to = total === 0 ? 0 : Math.min(from + perPage - 1, total)
+    const sep = pagination.path.includes('?') ? '&' : '?'
 
     const response: PaginatedResponse<T> = {
       data,
       message,
       meta: {
-        current_page: pagination.current_page,
-        per_page: pagination.per_page,
-        total: pagination.total,
+        current_page: currentPage,
+        per_page: perPage,
+        total,
         last_page: lastPage,
         from,
         to,
         path: pagination.path,
-        first_page_url: `${pagination.path}?page=1`,
-        last_page_url: `${pagination.path}?page=${lastPage}`,
-        next_page_url: pagination.current_page < lastPage
-          ? `${pagination.path}?page=${pagination.current_page + 1}`
+        first_page_url: `${pagination.path}${sep}page=1`,
+        last_page_url: `${pagination.path}${sep}page=${lastPage}`,
+        next_page_url: currentPage < lastPage
+          ? `${pagination.path}${sep}page=${currentPage + 1}`
           : undefined,
-        prev_page_url: pagination.current_page > 1
-          ? `${pagination.path}?page=${pagination.current_page - 1}`
+        prev_page_url: currentPage > 1
+          ? `${pagination.path}${sep}page=${currentPage - 1}`
           : undefined,
       },
     }
 
-    return new Response(JSON.stringify(response), {
+    const serialized = JSON.stringify(response)
+    return new Response(serialized, {
       status: 200,
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(serialized)),
+      },
     })
   },
 
   /**
    * JSON response with custom headers. Accepts BOTH the native
-   * `Response.json(data, init?)` shape (where `init` is a
-   * `ResponseInit` object) AND the legacy positional
-   * `Response.json(data, status, headers)` shape. Required for
-   * backwards-compatibility with framework + third-party code that
-   * calls `Response.json(data, { status: 422 })` — the standard WHATWG
-   * signature that Bun's native `Response.json` ships with.
-   *
-   * See stacksjs/stacks#1857.
+   * `Response.json(data, init?)` shape AND the legacy positional
+   * `Response.json(data, status, headers)` shape.
    */
   json: (data: any, statusOrInit: number | ResponseInit = 200, headers: Record<string, string> = {}): Response => {
-    const { status, mergedHeaders } = resolveResponseInit(statusOrInit, headers)
-    return new Response(JSON.stringify(data), {
-      status,
-      headers: {
-        'Content-Type': 'application/json',
-        ...mergedHeaders,
-      },
-    })
+    const init = resolveResponseInit(statusOrInit, headers, 'application/json')
+    return sizedTextResponse(JSON.stringify(data) ?? 'null', init.status, init.headers, init.statusText)
   },
 
   /**
@@ -338,14 +375,8 @@ export const BuiltInResponseMacros = {
    * `(content, status, headers)`.
    */
   html: (content: string, statusOrInit: number | ResponseInit = 200, headers: Record<string, string> = {}): Response => {
-    const { status, mergedHeaders } = resolveResponseInit(statusOrInit, headers)
-    return new Response(content, {
-      status,
-      headers: {
-        'Content-Type': 'text/html',
-        ...mergedHeaders,
-      },
-    })
+    const init = resolveResponseInit(statusOrInit, headers, 'text/html')
+    return sizedTextResponse(content, init.status, init.headers, init.statusText)
   },
 
   /**
@@ -353,14 +384,8 @@ export const BuiltInResponseMacros = {
    * positional `(content, status, headers)`.
    */
   text: (content: string, statusOrInit: number | ResponseInit = 200, headers: Record<string, string> = {}): Response => {
-    const { status, mergedHeaders } = resolveResponseInit(statusOrInit, headers)
-    return new Response(content, {
-      status,
-      headers: {
-        'Content-Type': 'text/plain',
-        ...mergedHeaders,
-      },
-    })
+    const init = resolveResponseInit(statusOrInit, headers, 'text/plain')
+    return sizedTextResponse(content, init.status, init.headers, init.statusText)
   },
 
   /**
@@ -368,20 +393,17 @@ export const BuiltInResponseMacros = {
    * `(content, status, headers)`.
    */
   xml: (content: string, statusOrInit: number | ResponseInit = 200, headers: Record<string, string> = {}): Response => {
-    const { status, mergedHeaders } = resolveResponseInit(statusOrInit, headers)
-    return new Response(content, {
-      status,
-      headers: {
-        'Content-Type': 'application/xml',
-        ...mergedHeaders,
-      },
-    })
+    const init = resolveResponseInit(statusOrInit, headers, 'application/xml')
+    return sizedTextResponse(content, init.status, init.headers, init.statusText)
   },
 
   /**
    * Redirect response
    */
   redirect: (url: string, status = 302): Response => {
+    if (/[\r\n\0]/.test(url)) {
+      throw new Error('Redirect Location header must not contain CR, LF, or NUL characters')
+    }
     return new Response(null, {
       status,
       headers: {
@@ -409,7 +431,7 @@ export const BuiltInResponseMacros = {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Disposition': buildMacroContentDisposition(filename),
       },
     })
   },
@@ -441,8 +463,10 @@ export const BuiltInResponseMacros = {
     etag?: string,
   ): Response => {
     const cacheControl = isPublic ? `public, max-age=${maxAge}` : `private, max-age=${maxAge}`
+    const serialized = JSON.stringify(data) ?? 'null'
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(serialized)),
       'Cache-Control': cacheControl,
     }
 
@@ -450,7 +474,7 @@ export const BuiltInResponseMacros = {
       headers.ETag = etag
     }
 
-    return new Response(JSON.stringify(data), {
+    return new Response(serialized, {
       status: 200,
       headers,
     })
@@ -465,14 +489,20 @@ export const BuiltInResponseMacros = {
     methods = 'GET,POST,PUT,DELETE,OPTIONS',
     headers = 'Content-Type,Authorization',
   ): Response => {
-    return new Response(JSON.stringify(data), {
+    const serialized = JSON.stringify(data) ?? 'null'
+    const responseHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(serialized)),
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': methods,
+      'Access-Control-Allow-Headers': headers,
+    }
+    if (origin !== '*') {
+      responseHeaders.Vary = 'Origin'
+    }
+    return new Response(serialized, {
       status: 200,
-      headers: {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': origin,
-        'Access-Control-Allow-Methods': methods,
-        'Access-Control-Allow-Headers': headers,
-      },
+      headers: responseHeaders,
     })
   },
 
@@ -482,11 +512,14 @@ export const BuiltInResponseMacros = {
   sse: (data: string, event?: string, id?: string): Response => {
     let sseData = ''
 
-    if (id)
-      sseData += `id: ${id}\n`
-    if (event)
-      sseData += `event: ${event}\n`
-    sseData += `data: ${data}\n\n`
+    if (id !== undefined)
+      sseData += `id: ${String(id).replace(/[\r\n\0]/g, '')}\n`
+    if (event !== undefined)
+      sseData += `event: ${String(event).replace(/[\r\n\0]/g, '')}\n`
+    for (const line of String(data).split(/\r\n|\r|\n/)) {
+      sseData += `data: ${line}\n`
+    }
+    sseData += '\n'
 
     return new Response(sseData, {
       status: 200,
@@ -511,10 +544,12 @@ export const BuiltInResponseMacros = {
       uptime: process.uptime?.() || 0,
     }
 
-    return new Response(JSON.stringify(response), {
+    const serialized = JSON.stringify(response)
+    return new Response(serialized, {
       status: statusCode,
       headers: {
         'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(serialized)),
       },
     })
   },

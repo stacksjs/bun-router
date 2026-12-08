@@ -91,19 +91,24 @@ interface PeerSource {
 }
 
 /**
- * The server that answers `requestIP()`.
- *
- * Bun resolves a request's socket from the request itself, so any server
- * instance can name the peer of any request it was handed - including one
- * that has since stopped. The router records the server it starts here so
- * that code holding only a request (middleware, a key generator) can ask.
+ * Registered servers whose `requestIP()` can name request peers.
+ * Keeping a Set prevents a second `Router.serve()` from clobbering the first.
  */
-let peerSource: PeerSource | undefined
+const peerSources = new Set<PeerSource>()
 
-/** Record the server whose `requestIP()` names request peers. Called by `Router#serve`. */
+/** Record a server whose `requestIP()` names request peers. Called by `Router#serve`. */
 export function registerPeerSource(server: PeerSource | undefined): void {
-  if (server && typeof server.requestIP === 'function')
-    peerSource = server
+  if (server && typeof server.requestIP === 'function') {
+    // Re-insert so the most recently registered server is checked first
+    peerSources.delete(server)
+    peerSources.add(server)
+  }
+}
+
+/** Unregister a stopped server from peer lookup. */
+export function unregisterPeerSource(server: PeerSource | undefined): void {
+  if (server)
+    peerSources.delete(server)
 }
 
 /**
@@ -112,15 +117,21 @@ export function registerPeerSource(server: PeerSource | undefined): void {
  * `handleRequest` directly) or one that arrived over a Unix socket.
  */
 export function peerAddress(req: Request): string | null {
-  if (!peerSource)
+  if (peerSources.size === 0)
     return null
-  try {
-    const address = peerSource.requestIP(req)?.address
-    return address ? normalizeAddress(address) : null
+  // Iterate in reverse registration order (most recent first)
+  const sources = Array.from(peerSources)
+  for (let i = sources.length - 1; i >= 0; i--) {
+    try {
+      const address = sources[i]!.requestIP(req)?.address
+      if (address)
+        return normalizeAddress(address)
+    }
+    catch {
+      // Try next registered server
+    }
   }
-  catch {
-    return null
-  }
+  return null
 }
 
 const listCache = new WeakMap<readonly string[], BlockList>()
@@ -136,10 +147,16 @@ function blockListFor(ranges: readonly string[]): BlockList {
     if (family === 0)
       continue
     const type = family === 4 ? 'ipv4' : 'ipv6'
-    if (prefix === undefined)
+    if (prefix === undefined) {
       list.addAddress(address, type)
-    else
-      list.addSubnet(address, Number(prefix), type)
+    }
+    else {
+      const parsedPrefix = Number(prefix)
+      const maxPrefix = family === 4 ? 32 : 128
+      if (Number.isInteger(parsedPrefix) && parsedPrefix >= 0 && parsedPrefix <= maxPrefix) {
+        list.addSubnet(address, parsedPrefix, type)
+      }
+    }
   }
   listCache.set(ranges, list)
   return list
@@ -170,22 +187,38 @@ export function normalizeAddress(raw: string): string {
     // `1.2.3.4:5678`
     value = value.slice(0, value.lastIndexOf(':'))
   }
-  if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(value))
+  // Strip IPv6 zone ID (e.g. `fe80::1%en0`)
+  const zoneIdx = value.indexOf('%')
+  if (zoneIdx > 0)
+    value = value.slice(0, zoneIdx)
+
+  // Dotted-quad IPv4-mapped IPv6 (`::ffff:1.2.3.4`)
+  if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(value)) {
     value = value.slice(7)
+  }
+  else {
+    // Hex IPv4-mapped IPv6 (`::ffff:7f00:1` or `0:0:0:0:0:ffff:7f00:0001`)
+    const hexMapped = /^(?:(?:0{1,4}:){5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(value)
+    if (hexMapped) {
+      const hi = Number.parseInt(hexMapped[1]!, 16)
+      const lo = Number.parseInt(hexMapped[2]!, 16)
+      value = `${(hi >> 8) & 0xFF}.${hi & 0xFF}.${(lo >> 8) & 0xFF}.${lo & 0xFF}`
+    }
+  }
   return value.slice(0, 64)
 }
 
 function forwardedHops(req: Request): string[] {
   const forwardedFor = req.headers.get('x-forwarded-for')
   if (forwardedFor) {
-    const hops = forwardedFor.split(',').map(normalizeAddress).filter(Boolean)
+    const hops = forwardedFor.split(',').map(normalizeAddress).filter(hop => hop.length > 0 && isIP(hop) !== 0)
     if (hops.length > 0)
       return hops
   }
   const realIp = req.headers.get('x-real-ip')
   if (realIp) {
     const hop = normalizeAddress(realIp)
-    if (hop)
+    if (hop && isIP(hop) !== 0)
       return [hop]
   }
   return []
@@ -203,29 +236,36 @@ function forwardedHops(req: Request): string[] {
 export function clientAddressChain(req: Request, options: ClientAddressOptions = {}): string[] {
   const trusted = options.trustedProxies ?? PRIVATE_NETWORK_RANGES
   const peer = peerAddress(req)
+  const cfEnabled = options.cloudflare !== false
 
-  if (peer && !addressInRanges(peer, trusted))
-    return [peer]
+  const prependCloudflareVisitor = (chain: string[]): string[] => {
+    const edge = chain[0]
+    if (edge && cfEnabled && addressInRanges(edge, CLOUDFLARE_IP_RANGES)) {
+      const visitor = req.headers.get('cf-connecting-ip')
+      if (visitor) {
+        const address = normalizeAddress(visitor)
+        if (isIP(address) !== 0)
+          chain.unshift(address)
+      }
+    }
+    return chain
+  }
+
+  // If the socket peer is not a configured trusted proxy, still honor
+  // CF-Connecting-IP when the peer itself is a Cloudflare edge IP.
+  if (peer && !addressInRanges(peer, trusted)) {
+    return prependCloudflareVisitor([peer])
+  }
 
   const hops = forwardedHops(req)
   const chain: string[] = peer ? [peer] : []
   for (let i = hops.length - 1; i >= 0; i--) {
-    chain.unshift(hops[i])
-    if (!addressInRanges(hops[i], trusted))
+    chain.unshift(hops[i]!)
+    if (!addressInRanges(hops[i]!, trusted))
       break
   }
 
-  const client = chain[0]
-  if (client && options.cloudflare !== false && addressInRanges(client, CLOUDFLARE_IP_RANGES)) {
-    const visitor = req.headers.get('cf-connecting-ip')
-    if (visitor) {
-      const address = normalizeAddress(visitor)
-      if (isIP(address) !== 0)
-        chain.unshift(address)
-    }
-  }
-
-  return chain
+  return prependCloudflareVisitor(chain)
 }
 
 /**

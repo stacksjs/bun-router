@@ -97,6 +97,29 @@ export interface ResponseFactory {
  * and a reader loop over an in-memory body costs several times what the
  * response itself does. A caller's own `Content-Length` still wins.
  */
+const sharedTextEncoder = new TextEncoder()
+
+function buildContentDisposition(filename: string, disposition: 'attachment' | 'inline' = 'attachment'): string {
+  const safeName = filename
+    .replace(/[/\\]/g, '_')
+    .replace(/[\r\n\0"]/g, '')
+    .trim() || 'download'
+  const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_')
+  if (safeName === asciiFallback && safeName === filename && /^[\w.-]+$/.test(safeName)) {
+    return `${disposition}; filename="${asciiFallback}"`
+  }
+  const encoded = encodeURIComponent(safeName)
+    .replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`
+}
+
+function sanitizeRedirectLocation(url: string): string {
+  if (/[\r\n\0]/.test(url)) {
+    throw new Error('Redirect Location header must not contain CR, LF, or NUL characters')
+  }
+  return url
+}
+
 function serialized(body: string, contentType: string, status: ResponseStatus, headers: Record<string, string>): Response {
   return new Response(body, {
     status,
@@ -111,18 +134,11 @@ function serialized(body: string, contentType: string, status: ResponseStatus, h
 export const response: ResponseFactory = {
   /**
    * Create a JSON response with proper typing.
-   *
-   * The second argument may be either a status code (Hono/Express style) or
-   * a `JsonResponseOptions` bag. The number form exists because passing a
-   * status as the second arg is the most common pattern in other web
-   * frameworks, and the silent `response.json(data, 401)` → HTTP 200 trap
-   * (the number was being interpreted as `options` and discarded) caused
-   * real bugs.
    */
   json: <T>(data: T, options: JsonResponseOptions | ResponseStatus = {}): Response => {
     const opts: JsonResponseOptions = typeof options === 'number' ? { status: options } : options
     const { status = 200, headers = {}, pretty = false } = opts
-    const body = pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data)
+    const body = (pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data)) ?? 'null'
 
     return serialized(body, 'application/json', status, headers)
   },
@@ -159,7 +175,7 @@ export const response: ResponseFactory = {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Content-Disposition': `attachment; filename="${downloadFilename}"`,
+        'Content-Disposition': buildContentDisposition(downloadFilename, 'attachment'),
         'Content-Length': String(file.size),
         ...headers,
       },
@@ -200,24 +216,27 @@ export const response: ResponseFactory = {
     filename: string,
     options: StreamDownloadOptions = {},
   ): Response => {
-    const { contentType = 'application/octet-stream', headers = {} } = options
+    const { contentType = 'application/octet-stream', headers = {}, disposition = 'attachment' } = options
 
+    let iterator: AsyncIterator<string | Uint8Array> | null = null
     const stream = new ReadableStream({
-      async start(controller) {
+      async pull(controller) {
         try {
-          for await (const chunk of generator()) {
-            if (typeof chunk === 'string') {
-              controller.enqueue(new TextEncoder().encode(chunk))
-            }
-            else {
-              controller.enqueue(chunk)
-            }
+          if (!iterator)
+            iterator = generator()[Symbol.asyncIterator]()
+          const { value, done } = await iterator.next()
+          if (done) {
+            controller.close()
+            return
           }
-          controller.close()
+          controller.enqueue(typeof value === 'string' ? sharedTextEncoder.encode(value) : value)
         }
         catch (error) {
           controller.error(error)
         }
+      },
+      async cancel() {
+        await iterator?.return?.()
       },
     })
 
@@ -225,8 +244,7 @@ export const response: ResponseFactory = {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Content-Disposition': `attachment; filename="${filename}"`,
-        'Transfer-Encoding': 'chunked',
+        'Content-Disposition': buildContentDisposition(filename, disposition),
         ...headers,
       },
     })
@@ -239,7 +257,7 @@ export const response: ResponseFactory = {
     return new Response(null, {
       status,
       headers: {
-        Location: url,
+        Location: sanitizeRedirectLocation(url),
       },
     })
   },
@@ -259,11 +277,23 @@ export const response: ResponseFactory = {
   },
 
   /**
-   * Redirect back (requires Referer header)
+   * Redirect back (validates Referer is same-origin http/https to prevent open redirects)
    */
   back: (request: Request, fallback: string = '/'): Response => {
-    const referer = request.headers.get('referer') || fallback
-    return response.redirect(referer)
+    const referer = request.headers.get('referer')
+    if (referer && !/[\r\n\0]/.test(referer)) {
+      try {
+        const reqUrl = new URL(request.url)
+        const refUrl = new URL(referer, reqUrl.origin)
+        if ((refUrl.protocol === 'http:' || refUrl.protocol === 'https:') && refUrl.origin === reqUrl.origin) {
+          return response.redirect(`${refUrl.pathname}${refUrl.search}${refUrl.hash}`)
+        }
+      }
+      catch {
+        // Fall back on malformed URL
+      }
+    }
+    return response.redirect(fallback)
   },
 
   /**
@@ -321,25 +351,29 @@ export const response: ResponseFactory = {
       path: string
     },
   ): Response => {
-    const { page, perPage, total, path } = options
-    const lastPage = Math.ceil(total / perPage)
-    const from = (page - 1) * perPage + 1
-    const to = Math.min(page * perPage, total)
+    const safePerPage = Math.max(1, Math.trunc(options.perPage) || 1)
+    const safeTotal = Math.max(0, Math.trunc(options.total) || 0)
+    const safePage = Math.max(1, Math.trunc(options.page) || 1)
+    const { path } = options
+    const lastPage = Math.max(1, Math.ceil(safeTotal / safePerPage))
+    const from = safeTotal === 0 ? 0 : (safePage - 1) * safePerPage + 1
+    const to = safeTotal === 0 ? 0 : Math.min(safePage * safePerPage, safeTotal)
+    const sep = path.includes('?') ? '&' : '?'
 
     return response.json({
       data,
       meta: {
-        current_page: page,
-        per_page: perPage,
-        total,
+        current_page: safePage,
+        per_page: safePerPage,
+        total: safeTotal,
         last_page: lastPage,
         from,
         to,
         path,
-        first_page_url: `${path}?page=1`,
-        last_page_url: `${path}?page=${lastPage}`,
-        next_page_url: page < lastPage ? `${path}?page=${page + 1}` : null,
-        prev_page_url: page > 1 ? `${path}?page=${page - 1}` : null,
+        first_page_url: `${path}${sep}page=1`,
+        last_page_url: `${path}${sep}page=${lastPage}`,
+        next_page_url: safePage < lastPage ? `${path}${sep}page=${safePage + 1}` : null,
+        prev_page_url: safePage > 1 ? `${path}${sep}page=${safePage - 1}` : null,
       },
     })
   },
@@ -549,28 +583,30 @@ export class ResponseBuilder {
    * Serialize cookie to string
    */
   private serializeCookie(name: string, value: string, options: ResponseCookieOptions): string {
+    const sanitizeAttr = (val: string): string => val.replace(/[;\r\n\0]/g, '')
     let cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}`
 
-    if (options.maxAge !== undefined) {
-      cookie += `; Max-Age=${options.maxAge}`
+    if (options.maxAge !== undefined && Number.isFinite(options.maxAge)) {
+      cookie += `; Max-Age=${Math.trunc(options.maxAge)}`
     }
-    if (options.expires) {
+    if (options.expires instanceof Date && !Number.isNaN(options.expires.getTime())) {
       cookie += `; Expires=${options.expires.toUTCString()}`
     }
     if (options.httpOnly) {
       cookie += '; HttpOnly'
     }
-    if (options.secure) {
+    const sameSiteLower = options.sameSite?.toLowerCase()
+    if (options.secure || sameSiteLower === 'none') {
       cookie += '; Secure'
     }
     if (options.path) {
-      cookie += `; Path=${options.path}`
+      cookie += `; Path=${sanitizeAttr(options.path)}`
     }
     if (options.domain) {
-      cookie += `; Domain=${options.domain}`
+      cookie += `; Domain=${sanitizeAttr(options.domain)}`
     }
-    if (options.sameSite) {
-      cookie += `; SameSite=${options.sameSite.charAt(0).toUpperCase() + options.sameSite.slice(1)}`
+    if (sameSiteLower === 'strict' || sameSiteLower === 'lax' || sameSiteLower === 'none') {
+      cookie += `; SameSite=${sameSiteLower.charAt(0).toUpperCase() + sameSiteLower.slice(1)}`
     }
 
     return cookie

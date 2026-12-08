@@ -76,7 +76,7 @@ export function isCompressible(contentType: string | null): boolean {
     return true
 
   if (contentType.startsWith('text/')) {
-    if (!contentType.startsWith('text/event-stream'))
+    if (!contentType.slice(0, 17).toLowerCase().startsWith('text/event-stream'))
       return true
     if (contentType.length === 17)
       return false
@@ -100,19 +100,16 @@ export function isCompressible(contentType: string | null): boolean {
   if (type.startsWith('text/'))
     return true
 
+  if (type.endsWith('+json') || type.endsWith('+xml'))
+    return true
+
   return [
     'application/json',
-    'application/ld+json',
-    'application/manifest+json',
     'application/javascript',
     'application/x-javascript',
     'application/xml',
-    'application/xhtml+xml',
-    'application/rss+xml',
-    'application/atom+xml',
     'application/graphql',
     'application/x-ndjson',
-    'image/svg+xml',
   ].includes(type)
 }
 
@@ -144,7 +141,9 @@ function negotiateResponseEncoding(header: string | null): EncodingNegotiation {
 
   for (const part of header.split(',')) {
     const separator = part.indexOf(';')
-    const name = (separator < 0 ? part : part.slice(0, separator)).trim().toLowerCase()
+    let name = (separator < 0 ? part : part.slice(0, separator)).trim().toLowerCase()
+    if (name === 'x-gzip')
+      name = 'gzip'
     if (name !== 'gzip' && name !== 'deflate' && name !== 'identity' && name !== '*')
       continue
 
@@ -187,21 +186,35 @@ function negotiateResponseEncoding(header: string | null): EncodingNegotiation {
  * bodies too small to be worth it; when there is not, the body is piped and
  * the threshold cannot apply.
  */
+function parseContentLength(header: string | null): number {
+  if (!header)
+    return Number.NaN
+  const trimmed = header.trim()
+  if (!/^\d+$/.test(trimmed))
+    return Number.NaN
+  return Number(trimmed)
+}
+
+function hasNoTransform(headers: Headers): boolean {
+  const cc = headers.get('cache-control')
+  return Boolean(cc && /(?:^|,)\s*no-transform(?:\s*,|$)/i.test(cc))
+}
+
 export function shouldCompress(response: Response, encoding: string | null, threshold: number): boolean {
   if (!encoding)
     return false
 
-  // 204 and 304 carry no body; 206 is a range somebody is reassembling.
-  if (response.status === 204 || response.status === 304 || response.status === 206)
+  // 1xx, 204, 205, 304 carry no body; 206 is a range somebody is reassembling.
+  if (response.status < 200 || response.status === 204 || response.status === 205 || response.status === 304 || response.status === 206)
     return false
 
-  if (response.headers.has('content-encoding'))
+  if (response.headers.has('content-encoding') || hasNoTransform(response.headers))
     return false
 
   if (!isCompressible(response.headers.get('content-type')))
     return false
 
-  const length = Number(response.headers.get('content-length') ?? Number.NaN)
+  const length = parseContentLength(response.headers.get('content-length'))
   // Reading Response.body can materialize a stream. A known short body does
   // not need one just to decide that it will be sent without compression.
   if (Number.isFinite(length) && !(length >= threshold))
@@ -229,31 +242,18 @@ export function applyResponseCompression(
     return response
 
   const headers = response.headers
-  if (headers.has('content-encoding'))
+  if (headers.has('content-encoding') || hasNoTransform(headers))
     return response
 
   /*
-   * A 204 leaves before any of this.
-   *
-   * It has no representation, so there is nothing to compress and - the part
-   * that is easy to miss - nothing that varies either. Every branch below ends
-   * in `Vary: Accept-Encoding`, which on a 204 advertises a dimension that
-   * cannot exist: the answer to "what do these bytes look like" is identical
-   * for every offer, including no offer at all. The common one is a CORS
-   * preflight, where it lands beside Origin, Access-Control-Request-Method and
-   * Access-Control-Request-Headers as the only entry that is not a real
-   * dimension of the answer.
-   *
-   * 304 is deliberately not here: that carries the `Vary` of the
-   * representation it is refreshing, and dropping an entry from it is how a
-   * revalidating cache selects the wrong stored copy.
+   * 1xx, 204, and 205 have no body representation and leave before any of this.
    */
-  if (response.status === 204)
+  if (response.status < 200 || response.status === 204 || response.status === 205)
     return response
 
   const threshold = options.threshold ?? DEFAULT_COMPRESSION.threshold
   const acceptEncoding = request.headers.get('accept-encoding')
-  const length = acceptEncoding ? Number(headers.get('content-length') ?? Number.NaN) : Number.NaN
+  const length = acceptEncoding ? parseContentLength(headers.get('content-length')) : Number.NaN
   const belowThreshold = Number.isFinite(length) && !(length >= threshold)
   // Only a weighted identity or wildcard offer can refuse identity. Other
   // offers keep the short-body path without parsing or opening its stream.
@@ -370,6 +370,15 @@ function createCompressedResponse(
   headers.set('Content-Encoding', encoding)
   appendVary(headers, 'Accept-Encoding')
 
+  // RFC 9110 §8.8.3.3: encoding a representation invalidates a strong ETag
+  const etag = headers.get('etag')
+  if (etag && !etag.startsWith('W/')) {
+    headers.set('ETag', `W/${etag}`)
+  }
+
+  // Compressed responses are not byte-range addressable
+  headers.delete('Accept-Ranges')
+
   // The compressed length is not known until the body ends, and a wrong
   // `Content-Length` is a truncated page rather than a slow one.
   headers.delete('Content-Length')
@@ -441,18 +450,24 @@ export async function peekBody(
   let size = 0
   let ended = false
 
-  while (size < limit) {
-    const { value, done } = await reader.read()
+  try {
+    while (size < limit) {
+      const { value, done } = await reader.read()
 
-    if (done) {
-      ended = true
-      break
-    }
+      if (done) {
+        ended = true
+        break
+      }
 
-    if (value) {
-      prefix.push(value)
-      size += value.byteLength
+      if (value) {
+        prefix.push(value)
+        size += value.byteLength
+      }
     }
+  }
+  catch (error) {
+    reader.releaseLock()
+    throw error
   }
 
   if (ended) {
