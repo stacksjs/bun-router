@@ -14,9 +14,10 @@ export class MemorySessionStore implements SessionStore<SessionData> {
   private sessions = new Map<string, StoredSession>()
   private cleanupInterval: ReturnType<typeof setInterval> | null = null
 
-  constructor(private defaultTtl: number = 86400) {
-    // Run cleanup every 5 minutes
+  constructor(private defaultTtl: number = 86400, private maxSessions: number = 100_000) {
+    // Run cleanup every 5 minutes (unref so it does not keep the process alive)
     this.cleanupInterval = setInterval(() => this.cleanup(), 5 * 60 * 1000)
+    this.cleanupInterval.unref?.()
   }
 
   async get(sid: string): Promise<SessionData | null> {
@@ -33,6 +34,18 @@ export class MemorySessionStore implements SessionStore<SessionData> {
 
   async set(sid: string, session: SessionData, ttl?: number): Promise<void> {
     const expiresAt = Date.now() + (ttl ?? this.defaultTtl) * 1000
+    if (this.sessions.has(sid)) {
+      this.sessions.delete(sid)
+    }
+    else if (this.sessions.size >= this.maxSessions) {
+      this.cleanup()
+      while (this.sessions.size >= this.maxSessions) {
+        const oldestKey = this.sessions.keys().next().value
+        if (oldestKey === undefined)
+          break
+        this.sessions.delete(oldestKey)
+      }
+    }
     this.sessions.set(sid, { data: session, expiresAt })
   }
 

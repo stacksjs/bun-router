@@ -1,17 +1,20 @@
-import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import type { SessionData, SessionStore } from '../types/core'
+import { existsSync, mkdirSync } from 'node:fs'
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 interface FileSession {
   data: SessionData
   expiresAt: number
 }
 
+const VALID_SID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/
+
 /**
  * File-based session store.
- * Persists sessions to disk as JSON files.
- * Suitable for single-server deployments.
+ * Persists sessions to disk as JSON files using non-blocking async I/O,
+ * atomic renames, strict session ID validation, and restrictive file modes.
  */
 export class FileSessionStore implements SessionStore<SessionData> {
   private dir: string
@@ -23,29 +26,34 @@ export class FileSessionStore implements SessionStore<SessionData> {
   ) {
     this.dir = dir || join(tmpdir(), 'bun-router-sessions')
     if (!existsSync(this.dir)) {
-      mkdirSync(this.dir, { recursive: true })
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 })
     }
 
-    // Cleanup every 10 minutes
-    this.cleanupInterval = setInterval(() => this.cleanup(), 10 * 60 * 1000)
+    // Cleanup every 10 minutes (unref so it does not prevent graceful exit)
+    this.cleanupInterval = setInterval(() => {
+      void this.cleanup()
+    }, 10 * 60 * 1000)
+    this.cleanupInterval.unref?.()
   }
 
-  private filePath(sid: string): string {
-    // Sanitize session ID to prevent path traversal
-    const safeSid = sid.replace(/[^a-zA-Z0-9_-]/g, '')
-    return join(this.dir, `${safeSid}.json`)
+  private filePath(sid: string): string | null {
+    if (!sid || !VALID_SID_REGEX.test(sid)) {
+      return null
+    }
+    return join(this.dir, `${sid}.json`)
   }
 
   async get(sid: string): Promise<SessionData | null> {
     const path = this.filePath(sid)
-    if (!existsSync(path)) return null
+    if (!path)
+      return null
 
     try {
-      const content = readFileSync(path, 'utf-8')
+      const content = await readFile(path, 'utf-8')
       const stored: FileSession = JSON.parse(content)
 
       if (Date.now() > stored.expiresAt) {
-        unlinkSync(path)
+        await unlink(path).catch(() => {})
         return null
       }
 
@@ -57,31 +65,36 @@ export class FileSessionStore implements SessionStore<SessionData> {
   }
 
   async set(sid: string, session: SessionData, ttl?: number): Promise<void> {
+    const path = this.filePath(sid)
+    if (!path) {
+      throw new Error('Invalid session ID')
+    }
+
     const stored: FileSession = {
       data: session,
       expiresAt: Date.now() + (ttl ?? this.defaultTtl) * 1000,
     }
 
-    writeFileSync(this.filePath(sid), JSON.stringify(stored), 'utf-8')
+    await mkdir(this.dir, { recursive: true, mode: 0o700 })
+    const tmpPath = `${path}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+    await writeFile(tmpPath, JSON.stringify(stored), { encoding: 'utf-8', mode: 0o600 })
+    await rename(tmpPath, path)
   }
 
   async destroy(sid: string): Promise<void> {
     const path = this.filePath(sid)
-    if (existsSync(path)) {
-      unlinkSync(path)
-    }
+    if (!path)
+      return
+
+    await unlink(path).catch(() => {})
   }
 
   async touch(sid: string, session: SessionData, ttl?: number): Promise<void> {
     const path = this.filePath(sid)
-    if (!existsSync(path)) return
+    if (!path || !existsSync(path))
+      return
 
-    const stored: FileSession = {
-      data: session,
-      expiresAt: Date.now() + (ttl ?? this.defaultTtl) * 1000,
-    }
-
-    writeFileSync(path, JSON.stringify(stored), 'utf-8')
+    await this.set(sid, session, ttl)
   }
 
   async all(): Promise<Record<string, SessionData>> {
@@ -89,24 +102,27 @@ export class FileSessionStore implements SessionStore<SessionData> {
     const now = Date.now()
 
     try {
-      const files = readdirSync(this.dir).filter(f => f.endsWith('.json'))
+      const files = (await readdir(this.dir)).filter(f => f.endsWith('.json'))
       for (const file of files) {
-        const content = readFileSync(join(this.dir, file), 'utf-8')
-        const stored: FileSession = JSON.parse(content)
-        if (now <= stored.expiresAt) {
-          const sid = file.replace('.json', '')
-          result[sid] = stored.data
+        try {
+          const content = await readFile(join(this.dir, file), 'utf-8')
+          const stored: FileSession = JSON.parse(content)
+          if (now <= stored.expiresAt) {
+            const sid = file.slice(0, -5)
+            result[sid] = stored.data
+          }
         }
+        catch { /* skip corrupt session file */ }
       }
     }
-    catch { /* ignore errors */ }
+    catch { /* ignore directory read errors */ }
 
     return result
   }
 
   async length(): Promise<number> {
     try {
-      return readdirSync(this.dir).filter(f => f.endsWith('.json')).length
+      return (await readdir(this.dir)).filter(f => f.endsWith('.json')).length
     }
     catch {
       return 0
@@ -115,25 +131,26 @@ export class FileSessionStore implements SessionStore<SessionData> {
 
   async clear(): Promise<void> {
     try {
-      const files = readdirSync(this.dir).filter(f => f.endsWith('.json'))
-      for (const file of files) {
-        unlinkSync(join(this.dir, file))
-      }
+      const files = (await readdir(this.dir)).filter(f => f.endsWith('.json'))
+      await Promise.all(files.map(file => unlink(join(this.dir, file)).catch(() => {})))
     }
     catch { /* ignore errors */ }
   }
 
-  private cleanup(): void {
+  private async cleanup(): Promise<void> {
     const now = Date.now()
     try {
-      const files = readdirSync(this.dir).filter(f => f.endsWith('.json'))
+      const files = (await readdir(this.dir)).filter(f => f.endsWith('.json'))
       for (const file of files) {
         const path = join(this.dir, file)
-        const content = readFileSync(path, 'utf-8')
-        const stored: FileSession = JSON.parse(content)
-        if (now > stored.expiresAt) {
-          unlinkSync(path)
+        try {
+          const content = await readFile(path, 'utf-8')
+          const stored: FileSession = JSON.parse(content)
+          if (now > stored.expiresAt) {
+            await unlink(path).catch(() => {})
+          }
         }
+        catch { /* skip corrupt file without aborting cleanup */ }
       }
     }
     catch { /* ignore errors */ }

@@ -80,6 +80,7 @@ export class SessionManager {
   private flashedKeys: string[] = []
   private previousFlash: Record<string, unknown> = {}
   private dirty = false
+  private destroyed = false
 
   constructor(sessionId: string, data: SessionData, store: SessionStore<SessionData>) {
     this.sessionId = sessionId
@@ -94,15 +95,27 @@ export class SessionManager {
     return this.sessionId
   }
 
+  get isDirty(): boolean {
+    return this.dirty
+  }
+
+  get isDestroyed(): boolean {
+    return this.destroyed
+  }
+
+  get hadPreviousFlash(): boolean {
+    return Object.keys(this.previousFlash).length > 0
+  }
+
   /**
    * Get a value from the session
    */
   get<T = unknown>(key: string): T | undefined {
     // Check flash data first
-    if (this.data.flash && key in this.data.flash) {
+    if (this.data.flash && Object.hasOwn(this.data.flash, key)) {
       return this.data.flash[key] as T
     }
-    if (this.data.data && key in this.data.data) {
+    if (this.data.data && Object.hasOwn(this.data.data, key)) {
       return this.data.data[key] as T
     }
     return undefined
@@ -115,13 +128,17 @@ export class SessionManager {
     if (!this.data.data) this.data.data = {}
     this.data.data[key] = value
     this.dirty = true
+    this.destroyed = false
   }
 
   /**
    * Check if a key exists in the session
    */
   has(key: string): boolean {
-    return (this.data.data && key in this.data.data) || (this.data.flash && key in this.data.flash) || false
+    return Boolean(
+      (this.data.data && Object.hasOwn(this.data.data, key))
+      || (this.data.flash && Object.hasOwn(this.data.flash, key)),
+    )
   }
 
   /**
@@ -184,6 +201,9 @@ export class SessionManager {
   async regenerate(): Promise<string> {
     const oldId = this.sessionId
     this.sessionId = generateSessionId()
+    this.data.id = this.sessionId
+    this.destroyed = false
+    this.dirty = true
 
     // Move data to new session
     await this.store.set(this.sessionId, this.data)
@@ -199,6 +219,8 @@ export class SessionManager {
     const oldId = this.sessionId
     this.sessionId = generateSessionId()
     this.data = { id: this.sessionId }
+    this.destroyed = false
+    this.dirty = true
 
     await this.store.destroy(oldId)
     await this.store.set(this.sessionId, this.data)
@@ -211,6 +233,10 @@ export class SessionManager {
    * Call this at the end of the request.
    */
   async save(): Promise<void> {
+    if (this.destroyed) {
+      return
+    }
+
     // Clear old flash data (data that was available this request but not re-flashed)
     if (this.data.flash) {
       const newFlash: Record<string, unknown> = {}
@@ -223,12 +249,15 @@ export class SessionManager {
     }
 
     await this.store.set(this.sessionId, this.data)
+    this.dirty = false
   }
 
   /**
    * Destroy the session completely
    */
   async destroy(): Promise<void> {
+    this.destroyed = true
+    this.dirty = false
     await this.store.destroy(this.sessionId)
     this.data = {}
   }

@@ -31,18 +31,16 @@ export default class Session {
     const cookieName = sessionConfig?.name || 'session'
 
     // Get session ID from cookie or generate a new one
-    let sessionId = req.cookies?.get(cookieName) || ''
+    const incomingSessionId = req.cookies?.get(cookieName) || ''
+    let sessionId = incomingSessionId
     let isNewSession = false
 
-    if (!sessionId) {
-      sessionId = generateSessionId()
-      isNewSession = true
-    }
+    // Load session data from store if a cookie was provided
+    let sessionData = sessionId ? await this.store.get(sessionId) : null
 
-    // Load session data from store
-    let sessionData = isNewSession ? null : await this.store.get(sessionId)
-
+    // Always generate a fresh CSPRNG session ID when missing or unknown to prevent session fixation
     if (!sessionData) {
+      sessionId = generateSessionId()
       sessionData = { id: sessionId }
       isNewSession = true
     }
@@ -54,37 +52,53 @@ export default class Session {
     // Continue to next middleware/handler
     const response = await next()
 
-    // Save session after the response
-    await manager.save()
-
-    // Set session cookie on the response
-    const cookieOptions: CookieOptions = {
-      maxAge: sessionConfig?.cookie?.maxAge || 86400000,
-      path: sessionConfig?.cookie?.path || '/',
+    if (manager.isDestroyed) {
+      if (!req._cookiesToDelete) {
+        req._cookiesToDelete = []
+      }
+      req._cookiesToDelete.push({
+        name: cookieName,
+        options: { path: sessionConfig?.cookie?.path || '/' },
+      })
+      return response || new Response('Not Found', { status: 404 })
     }
 
-    if (sessionConfig?.cookie?.httpOnly !== false) {
-      cookieOptions.httpOnly = true
+    const shouldSave = manager.isDirty
+      || manager.hadPreviousFlash
+      || Boolean(sessionConfig?.resave)
+      || (isNewSession && Boolean(sessionConfig?.saveUninitialized))
+
+    if (shouldSave) {
+      await manager.save()
     }
 
-    if (sessionConfig?.cookie?.secure) {
-      cookieOptions.secure = true
-    }
+    const shouldSetCookie = manager.isDirty
+      || manager.id !== incomingSessionId
+      || Boolean(sessionConfig?.rolling)
+      || (isNewSession && Boolean(sessionConfig?.saveUninitialized))
 
-    if (sessionConfig?.cookie?.sameSite) {
-      cookieOptions.sameSite = sessionConfig.cookie.sameSite
-    }
+    if (shouldSetCookie && (shouldSave || !isNewSession)) {
+      const cookieOptions: CookieOptions = {
+        maxAge: sessionConfig?.cookie?.maxAge ?? 86400,
+        path: sessionConfig?.cookie?.path || '/',
+        httpOnly: sessionConfig?.cookie?.httpOnly !== false,
+        sameSite: sessionConfig?.cookie?.sameSite ?? 'lax',
+      }
 
-    // Add cookie to response via _cookiesToSet array
-    if (!req._cookiesToSet) {
-      req._cookiesToSet = []
-    }
+      if (sessionConfig?.cookie?.secure) {
+        cookieOptions.secure = true
+      }
 
-    req._cookiesToSet.push({
-      name: cookieName,
-      value: manager.id,
-      options: cookieOptions,
-    })
+      if (!req._cookiesToSet) {
+        req._cookiesToSet = []
+      }
+
+      req._cookiesToSet.push({
+        name: cookieName,
+        value: manager.id,
+        options: cookieOptions,
+      })
+    }
 
     return response || new Response('Not Found', { status: 404 })
   }

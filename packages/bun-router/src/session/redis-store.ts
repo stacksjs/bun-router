@@ -10,6 +10,7 @@ export interface RedisClient {
   del(key: string | string[]): Promise<number>
   expire(key: string, seconds: number): Promise<number>
   keys(pattern: string): Promise<string[]>
+  scan?(cursor: string | number, ...args: any[]): Promise<[string, string[]] | { cursor: string | number, keys: string[] }>
 }
 
 /**
@@ -44,10 +45,39 @@ export class RedisSessionStore implements SessionStore<SessionData> {
     }
   }
 
+  private async scanKeys(): Promise<string[]> {
+    const pattern = `${this.prefix}*`
+    if (typeof this.client.scan === 'function') {
+      const collected: string[] = []
+      let cursor: string | number = '0'
+      do {
+        const res = await this.client.scan(cursor, 'MATCH', pattern, 'COUNT', 100)
+        if (Array.isArray(res)) {
+          cursor = String(res[0])
+          collected.push(...res[1])
+        }
+        else {
+          cursor = String(res.cursor)
+          collected.push(...res.keys)
+        }
+      } while (cursor !== '0')
+      return collected
+    }
+    return await this.client.keys(pattern)
+  }
+
   async set(sid: string, session: SessionData, ttl?: number): Promise<void> {
     const key = this.key(sid)
     const seconds = ttl ?? this.defaultTtl
-    await this.client.set(key, JSON.stringify(session), 'EX', seconds)
+    const payload = JSON.stringify(session)
+    try {
+      await this.client.set(key, payload, 'EX', seconds)
+    }
+    catch {
+      // Fallback for node-redis v4+ style options or plain set + expire
+      await this.client.set(key, payload)
+      await this.client.expire(key, seconds)
+    }
   }
 
   async destroy(sid: string): Promise<void> {
@@ -55,14 +85,11 @@ export class RedisSessionStore implements SessionStore<SessionData> {
   }
 
   async touch(sid: string, session: SessionData, ttl?: number): Promise<void> {
-    const key = this.key(sid)
-    const seconds = ttl ?? this.defaultTtl
-    // Reset TTL and update data
-    await this.client.set(key, JSON.stringify(session), 'EX', seconds)
+    await this.set(sid, session, ttl)
   }
 
   async all(): Promise<Record<string, SessionData>> {
-    const keys = await this.client.keys(`${this.prefix}*`)
+    const keys = await this.scanKeys()
     const result: Record<string, SessionData> = {}
 
     for (const key of keys) {
@@ -80,12 +107,12 @@ export class RedisSessionStore implements SessionStore<SessionData> {
   }
 
   async length(): Promise<number> {
-    const keys = await this.client.keys(`${this.prefix}*`)
+    const keys = await this.scanKeys()
     return keys.length
   }
 
   async clear(): Promise<void> {
-    const keys = await this.client.keys(`${this.prefix}*`)
+    const keys = await this.scanKeys()
     if (keys.length > 0) {
       await this.client.del(keys)
     }

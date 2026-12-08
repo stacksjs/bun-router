@@ -37,18 +37,19 @@ export class DatabaseSessionStore implements SessionStore<SessionData> {
     private adapter: SessionDatabaseAdapter,
     private defaultTtl: number = 86400,
   ) {
-    // Cleanup expired sessions every 30 minutes
+    // Cleanup expired sessions every 30 minutes (unref so it does not block exit)
     this.cleanupInterval = setInterval(() => {
       const maxAge = Date.now() - this.defaultTtl * 1000
-      this.adapter.deleteExpiredSessions(maxAge)
+      void Promise.resolve(this.adapter.deleteExpiredSessions(maxAge)).catch(() => {})
     }, 30 * 60 * 1000)
+    this.cleanupInterval.unref?.()
   }
 
   async get(sid: string): Promise<SessionData | null> {
     const record = await this.adapter.findSession(sid)
     if (!record) return null
 
-    // Check expiration
+    // Check default expiration
     const maxAge = Date.now() - this.defaultTtl * 1000
     if (record.last_activity < maxAge) {
       await this.adapter.deleteSession(sid)
@@ -56,23 +57,32 @@ export class DatabaseSessionStore implements SessionStore<SessionData> {
     }
 
     try {
-      return JSON.parse(record.payload) as SessionData
+      const parsed = JSON.parse(record.payload) as SessionData & { __expiresAt?: number }
+      if (typeof parsed.__expiresAt === 'number' && Date.now() > parsed.__expiresAt) {
+        await this.adapter.deleteSession(sid)
+        return null
+      }
+      delete parsed.__expiresAt
+      return parsed
     }
     catch {
       return null
     }
   }
 
-  async set(sid: string, session: SessionData, _ttl?: number): Promise<void> {
-    await this.adapter.upsertSession(sid, JSON.stringify(session), Date.now())
+  async set(sid: string, session: SessionData, ttl?: number): Promise<void> {
+    const payload = ttl !== undefined
+      ? { ...session, __expiresAt: Date.now() + ttl * 1000 }
+      : session
+    await this.adapter.upsertSession(sid, JSON.stringify(payload), Date.now())
   }
 
   async destroy(sid: string): Promise<void> {
     await this.adapter.deleteSession(sid)
   }
 
-  async touch(sid: string, session: SessionData, _ttl?: number): Promise<void> {
-    await this.adapter.upsertSession(sid, JSON.stringify(session), Date.now())
+  async touch(sid: string, session: SessionData, ttl?: number): Promise<void> {
+    await this.set(sid, session, ttl)
   }
 
   async all(): Promise<Record<string, SessionData>> {
