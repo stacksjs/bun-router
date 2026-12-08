@@ -354,54 +354,35 @@ describe('Laravel-style Streaming APIs', () => {
   })
 
   describe('Error handling', () => {
-    it('should handle generator errors in stream()', async () => {
-      router.get('/error-stream', () => {
-        return router.stream(function* () {
-          yield 'start\n'
-          throw new Error('Generator error')
-        })
+    it('should propagate generator errors in stream() instead of silently truncating', async () => {
+      const res = router.stream(function* () {
+        yield 'start\n'
+        throw new Error('Generator error')
       })
-
-      server = await router.serve({ port: 0 })
-      const port = server.port
-
-      const response = await fetch(`http://localhost:${port}/error-stream`)
-      // The stream should start but then close due to error
-      expect(response.status).toBe(200)
+      expect(res.status).toBe(200)
+      await expect(res.text()).rejects.toThrow('Generator error')
     })
 
-    it('should handle errors in streamJson()', async () => {
+    it('should propagate errors in streamJson() instead of emitting invalid truncated JSON', async () => {
       async function* errorGenerator() {
         yield { id: 1 }
         throw new Error('JSON stream error')
       }
 
-      router.get('/error-json', () => {
-        return router.streamJson({
-          data: errorGenerator(),
-        })
+      const res = router.streamJson({
+        data: errorGenerator(),
       })
-
-      server = await router.serve({ port: 0 })
-      const port = server.port
-
-      const response = await fetch(`http://localhost:${port}/error-json`)
-      expect(response.status).toBe(200) // Stream starts successfully
+      expect(res.status).toBe(200)
+      await expect(res.text()).rejects.toThrow('JSON stream error')
     })
 
-    it('should handle errors in eventStream()', async () => {
-      router.get('/error-events', () => {
-        return router.eventStream(function* () {
-          yield { data: 'first event' }
-          throw new Error('SSE error')
-        })
+    it('should propagate errors in eventStream()', async () => {
+      const res = router.eventStream(function* () {
+        yield { data: 'first event' }
+        throw new Error('SSE error')
       })
-
-      server = await router.serve({ port: 0 })
-      const port = server.port
-
-      const response = await fetch(`http://localhost:${port}/error-events`)
-      expect(response.status).toBe(200) // Stream starts successfully
+      expect(res.status).toBe(200)
+      await expect(res.text()).rejects.toThrow('SSE error')
     })
   })
 })

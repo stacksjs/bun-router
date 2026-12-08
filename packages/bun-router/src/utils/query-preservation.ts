@@ -47,6 +47,15 @@ export const defaultQueryPreservationConfig: QueryPreservationConfig = {
  * Generate the client-side script for query preservation
  * This script intercepts link clicks and preserves specified query params
  */
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
 export function generateQueryPreservationScript(config: QueryPreservationConfig): string {
   const { preserve = [], exclude = [], routes = [] } = config
 
@@ -57,9 +66,9 @@ export function generateQueryPreservationScript(config: QueryPreservationConfig)
   // Minified but readable client-side script
   return `<script data-query-preservation>
 (function(){
-  var preserve = ${JSON.stringify(preserve)};
-  var exclude = ${JSON.stringify(exclude)};
-  var routes = ${JSON.stringify(routes)};
+  var preserve = ${safeInlineJson(preserve)};
+  var exclude = ${safeInlineJson(exclude)};
+  var routes = ${safeInlineJson(routes)};
 
   function shouldPreserve(href) {
     // Only preserve for same-origin links
@@ -106,7 +115,9 @@ catch (e) { return false; }
 
   // Intercept all link clicks
   document.addEventListener('click', function(e) {
-    var link = e.target.closest('a[href]');
+    var target = e.target;
+    if (!(target instanceof Element)) return;
+    var link = target.closest('a[href]');
     if (!link) return;
 
     var href = link.getAttribute('href');
@@ -128,7 +139,9 @@ catch (e) { return false; }
     enhance: enhanceUrl,
     getPreserved: getPreservedParams,
     navigate: function(href) {
-      window.location.href = enhanceUrl(href);
+      var parsed = new URL(enhanceUrl(href), window.location.origin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      window.location.href = parsed.toString();
     }
   };
 })();
@@ -143,7 +156,7 @@ export function injectQueryPreservationScript(
   html: string,
   config: QueryPreservationConfig
 ): string {
-  if (!config.enabled || !config.preserve?.length) {
+  if (config.enabled === false || !config.preserve?.length) {
     return html
   }
 

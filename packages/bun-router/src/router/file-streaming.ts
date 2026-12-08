@@ -3,13 +3,29 @@ import type {
   EnhancedRequest,
 } from '../types'
 import type { Router } from './router'
+import { realpathSync } from 'node:fs'
+import { resolve, sep } from 'node:path'
 import { FileStreamHandler, StreamHandler } from '../streaming/stream-handler'
 
-function closeReadableStreamAfterError(controller: ReadableStreamDefaultController, error: unknown): void {
-  void error
+const sharedTextEncoder = new TextEncoder()
 
+function buildContentDisposition(filename: string): string {
+  const safeName = filename
+    .replace(/[/\\]/g, '_')
+    .replace(/[\r\n\0"]/g, '')
+    .trim() || 'download'
+  const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_')
+  if (safeName === asciiFallback && safeName === filename && /^[\w.-]+$/.test(safeName)) {
+    return `attachment; filename="${asciiFallback}"`
+  }
+  const encoded = encodeURIComponent(safeName)
+    .replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`
+}
+
+function errorReadableStreamAfterFailure(controller: ReadableStreamDefaultController, error: unknown): void {
   try {
-    controller.close()
+    controller.error(error)
   }
   catch {
     // The stream may already be closed or errored by the runtime.
@@ -25,16 +41,35 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
      * Stream a file as a response
      */
     streamFile: {
-      value(
+      async value(
         filePath: string,
         request: EnhancedRequest,
         options?: {
           contentType?: string
           enableRanges?: boolean
           chunkSize?: number
+          root?: string
         },
       ): Promise<Response> {
-        return FileStreamHandler.streamFile(filePath, request, options as any)
+        let targetPath = filePath
+        if (options?.root) {
+          const rootReal = realpathSync(resolve(options.root))
+          const candidate = resolve(rootReal, filePath)
+          if (candidate !== rootReal && !candidate.startsWith(rootReal + sep)) {
+            return new Response('Forbidden', { status: 403 })
+          }
+          try {
+            const candidateReal = realpathSync(candidate)
+            if (candidateReal !== rootReal && !candidateReal.startsWith(rootReal + sep)) {
+              return new Response('Forbidden', { status: 403 })
+            }
+            targetPath = candidateReal
+          }
+          catch {
+            return new Response('Not Found', { status: 404 })
+          }
+        }
+        return FileStreamHandler.streamFile(targetPath, request, options as any)
       },
       writable: true,
       configurable: true,
@@ -118,7 +153,7 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
               try {
                 const result = await transformer(chunk)
                 if (typeof result === 'string') {
-                  controller.enqueue(new TextEncoder().encode(result))
+                  controller.enqueue(sharedTextEncoder.encode(result))
                 }
                 else {
                   controller.enqueue(result)
@@ -163,25 +198,30 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
         headers: Record<string, string> = {},
       ): Response {
         const responseHeaders = new Headers(headers)
+        let iterator: Iterator<string | Uint8Array> | AsyncIterator<string | Uint8Array> | null = null
 
         const stream = new ReadableStream({
-          async start(controller) {
-            const encoder = new TextEncoder()
-
+          async pull(controller) {
             try {
-              for await (const chunk of callback()) {
-                if (typeof chunk === 'string') {
-                  controller.enqueue(encoder.encode(chunk))
-                }
-                else {
-                  controller.enqueue(chunk)
-                }
+              if (!iterator) {
+                const iter = callback()
+                iterator = Symbol.asyncIterator in iter
+                  ? (iter as AsyncIterable<string | Uint8Array>)[Symbol.asyncIterator]()
+                  : (iter as Iterable<string | Uint8Array>)[Symbol.iterator]()
               }
-              controller.close()
+              const { value, done } = await iterator.next()
+              if (done) {
+                controller.close()
+                return
+              }
+              controller.enqueue(typeof value === 'string' ? sharedTextEncoder.encode(value) : value)
             }
             catch (error) {
-              closeReadableStreamAfterError(controller, error)
+              errorReadableStreamAfterFailure(controller, error)
             }
+          },
+          async cancel() {
+            await iterator?.return?.()
           },
         })
 
@@ -209,43 +249,46 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
           ...headers,
         })
 
+        async function* jsonChunks(): AsyncGenerator<Uint8Array> {
+          yield sharedTextEncoder.encode('{')
+          const keys = Object.keys(data)
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i]
+            const value = data[key]
+            yield sharedTextEncoder.encode(`${JSON.stringify(key)}:[`)
+            let isFirst = true
+            for await (const item of value) {
+              if (!isFirst)
+                yield sharedTextEncoder.encode(',')
+              yield sharedTextEncoder.encode(JSON.stringify(item) ?? 'null')
+              isFirst = false
+            }
+            yield sharedTextEncoder.encode(']')
+            if (i < keys.length - 1)
+              yield sharedTextEncoder.encode(',')
+          }
+          yield sharedTextEncoder.encode('}')
+        }
+
+        let iterator: AsyncIterator<Uint8Array> | null = null
         const stream = new ReadableStream({
-          async start(controller) {
-            const encoder = new TextEncoder()
-
+          async pull(controller) {
             try {
-              controller.enqueue(encoder.encode('{'))
-
-              const keys = Object.keys(data)
-              for (let i = 0; i < keys.length; i++) {
-                const key = keys[i]
-                const value = data[key]
-
-                // Start the key
-                controller.enqueue(encoder.encode(`"${key}":[`))
-
-                let isFirst = true
-                for await (const item of value) {
-                  if (!isFirst) {
-                    controller.enqueue(encoder.encode(','))
-                  }
-                  controller.enqueue(encoder.encode(JSON.stringify(item)))
-                  isFirst = false
-                }
-
-                controller.enqueue(encoder.encode(']'))
-
-                if (i < keys.length - 1) {
-                  controller.enqueue(encoder.encode(','))
-                }
+              if (!iterator)
+                iterator = jsonChunks()[Symbol.asyncIterator]()
+              const { value, done } = await iterator.next()
+              if (done) {
+                controller.close()
+                return
               }
-
-              controller.enqueue(encoder.encode('}'))
-              controller.close()
+              controller.enqueue(value)
             }
             catch (error) {
-              closeReadableStreamAfterError(controller, error)
+              errorReadableStreamAfterFailure(controller, error)
             }
+          },
+          async cancel() {
+            await iterator?.return?.()
           },
         })
 
@@ -271,42 +314,56 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
           'Connection': 'keep-alive',
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Headers': 'Cache-Control',
           ...headers,
         })
 
+        let iterator: Iterator<{ data: any, event?: string, id?: string, retry?: number }> | AsyncIterator<{ data: any, event?: string, id?: string, retry?: number }> | null = null
         const stream = new ReadableStream({
-          async start(controller) {
-            const encoder = new TextEncoder()
-
+          async pull(controller) {
             try {
-              for await (const event of callback()) {
-                let sseData = ''
-
-                if (event.id) {
-                  sseData += `id: ${event.id}\n`
-                }
-
-                if (event.event) {
-                  sseData += `event: ${event.event}\n`
-                }
-
-                if (event.retry) {
-                  sseData += `retry: ${event.retry}\n`
-                }
-
-                const data = typeof event.data === 'string' ? event.data : JSON.stringify(event.data)
-                sseData += `data: ${data}\n\n`
-
-                controller.enqueue(encoder.encode(sseData))
+              if (!iterator) {
+                const iter = callback()
+                iterator = Symbol.asyncIterator in iter
+                  ? (iter as AsyncIterable<any>)[Symbol.asyncIterator]()
+                  : (iter as Iterable<any>)[Symbol.iterator]()
+              }
+              const { value: event, done } = await iterator.next()
+              if (done) {
+                controller.close()
+                return
               }
 
-              controller.close()
+              let sseData = ''
+
+              if (event.id !== undefined) {
+                const safeId = String(event.id).replace(/[\r\n\0]/g, '')
+                sseData += `id: ${safeId}\n`
+              }
+
+              if (event.event !== undefined) {
+                const safeEvent = String(event.event).replace(/[\r\n\0]/g, '')
+                sseData += `event: ${safeEvent}\n`
+              }
+
+              if (event.retry !== undefined && Number.isFinite(event.retry) && event.retry >= 0) {
+                sseData += `retry: ${Math.trunc(event.retry)}\n`
+              }
+
+              const rawData = typeof event.data === 'string' ? event.data : (JSON.stringify(event.data) ?? 'null')
+              const lines = rawData.split(/\r\n|\r|\n/)
+              for (const line of lines) {
+                sseData += `data: ${line}\n`
+              }
+              sseData += '\n'
+
+              controller.enqueue(sharedTextEncoder.encode(sseData))
             }
             catch (error) {
-              closeReadableStreamAfterError(controller, error)
+              errorReadableStreamAfterFailure(controller, error)
             }
+          },
+          async cancel() {
+            await iterator?.return?.()
           },
         })
 
@@ -331,28 +388,33 @@ export function registerFileStreaming(RouterClass: typeof Router): void {
       ): Response {
         const responseHeaders = new Headers({
           'Content-Type': 'application/octet-stream',
-          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Disposition': buildContentDisposition(filename),
           ...headers,
         })
 
+        let iterator: Iterator<string | Uint8Array> | AsyncIterator<string | Uint8Array> | null = null
         const stream = new ReadableStream({
-          async start(controller) {
-            const encoder = new TextEncoder()
-
+          async pull(controller) {
             try {
-              for await (const chunk of callback()) {
-                if (typeof chunk === 'string') {
-                  controller.enqueue(encoder.encode(chunk))
-                }
-                else {
-                  controller.enqueue(chunk)
-                }
+              if (!iterator) {
+                const iter = callback()
+                iterator = Symbol.asyncIterator in iter
+                  ? (iter as AsyncIterable<string | Uint8Array>)[Symbol.asyncIterator]()
+                  : (iter as Iterable<string | Uint8Array>)[Symbol.iterator]()
               }
-              controller.close()
+              const { value, done } = await iterator.next()
+              if (done) {
+                controller.close()
+                return
+              }
+              controller.enqueue(typeof value === 'string' ? sharedTextEncoder.encode(value) : value)
             }
             catch (error) {
-              closeReadableStreamAfterError(controller, error)
+              errorReadableStreamAfterFailure(controller, error)
             }
+          },
+          async cancel() {
+            await iterator?.return?.()
           },
         })
 

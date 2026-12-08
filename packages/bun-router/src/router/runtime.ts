@@ -68,6 +68,7 @@ declare module './router' {
         contentType?: string
         enableRanges?: boolean
         chunkSize?: number
+        root?: string
       }
     ) => Promise<Response>
 

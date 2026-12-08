@@ -106,11 +106,15 @@ async function loadRouteFile(router: Router, filePath: string, prefix: string, v
     let count = 0
     const routesBefore = (router as any).routes?.length || 0
 
-    // Pattern 1: default export is a function → call it with a prefixed router proxy
+    // Pattern 1: default export is a function → run inside router.group({ prefix }) so
+    // chaining (.where(), .middleware()), nested .group(), head(), and match() all work cleanly
     if (typeof mod.default === 'function') {
-      // Create a proxy that prepends the prefix to all route registrations
-      const prefixedRouter = createPrefixedProxy(router, prefix)
-      await mod.default(prefixedRouter)
+      if (prefix) {
+        await router.group({ prefix }, () => mod.default(router))
+      }
+      else {
+        await mod.default(router)
+      }
       count = ((router as any).routes?.length || 0) - routesBefore
     }
     // Pattern 2: named 'routes' export is an array of { method, path, handler }
@@ -135,33 +139,6 @@ async function loadRouteFile(router: Router, filePath: string, prefix: string, v
     console.error(`[bun-router] Failed to load route file ${filePath}:`, error)
     return 0
   }
-}
-
-/**
- * Create a proxy around the router that auto-prepends a prefix to all route paths.
- */
-function createPrefixedProxy(router: Router, prefix: string): Router {
-  if (!prefix) return router
-
-  const methods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'any']
-
-  return new Proxy(router, {
-    get(target: any, prop: string) {
-      if (methods.includes(prop)) {
-        return async (path: string, ...args: any[]) => {
-          return target[prop](`${prefix}${path}`, ...args)
-        }
-      }
-      // group() with nested prefix
-      if (prop === 'group') {
-        return async (options: any, callback: any) => {
-          const nestedPrefix = options.prefix ? `${prefix}${options.prefix}` : prefix
-          return target.group({ ...options, prefix: nestedPrefix }, callback)
-        }
-      }
-      return target[prop]
-    },
-  })
 }
 
 /**

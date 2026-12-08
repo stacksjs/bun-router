@@ -105,6 +105,19 @@ function detectViewsDirectory(cwd: string = process.cwd()): string | null {
   return null
 }
 
+function isExcludedEntry(name: string, exclude: string[]): boolean {
+  for (const pattern of exclude) {
+    if (name === pattern)
+      return true
+    // Only single-character prefix markers like '_' or '.' act as prefixes;
+    // directory names like 'components' or 'styles' must match exactly so
+    // valid routes such as 'styles-guide.stx' or 'components-list.stx' are not skipped.
+    if ((pattern === '_' || pattern === '.') && name.startsWith(pattern))
+      return true
+  }
+  return false
+}
+
 /**
  * Check if a directory contains any routable files
  */
@@ -114,7 +127,7 @@ function hasRoutableFiles(dir: string, extensions: string[], exclude: string[]):
   try {
     const entries = readdirSync(dir, { withFileTypes: true })
     for (const entry of entries) {
-      if (exclude.some(pattern => entry.name.startsWith(pattern) || entry.name === pattern)) {
+      if (isExcludedEntry(entry.name, exclude)) {
         continue
       }
 
@@ -216,7 +229,7 @@ function discoverRoutes(
     const fullPath = join(dir, entry.name)
 
     // Skip excluded files/directories
-    if (exclude.some(pattern => entry.name.startsWith(pattern) || entry.name === pattern)) {
+    if (isExcludedEntry(entry.name, exclude)) {
       continue
     }
 
@@ -242,9 +255,15 @@ else if (entry.isFile()) {
     }
   }
 
-  // Sort routes: static routes before dynamic, more specific before less specific
+  // Sort routes: static routes first, then single-segment dynamic routes, then catch-all wildcards last
   routes.sort((a, b) => {
-    // Static routes come first
+    const aCatchAll = a.routePath.includes('*')
+    const bCatchAll = b.routePath.includes('*')
+    if (aCatchAll !== bCatchAll) {
+      return aCatchAll ? 1 : -1
+    }
+
+    // Static routes come before dynamic routes
     if (a.isDynamic !== b.isDynamic) {
       return a.isDynamic ? 1 : -1
     }
@@ -280,11 +299,30 @@ else {
   return Array.from(seen.values())
 }
 
+const prebuiltViewCache = new Map<string, string | null>()
+let cachedStxModulePromise: Promise<any> | null = null
+
+function getStxModule(): Promise<any> {
+  if (!cachedStxModulePromise) {
+    const stxModule = '@stacksjs/stx'
+    cachedStxModulePromise = import(/* @vite-ignore */ stxModule).catch((err) => {
+      cachedStxModulePromise = null
+      throw err
+    })
+  }
+  return cachedStxModulePromise
+}
+
 /**
  * Check for pre-built HTML version of a view file
  * Looks in dist/views/ for production builds
  */
 function findPrebuiltView(stxFilePath: string, viewsDir: string): string | null {
+  const cacheKey = `${viewsDir}\0${stxFilePath}`
+  if (prebuiltViewCache.has(cacheKey)) {
+    return prebuiltViewCache.get(cacheKey)!
+  }
+
   // Get relative path from views directory
   const relativePath = relative(viewsDir, stxFilePath)
 
@@ -297,10 +335,12 @@ function findPrebuiltView(stxFilePath: string, viewsDir: string): string | null 
 
   for (const location of prebuiltLocations) {
     if (existsSync(location)) {
+      prebuiltViewCache.set(cacheKey, location)
       return location
     }
   }
 
+  prebuiltViewCache.set(cacheKey, null)
   return null
 }
 
@@ -322,15 +362,19 @@ interface RenderedView {
 
 /** A `Cookie` header, parsed into the record a server script reads. */
 function parseCookies(header: string): Record<string, string> {
-  const jar: Record<string, string> = {}
+  const jar = Object.create(null) as Record<string, string>
 
   for (const part of String(header ?? '').split(';')) {
     const cut = part.indexOf('=')
     if (cut < 0)
       continue
 
+    const name = part.slice(0, cut).trim()
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype')
+      continue
+
     try {
-      jar[part.slice(0, cut).trim()] = decodeURIComponent(part.slice(cut + 1).trim())
+      jar[name] = decodeURIComponent(part.slice(cut + 1).trim())
     }
     catch {
       // A malformed escape in one cookie is not a reason to drop the others.
@@ -358,9 +402,8 @@ async function renderStxFile(
   routingConfig?: FileBasedRoutingConfig,
   request?: Request,
 ): Promise<RenderedView> {
-  // Dynamic import to avoid build-time resolution
-  const stxModule = '@stacksjs/stx'
-  const stx = await import(/* @vite-ignore */ stxModule)
+  // Dynamic import to avoid build-time resolution, cached across requests
+  const stx = await getStxModule()
 
   if (!stx.processDirectives || !stx.extractVariables) {
     throw new Error('STX library not properly loaded. Install with: bun add @stacksjs/stx')

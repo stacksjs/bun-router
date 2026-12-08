@@ -53,8 +53,8 @@ export function registerViewRendering(RouterClass: typeof Router): void {
           }
 
           const layoutContent = await Bun.file(layoutPath).text()
-          // Replace {{content}} placeholder with the view content
-          viewContent = layoutContent.replace(/\{\{\s*content\s*\}\}/g, viewContent)
+          // Use callback replacer so `$&`, `$'`, `$1` in viewContent are inserted verbatim
+          viewContent = layoutContent.replace(/\{\{\s*content\s*\}\}/g, () => viewContent)
         }
 
         // Cache the template if caching is enabled
@@ -88,21 +88,37 @@ export function registerViewRendering(RouterClass: typeof Router): void {
         // Default to simple template processing
         let processedTemplate = processHtmlTemplate(template, data)
 
-        // Apply minification if configured
+        // Apply minification if configured — preserve <pre>, <textarea>, <script>, <style>, <code>
         if (viewConfig?.minify?.enabled) {
           try {
-            const _minifyOptions = viewConfig.minify.options || {
+            const minifyOptions = viewConfig.minify.options || {
               removeComments: true,
               collapseWhitespace: true,
-              minifyJS: true,
-              minifyCSS: true,
+              minifyJS: false,
+              minifyCSS: false,
             }
 
-            // In a real implementation, you would use a library like html-minifier
-            // This is just a placeholder
-            processedTemplate = processedTemplate
-              .replace(/\s+/g, ' ')
-              .replace(/<!--[\s\S]*?-->/g, '')
+            const preserved: string[] = []
+            let html = processedTemplate.replace(
+              /<(pre|textarea|script|style|code)\b[^>]*>[\s\S]*?<\/\1>/gi,
+              (match) => {
+                const token = `\0BUN_PRESERVE_${preserved.length}\0`
+                preserved.push(match)
+                return token
+              },
+            )
+
+            if (minifyOptions.removeComments !== false) {
+              html = html.replace(/<!--[\s\S]*?-->/g, '')
+            }
+            if (minifyOptions.collapseWhitespace !== false) {
+              html = html.replace(/\s+/g, ' ').replace(/>\s+</g, '><').trim()
+            }
+
+            processedTemplate = html.replace(
+              /\0BUN_PRESERVE_(\d+)\0/g,
+              (_m, idx) => preserved[Number(idx)] ?? '',
+            )
           }
           catch (err) {
             console.error('Error minifying HTML:', err)
@@ -133,26 +149,58 @@ export function registerViewRendering(RouterClass: typeof Router): void {
         let type: 'web' | 'api' = 'web'
         let routeName: string | undefined
 
+        const isViewOptionsObject = (obj: unknown): obj is { layout?: string, status?: number, headers?: Record<string, string> } => {
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj))
+            return false
+          const keys = Object.keys(obj)
+          if (keys.length === 0)
+            return false
+          for (const key of keys) {
+            const val = (obj as Record<string, unknown>)[key]
+            if (key === 'layout') {
+              if (typeof val !== 'string')
+                return false
+            }
+            else if (key === 'status') {
+              if (typeof val !== 'number')
+                return false
+            }
+            else if (key === 'headers') {
+              if (!val || typeof val !== 'object' || Array.isArray(val))
+                return false
+            }
+            else {
+              return false
+            }
+          }
+          return true
+        }
+
         // Parse the flexible parameters
         if (typeof viewOrData === 'string') {
           view = viewOrData
 
-          if (typeof dataOrOptions === 'object' && !Array.isArray(dataOrOptions)) {
-            // If dataOrOptions has layout, status, or headers, it's options
-            if ('layout' in dataOrOptions || 'status' in dataOrOptions || 'headers' in dataOrOptions) {
-              options = dataOrOptions as { layout?: string, status?: number, headers?: Record<string, string> }
+          const hasExplicitOptionsArg = typeof optionsOrType === 'object' && optionsOrType !== null && Object.keys(optionsOrType).length > 0
+
+          if (typeof dataOrOptions === 'object' && dataOrOptions !== null && !Array.isArray(dataOrOptions)) {
+            if (!hasExplicitOptionsArg && isViewOptionsObject(dataOrOptions)) {
+              options = dataOrOptions
             }
             else {
-              // Otherwise it's data
               data = dataOrOptions
             }
           }
 
-          if (typeof optionsOrType === 'object') {
+          if (typeof optionsOrType === 'object' && optionsOrType !== null) {
             options = { ...options, ...optionsOrType }
           }
           else if (typeof optionsOrType === 'string') {
-            type = optionsOrType as 'web' | 'api'
+            if (optionsOrType === 'web' || optionsOrType === 'api') {
+              type = optionsOrType
+            }
+            else {
+              routeName = optionsOrType
+            }
           }
 
           if (typeof typeOrName === 'string') {
@@ -179,7 +227,7 @@ export function registerViewRendering(RouterClass: typeof Router): void {
             throw new TypeError('View name must be a string')
           }
 
-          if (typeof optionsOrType === 'object') {
+          if (typeof optionsOrType === 'object' && optionsOrType !== null) {
             options = optionsOrType
           }
           else if (typeof optionsOrType === 'string') {
@@ -187,7 +235,7 @@ export function registerViewRendering(RouterClass: typeof Router): void {
               type = optionsOrType
             }
             else {
-              view = optionsOrType
+              routeName = optionsOrType
               type = 'web'
             }
           }

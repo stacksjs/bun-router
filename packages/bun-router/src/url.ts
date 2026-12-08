@@ -127,16 +127,19 @@ export function url(
   let resolved = path
 
   for (const [key, value] of Object.entries(params)) {
-    const required = `{${key}}`
-    const optional = `{${key}?}`
+    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const encoded = encodeURIComponent(String(value))
+    // Support {key}, {key?}, {key:pattern}, {key:pattern?}, and {key}* (wildcard)
+    const wildcardRe = new RegExp(`\\{${escapedKey}\\}\\*`, 'g')
+    const placeholderRe = new RegExp(`\\{${escapedKey}(?::[^}]*)?\\??\\}`, 'g')
 
-    if (resolved.includes(required)) {
-      resolved = resolved.replaceAll(required, encoded)
+    if (wildcardRe.test(resolved)) {
+      const encodedWildcard = String(value).split('/').map(seg => encodeURIComponent(seg)).join('/')
+      resolved = resolved.replace(wildcardRe, () => encodedWildcard)
       consumed.add(key)
     }
-    else if (resolved.includes(optional)) {
-      resolved = resolved.replaceAll(optional, encoded)
+    if (placeholderRe.test(resolved)) {
+      resolved = resolved.replace(placeholderRe, () => encoded)
       consumed.add(key)
     }
   }
@@ -150,7 +153,7 @@ export function url(
   }
 
   // Throw on unfilled required placeholders so the caller sees the bug.
-  const missing = resolved.match(/\{([^}?]+)\}/g)
+  const missing = resolved.match(/\{([^}?]+)\}(?:\*)?/g)
   if (missing && missing.length > 0)
     throw new Error(`Missing required params for route '${name}': ${missing.join(', ')}`)
 
@@ -164,7 +167,7 @@ export function url(
 
   if (options.absolute) {
     const base = (options.base ?? process.env.APP_URL ?? 'http://localhost').replace(/\/$/, '')
-    const prefixed = base.startsWith('http') ? base : `https://${base}`
+    const prefixed = /^https?:\/\//i.test(base) ? base : `https://${base}`
     return `${prefixed}${resolved.startsWith('/') ? resolved : `/${resolved}`}`
   }
 

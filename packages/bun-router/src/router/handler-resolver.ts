@@ -210,19 +210,34 @@ export async function resolveHandler(
   throw new Error(`Invalid handler type: ${typeof handler}`)
 }
 
+const resolvedStringHandlerCache = new Map<string, (req: EnhancedRequest) => Promise<Response>>()
+const FORBIDDEN_METHOD_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'])
+
 /**
- * Resolves a string-based handler
+ * Resolves a string-based handler (cached after first successful import)
  */
 async function resolveStringHandler(
   handlerPath: string,
   req: EnhancedRequest,
   config: RouterConfig,
 ): Promise<Response> {
+  const actionsPath = config.actionsPath || 'actions'
   const controllersPath = config.controllersPath || 'controllers'
+  const cacheKey = `${actionsPath}\0${controllersPath}\0${handlerPath}`
+
+  const cached = resolvedStringHandlerCache.get(cacheKey)
+  if (cached) {
+    return cached(req)
+  }
+
+  let invoker: (r: EnhancedRequest) => Promise<Response>
 
   // Check if it's a Controller@method pattern
   if (handlerPath.includes('@')) {
     const [controllerName, methodName] = handlerPath.split('@')
+    if (!methodName || FORBIDDEN_METHOD_NAMES.has(methodName)) {
+      throw new TypeError(`Invalid controller method name "${methodName}"`)
+    }
 
     // Import the controller
     const pathsToTry = [
@@ -257,50 +272,54 @@ async function resolveStringHandler(
 
     const Controller = (module as { default?: unknown }).default || module
 
-    // Instantiate and call method
-    if (typeof Controller === 'function') {
+    if (typeof Controller !== 'function') {
+      throw new Error(`Controller "${controllerName}" is not a valid class`)
+    }
+
+    // Validate method exists on controller instance/prototype (not inherited from Object.prototype)
+    const proto = Controller.prototype
+    const hasProtoMethod = proto && Object.prototype.hasOwnProperty.call(proto, methodName) && typeof proto[methodName] === 'function'
+
+    invoker = async (r: EnhancedRequest) => {
       const instance = new (Controller as new () => Record<string, unknown>)()
-      const method = instance[methodName]
+      const method = (hasProtoMethod || Object.prototype.hasOwnProperty.call(instance, methodName))
+        ? instance[methodName]
+        : undefined
 
       if (typeof method !== 'function') {
         throw new TypeError(`Method "${methodName}" not found on controller "${controllerName}"`)
       }
 
-      const result = await (method as (req: EnhancedRequest) => unknown).call(instance, req)
-      return wrapResponse(result)
-    }
-
-    throw new Error(`Controller "${controllerName}" is not a valid class`)
-  }
-
-  // Import the action handler
-  const module = await importHandler(handlerPath, config)
-  const Handler = (module as { default?: unknown }).default || module
-
-  // If it's a function, call it
-  if (typeof Handler === 'function') {
-    // Check if it's a class with handle method
-    if (Handler.prototype && typeof Handler.prototype.handle === 'function') {
-      const instance = new (Handler as new () => { handle: (req: EnhancedRequest) => unknown })()
-      const result = await instance.handle(req)
-      return wrapResponse(result)
-    }
-
-    // It's a regular function
-    const result = await (Handler as (req: EnhancedRequest) => unknown)(req)
-    return wrapResponse(result)
-  }
-
-  // If it's an object with handle method
-  if (Handler && typeof Handler === 'object' && 'handle' in Handler) {
-    const handlerObj = Handler as { handle: (req: EnhancedRequest) => unknown }
-    if (typeof handlerObj.handle === 'function') {
-      const result = await handlerObj.handle(req)
+      const result = await (method as (req: EnhancedRequest) => unknown).call(instance, r)
       return wrapResponse(result)
     }
   }
+  else {
+    // Import the action handler
+    const module = await importHandler(handlerPath, config)
+    const Handler = (module as { default?: unknown }).default || module
 
-  throw new Error(`Handler "${handlerPath}" does not export a valid handler function or class`)
+    if (typeof Handler === 'function') {
+      if (Handler.prototype && typeof Handler.prototype.handle === 'function') {
+        const HandlerClass = Handler as new () => { handle: (req: EnhancedRequest) => unknown }
+        invoker = async (r: EnhancedRequest) => wrapResponse(await new HandlerClass().handle(r))
+      }
+      else {
+        const fn = Handler as (req: EnhancedRequest) => unknown
+        invoker = async (r: EnhancedRequest) => wrapResponse(await fn(r))
+      }
+    }
+    else if (Handler && typeof Handler === 'object' && 'handle' in Handler && typeof (Handler as { handle?: unknown }).handle === 'function') {
+      const handlerObj = Handler as { handle: (req: EnhancedRequest) => unknown }
+      invoker = async (r: EnhancedRequest) => wrapResponse(await handlerObj.handle(r))
+    }
+    else {
+      throw new Error(`Handler "${handlerPath}" does not export a valid handler function or class`)
+    }
+  }
+
+  resolvedStringHandlerCache.set(cacheKey, invoker)
+  return invoker(req)
 }
 
 /**
