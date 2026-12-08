@@ -1,5 +1,6 @@
 import type { EnhancedRequest, NextFunction } from '../types'
 import { config } from '../config'
+import { BodyTooLargeError, createBoundedBodyStream, readBoundedText } from '../request/bounded-body'
 
 // Hoisted format regexes — previously compiled on every validation call
 const EMAIL_REGEX = /^[^\s@]+@[^\s@][^\s.@]*\.[^\s@]+$/
@@ -335,9 +336,9 @@ export default class InputValidation {
         const validationRule = rule as ValidationRule
         errors.push(...this.validateValue(value, validationRule, fieldPath))
 
-        // Sanitize if needed (respect explicit rule.sanitize === false)
+        // Sanitize if needed (only when field is actually present — never inject `undefined`)
         const shouldSanitize = validationRule.sanitize ?? this.options.sanitizeByDefault
-        if (obj && typeof obj === 'object' && (shouldSanitize || validationRule.transform)) {
+        if (value !== undefined && obj && typeof obj === 'object' && (shouldSanitize || validationRule.transform)) {
           obj[key] = this.sanitizeValue(value, validationRule)
         }
       }
@@ -348,15 +349,27 @@ export default class InputValidation {
 
   private async parseRequestBody(req: EnhancedRequest): Promise<any> {
     const contentType = req.headers.get('content-type') || ''
+    const maxBodySize = (this.options as any).maxBodySize ?? 1024 * 1024 // 1 MiB default
 
     try {
-      // Always clone req before consuming body so downstream handlers can still read it
-      const cloned = req.clone()
       if (contentType.includes('application/json')) {
-        return await cloned.json()
+        const raw = await readBoundedText(req, maxBodySize)
+        return raw.trim().length > 0 ? JSON.parse(raw) : {}
       }
-      else if (contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data')) {
-        const formData = await cloned.formData()
+      else if (contentType.includes('application/x-www-form-urlencoded')) {
+        const raw = await readBoundedText(req, maxBodySize)
+        const result: Record<string, any> = Object.create(null)
+        for (const [key, value] of new URLSearchParams(raw).entries()) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+            continue
+          result[key] = value
+        }
+        return result
+      }
+      else if (contentType.includes('multipart/form-data')) {
+        const cloned = req.clone()
+        const boundedStream = cloned.body ? createBoundedBodyStream(cloned.body, maxBodySize) : null
+        const formData = await new Response(boundedStream, { headers: cloned.headers }).formData()
         const result: Record<string, any> = Object.create(null)
         for (const [key, value] of (formData as any).entries()) {
           if (key === '__proto__' || key === 'constructor' || key === 'prototype')
@@ -367,6 +380,9 @@ export default class InputValidation {
       }
     }
     catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        throw error
+      }
       console.error(error)
       throw new Error('Invalid request body format')
     }
@@ -408,6 +424,12 @@ export default class InputValidation {
           req.validatedBody = body
         }
         catch (error) {
+          if (error instanceof BodyTooLargeError) {
+            return new Response(JSON.stringify({ error: 'Payload Too Large' }), {
+              status: 413,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
           allErrors.push({
             field: 'body',
             message: error instanceof Error ? error.message : 'Invalid request body',

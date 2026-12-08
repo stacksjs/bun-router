@@ -127,12 +127,25 @@ export default class AuthMiddleware implements Middleware {
   }
 
   private buildUnauthorizedResponse(): Response {
+    const rawRealm = this.options.realm || 'Secure Area'
+    const safeRealm = rawRealm.replace(/[\r\n"\\]/g, '')
     const headers: Record<string, string> = {}
 
-    if (this.options.type === 'basic') {
-      const rawRealm = this.options.realm || 'Secure Area'
-      const safeRealm = rawRealm.replace(/[\r\n"\\]/g, '')
-      headers['WWW-Authenticate'] = `Basic realm="${safeRealm}"`
+    switch (this.options.type) {
+      case 'basic':
+        headers['WWW-Authenticate'] = `Basic realm="${safeRealm}"`
+        break
+      case 'bearer':
+      case 'jwt':
+      case 'oauth2':
+        headers['WWW-Authenticate'] = `Bearer realm="${safeRealm}"`
+        break
+      case 'api-key':
+        headers['WWW-Authenticate'] = `ApiKey realm="${safeRealm}"`
+        break
+      default:
+        headers['WWW-Authenticate'] = `Custom realm="${safeRealm}"`
+        break
     }
 
     return new Response('Unauthorized', {

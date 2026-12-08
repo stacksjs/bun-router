@@ -311,6 +311,14 @@ function cloneDefaultConfig(): RouterConfig {
   return structuredClone(defaultConfig)
 }
 
+/**
+ * Synchronous access to the currently active configuration.
+ * Reflects `setConfig()` and resolved `getConfig()` calls with zero cold-import cloning.
+ */
+export function getCurrentConfig(): RouterConfig {
+  return _config ?? defaultConfig
+}
+
 export async function getConfig(): Promise<RouterConfig> {
   if (_config) {
     return _config
@@ -384,5 +392,27 @@ export function validateConfig(cfg: RouterConfig): string[] {
   return errors
 }
 
-// For backwards compatibility - synchronous access with an isolated clone of defaults
-export const config: RouterConfig = cloneDefaultConfig()
+// Live view over the active configuration: avoids cold-import `structuredClone`
+// and automatically reflects `setConfig()` / `getConfig()` / `resetConfig()` across
+// all middleware and consumers.
+export const config: RouterConfig = new Proxy(defaultConfig, {
+  get(_target, prop, receiver) {
+    const active = _config ?? defaultConfig
+    return Reflect.get(active, prop, receiver)
+  },
+  set(_target, prop, value) {
+    if (!_config) {
+      _config = cloneDefaultConfig()
+    }
+    return Reflect.set(_config, prop, value)
+  },
+  has(_target, prop) {
+    return Reflect.has(_config ?? defaultConfig, prop)
+  },
+  ownKeys() {
+    return Reflect.ownKeys(_config ?? defaultConfig)
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(_config ?? defaultConfig, prop)
+  },
+})

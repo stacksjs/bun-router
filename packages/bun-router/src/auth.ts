@@ -201,8 +201,13 @@ export class JWT {
       const header = JSON.parse(base64UrlDecode(encodedHeader)) as JwtHeader
       const payload = JSON.parse(base64UrlDecode(encodedPayload)) as JwtPayload
 
-      if (!header || typeof header.alg !== 'string' || header.alg.toLowerCase() === 'none') {
+      if (!header || typeof header !== 'object' || Array.isArray(header)
+        || typeof header.alg !== 'string' || header.alg.toLowerCase() === 'none') {
         throw new Error('Algorithm "none" is not allowed')
+      }
+
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error('Invalid JWT payload')
       }
 
       // Enforce algorithm allowlist (never allow 'none' even if caller passed it)
@@ -218,19 +223,34 @@ export class JWT {
         throw new Error('Invalid signature')
       }
 
-      // Verify time-based claims (check !== undefined so epoch 0 is enforced)
+      // Verify time-based claims strictly (reject non-numeric / NaN / Infinity claims)
       const now = Math.floor(Date.now() / 1000)
 
-      if (payload.exp !== undefined && !options.ignoreExpiration && now >= payload.exp) {
-        throw new Error('Token expired')
+      if (payload.exp !== undefined) {
+        if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
+          throw new Error('Invalid exp claim')
+        }
+        if (!options.ignoreExpiration && now >= payload.exp) {
+          throw new Error('Token expired')
+        }
       }
 
-      if (payload.nbf !== undefined && now < payload.nbf) {
-        throw new Error('Token not active yet')
+      if (payload.nbf !== undefined) {
+        if (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf)) {
+          throw new Error('Invalid nbf claim')
+        }
+        if (now < payload.nbf) {
+          throw new Error('Token not active yet')
+        }
       }
 
-      if (payload.iat !== undefined && payload.iat > now) {
-        throw new Error('Token used before issued')
+      if (payload.iat !== undefined) {
+        if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) {
+          throw new Error('Invalid iat claim')
+        }
+        if (payload.iat > now) {
+          throw new Error('Token used before issued')
+        }
       }
 
       // Verify issuer
@@ -327,6 +347,10 @@ export class JWT {
     const nodeCrypto = getNodeCrypto()
 
     if (HMAC_ALGORITHMS[algorithm]) {
+      // Block asymmetric PEM public-key -> HMAC algorithm confusion attacks
+      if (secret.trimStart().startsWith('-----BEGIN ')) {
+        return false
+      }
       const expected = nodeCrypto
         .createHmac(HMAC_ALGORITHMS[algorithm], secret)
         .update(data)

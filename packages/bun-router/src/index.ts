@@ -35,6 +35,7 @@ export { DefaultServiceProviderManager } from './container/service-provider'
 export * as Errors from './errors'
 
 // Built-in middleware (CORS, CSRF, sessions, rate limiting, …)
+export { default as AuthMiddleware } from './middleware/auth'
 export * from './middleware'
 
 // Path params, decoded once — see the note in the module.

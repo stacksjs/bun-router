@@ -283,6 +283,25 @@ export class MiddlewarePipeline {
 /**
  * Skip condition factory functions
  */
+function matchesSkipPath(rawPathname: string, skipPaths: string[]): boolean {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawPathname)
+  }
+  catch {
+    return false
+  }
+  // Never allow path traversal or control bytes to skip auth/middleware
+  if (decoded.includes('..') || decoded.includes('\\') || decoded.includes('\0')) {
+    return false
+  }
+  const normalized = decoded.replace(/\/+/g, '/')
+  return skipPaths.some((rawPrefix) => {
+    const prefix = rawPrefix.length > 1 && rawPrefix.endsWith('/') ? rawPrefix.slice(0, -1) : rawPrefix
+    return normalized === prefix || normalized.startsWith(prefix === '/' ? '/' : `${prefix}/`)
+  })
+}
+
 export const SkipConditions = {
   skipForMethods: (methods: string[]): MiddlewareSkipCondition => ({
     name: `skip_for_methods_${methods.join('_')}`,
@@ -293,7 +312,7 @@ export const SkipConditions = {
     name: `skip_for_paths_${paths.join('_').replace(/\//g, '_')}`,
     condition: (context) => {
       const url = new URL(context.request.url)
-      return paths.some(path => url.pathname.startsWith(path))
+      return matchesSkipPath(url.pathname, paths)
     },
   }),
 
@@ -409,7 +428,7 @@ export const MiddlewareFactory = {
 
     return async (req, next) => {
       const url = new URL(req.url)
-      if (options.skipPaths?.some(path => url.pathname.startsWith(path))) {
+      if (options.skipPaths && matchesSkipPath(url.pathname, options.skipPaths)) {
         return await next()
       }
 

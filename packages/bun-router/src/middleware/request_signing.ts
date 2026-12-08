@@ -7,6 +7,7 @@
 
 import type { EnhancedRequest, Middleware, NextFunction } from '../types'
 import { getNodeCrypto } from '../crypto'
+import { BodyTooLargeError, readBoundedText } from '../request/bounded-body'
 
 const DEFAULT_SIGNED_PARTS: SignedPart[] = ['method', 'path', 'query', 'timestamp', 'body']
 const DEFAULT_MAX_SIGNING_BODY_SIZE = 10 * 1024 * 1024 // 10 MiB
@@ -147,11 +148,11 @@ export class SignatureError extends Error {
   public readonly code: SignatureErrorCode
   public readonly statusCode: number
 
-  constructor(code: SignatureErrorCode, message: string) {
+  constructor(code: SignatureErrorCode, message: string, statusCode: number = 401) {
     super(message)
     this.name = 'SignatureError'
     this.code = code
-    this.statusCode = 401
+    this.statusCode = statusCode
   }
 }
 
@@ -336,10 +337,11 @@ export default class RequestSigning implements Middleware {
       throw new SignatureError('SIGNATURE_MISMATCH', 'Invalid signature')
     }
 
-    // Atomically claim nonce AFTER signature verification to prevent TOCTOU replay races
+    // Atomically claim nonce AFTER signature verification with TTL covering maxAge + future clock skew
     if (this.options.requireNonce && nonce && this.options.nonceStore) {
+      const nonceTtlSeconds = this.options.maxAge + 60
       if (typeof this.options.nonceStore.addIfAbsent === 'function') {
-        const claimed = await this.options.nonceStore.addIfAbsent(nonce, this.options.maxAge)
+        const claimed = await this.options.nonceStore.addIfAbsent(nonce, nonceTtlSeconds)
         if (!claimed) {
           throw new SignatureError('NONCE_REUSED', 'Nonce has already been used (possible replay attack)')
         }
@@ -349,7 +351,7 @@ export default class RequestSigning implements Middleware {
         if (alreadyUsed) {
           throw new SignatureError('NONCE_REUSED', 'Nonce has already been used (possible replay attack)')
         }
-        await this.options.nonceStore.set(nonce, this.options.maxAge)
+        await this.options.nonceStore.set(nonce, nonceTtlSeconds)
       }
     }
   }
@@ -425,29 +427,30 @@ export default class RequestSigning implements Middleware {
           parts.push(timestamp)
           break
         case 'nonce':
-          if (nonce)
-            parts.push(nonce)
+          parts.push(nonce ?? '')
           break
         case 'body':
           if (req.body) {
             const maxBodySize = (this.options as any).maxBodySize ?? DEFAULT_MAX_SIGNING_BODY_SIZE
-            const clHeader = req.headers.get('content-length')
-            if (clHeader && Number.parseInt(clHeader, 10) > maxBodySize) {
-              throw new SignatureError('INVALID_SIGNATURE', 'Request body exceeds maximum signing size')
+            try {
+              const body = await readBoundedText(req, maxBodySize)
+              parts.push(body)
             }
-            const body = await req.clone().text()
-            if (Buffer.byteLength(body, 'utf8') > maxBodySize) {
-              throw new SignatureError('INVALID_SIGNATURE', 'Request body exceeds maximum signing size')
+            catch (err) {
+              if (err instanceof BodyTooLargeError) {
+                throw new SignatureError('INVALID_SIGNATURE', 'Request body exceeds maximum signing size', 413)
+              }
+              throw err
             }
-            parts.push(body)
+          }
+          else {
+            parts.push('')
           }
           break
         case 'headers':
           for (const header of this.options.signedHeaders) {
-            const value = req.headers.get(header)
-            if (value) {
-              parts.push(`${header.toLowerCase()}:${value}`)
-            }
+            const value = req.headers.get(header) ?? ''
+            parts.push(`${header.toLowerCase()}:${value}`)
           }
           break
       }
@@ -484,7 +487,7 @@ export default class RequestSigning implements Middleware {
         status: error.statusCode,
         headers: {
           'Content-Type': 'application/json',
-          'WWW-Authenticate': 'HMAC-SHA256',
+          'WWW-Authenticate': `HMAC-${this.options.algorithm.toUpperCase()}`,
         },
       },
     )
@@ -556,13 +559,14 @@ export async function signRequest(
           const body = await request.clone().text()
           parts.push(body)
         }
+        else {
+          parts.push('')
+        }
         break
       case 'headers':
         for (const header of signedHeaders) {
-          const value = request.headers.get(header)
-          if (value) {
-            parts.push(`${header.toLowerCase()}:${value}`)
-          }
+          const value = request.headers.get(header) ?? ''
+          parts.push(`${header.toLowerCase()}:${value}`)
         }
         break
     }

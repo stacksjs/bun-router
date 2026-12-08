@@ -1,4 +1,5 @@
 import type { EnhancedRequest, NextFunction } from '../types'
+import { BodyTooLargeError, readBoundedText } from '../request/bounded-body'
 
 export interface JsonBodyOptions {
   /** Maximum allowed JSON payload size in bytes. Default: 1 MiB. */
@@ -15,27 +16,25 @@ export default class JsonBody {
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
-    // Only process requests with application/json content type
+    const method = req.method.toUpperCase()
     const contentType = req.headers.get('content-type')
-    if (contentType && contentType.toLowerCase().includes('application/json')) {
-      const contentLengthHeader = req.headers.get('content-length')
-      if (contentLengthHeader) {
-        const len = Number.parseInt(contentLengthHeader, 10)
-        if (Number.isFinite(len) && len > this.maxBodySize) {
-          return new Response(
-            JSON.stringify({ error: 'Payload Too Large' }),
-            {
-              status: 413,
-              headers: { 'Content-Type': 'application/json' },
-            },
-          )
-        }
-      }
-
+    if (method !== 'GET' && method !== 'HEAD' && contentType && contentType.toLowerCase().includes('application/json')) {
       try {
-        const clonedReq = req.clone()
-        const rawText = await clonedReq.text()
-        if (Buffer.byteLength(rawText, 'utf8') > this.maxBodySize) {
+        const rawText = await readBoundedText(req, this.maxBodySize)
+        if (rawText.trim().length > 0) {
+          const body = JSON.parse(rawText)
+
+          // Attach the parsed body to the request object
+          Object.defineProperty(req, 'jsonBody', {
+            value: body,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          })
+        }
+      }
+      catch (err) {
+        if (err instanceof BodyTooLargeError) {
           return new Response(
             JSON.stringify({ error: 'Payload Too Large' }),
             {
@@ -44,19 +43,6 @@ export default class JsonBody {
             },
           )
         }
-
-        const body = JSON.parse(rawText)
-
-        // Attach the parsed body to the request object
-        Object.defineProperty(req, 'jsonBody', {
-          value: body,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        })
-      }
-      catch {
-        // If JSON parsing fails, return a 400 Bad Request
         return new Response(
           JSON.stringify({ error: 'Invalid JSON payload' }),
           {
