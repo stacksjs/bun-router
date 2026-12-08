@@ -152,16 +152,18 @@ export class SSEHandler {
   }
 
   /**
-   * Close the connection
+   * Close the connection (idempotent — clears controller reference so double-close never throws)
    */
   close(): void {
     this.disconnect()
-    if (this.controller) {
+    const ctrl = this.controller
+    this.controller = undefined
+    if (ctrl) {
       try {
-        this.controller.close()
+        ctrl.close()
       }
-      catch (error) {
-        console.error('Error closing SSE connection:', error)
+      catch {
+        // Controller already closed or errored
       }
     }
   }
@@ -317,9 +319,10 @@ export class SSEConnectionManager {
     connectionId: string,
     config: SSEConfig = {},
   ): SSEHandler {
-    // Enforce global maxConnections when configured
-    if (config.maxConnections && this.connections.size >= config.maxConnections && !this.connections.has(connectionId)) {
-      throw new Error(`Maximum connections exceeded (${config.maxConnections})`)
+    // Enforce maxConnections (default 1000 so unbounded connections cannot exhaust memory)
+    const maxConnections = config.maxConnections ?? 1000
+    if (maxConnections > 0 && Number.isFinite(maxConnections) && this.connections.size >= maxConnections && !this.connections.has(connectionId)) {
+      throw new Error(`Maximum connections exceeded (${maxConnections})`)
     }
 
     // Close existing connection with the same ID cleanly before replacing so no heartbeat leaks
@@ -432,9 +435,14 @@ export const sseManager: SSEConnectionManager = new SSEConnectionManager()
  */
 export function createSSEMiddleware(config: SSEConfig = {}) {
   return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
-    // Check if client accepts SSE
+    // RFC 9110 §12.5.1: missing Accept or wildcard Accept (*/*, text/*) accepts text/event-stream
     const accept = req.headers.get('accept')
-    if (!accept?.includes('text/event-stream')) {
+    if (
+      accept
+      && !accept.includes('text/event-stream')
+      && !accept.includes('*/*')
+      && !accept.includes('text/*')
+    ) {
       return new Response('SSE not supported', { status: 406 })
     }
 
@@ -463,8 +471,15 @@ export const SSEUtils = {
       const sse = new SSEHandler()
       const response = sse.createStream(req.signal)
 
-      // Call the handler in the background
-      const result = handler(req)
+      // Guard synchronous throws from handler(req) so heartbeat/timeout timers never leak
+      let result: ReturnType<SSERouteHandler<TPath>>
+      try {
+        result = handler(req)
+      }
+      catch (error) {
+        sse.close()
+        throw error
+      }
 
       // Consume the generator
       ;(async () => {

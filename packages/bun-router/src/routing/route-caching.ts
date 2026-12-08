@@ -64,7 +64,7 @@ export class RouteCacheKeyGenerator {
         if (value) {
           const lower = header.toLowerCase()
           const safeVal = (lower === 'authorization' || lower === 'cookie' || lower === 'x-api-key')
-            ? Bun.hash(value).toString(16)
+            ? new Bun.CryptoHasher('sha256').update(value).digest('hex')
             : value
           varyValues.push(`${header}:${safeVal}`)
         }
@@ -132,6 +132,9 @@ export class RouteCacheManager {
    * Set cached response
    */
   async set(key: string, response: CachedResponse): Promise<void> {
+    // Clean up any stale tag mappings before overwriting an existing key
+    this.removeKeyTags(key)
+
     // Store in cache
     this.cache.set(key, response)
 
@@ -231,11 +234,17 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
       return await next()
     }
 
+    // Respect request Cache-Control bypass directives
+    const reqCC = req.headers.get('Cache-Control')?.toLowerCase() ?? ''
+    const bypassLookup = reqCC.includes('no-cache')
+      || reqCC.includes('no-store')
+      || /\bmax-age\s*=\s*0\b/.test(reqCC)
+
     // Generate cache key
     const cacheKey = RouteCacheKeyGenerator.generateKey(req, config)
 
-    // Try to get from cache
-    const cached = await routeCacheManager.get(cacheKey)
+    // Try to get from cache unless bypassed
+    const cached = bypassLookup ? null : await routeCacheManager.get(cacheKey)
     if (cached) {
       // Return cached response
       const headers = new Headers(cached.headers)
@@ -267,13 +276,44 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
     // Execute route handler
     const response = await next()
 
-    // Respect Cache-Control: private|no-store|no-cache and Set-Cookie
+    // Respect Cache-Control: private|no-store|no-cache, Vary: *, Set-Cookie, and unkeyed auth headers
     const resCC = response.headers.get('Cache-Control')?.toLowerCase() ?? ''
-    const isPrivateOrNoStore = resCC.includes('private') || resCC.includes('no-store') || resCC.includes('no-cache')
+    const isPrivateOrNoStore = reqCC.includes('no-store')
+      || resCC.includes('private')
+      || resCC.includes('no-store')
+      || resCC.includes('no-cache')
     const hasSetCookie = Boolean(response.headers.get('Set-Cookie'))
+    const resVary = response.headers.get('Vary')
+    const hasVaryStar = Boolean(resVary && resVary.split(',').some(v => v.trim() === '*'))
+    const varyLower = (config.varyBy ?? []).map(h => h.toLowerCase())
+    const isPublic = resCC.includes('public')
+    const hasUnkeyedAuth = !isPublic && (
+      (Boolean(req.headers.get('Authorization')) && !varyLower.includes('authorization'))
+      || (Boolean(req.headers.get('Cookie')) && !varyLower.includes('cookie'))
+    )
+
+    // Respect response s-maxage / max-age if present
+    let effectiveTtl = config.ttl
+    const sMax = resCC.match(/\bs-maxage\s*=\s*(\d+)/)
+    const maxA = resCC.match(/\bmax-age\s*=\s*(\d+)/)
+    if (sMax) {
+      effectiveTtl = Number.parseInt(sMax[1], 10) * 1000
+    }
+    else if (maxA) {
+      effectiveTtl = Number.parseInt(maxA[1], 10) * 1000
+    }
+    const zeroTtl = effectiveTtl !== undefined && effectiveTtl <= 0
 
     // Only cache safe successful responses
-    if (response.status >= 200 && response.status < 300 && !isPrivateOrNoStore && !hasSetCookie) {
+    if (
+      response.status >= 200
+      && response.status < 300
+      && !isPrivateOrNoStore
+      && !hasSetCookie
+      && !hasVaryStar
+      && !hasUnkeyedAuth
+      && !zeroTtl
+    ) {
       try {
         // Clone response to cache it
         const responseClone = response.clone()
@@ -295,7 +335,7 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
           status: response.status,
           body: new Uint8Array(body),
           timestamp: Date.now(),
-          ttl: config.ttl,
+          ttl: effectiveTtl,
           tags: config.tags || [],
           etag,
         }

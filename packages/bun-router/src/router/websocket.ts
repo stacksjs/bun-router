@@ -61,6 +61,25 @@ export function registerWebSocketHandling(RouterClass: typeof Router): void {
           throw new Error('WebSocket configuration not set, use router.websocket() to configure')
         }
 
+        // Validate Origin against configured CSWSH protection if provided
+        const origin = request.headers.get('origin')
+        if (typeof this.wsConfig.verifyOrigin === 'function') {
+          if (!this.wsConfig.verifyOrigin(origin, request)) {
+            return false
+          }
+        }
+        else if (this.wsConfig.allowedOrigins !== undefined) {
+          const allowed = this.wsConfig.allowedOrigins
+          if (typeof allowed === 'function') {
+            if (!allowed(origin, request)) {
+              return false
+            }
+          }
+          else if (!origin || !allowed.includes(origin)) {
+            return false
+          }
+        }
+
         return this.serverInstance.upgrade(request, options)
       },
       writable: true,

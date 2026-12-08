@@ -19,6 +19,8 @@ export interface CacheEntry {
   etag?: string
   lastModified?: string
   size: number
+  /** Snapshot of request header values named in response `Vary` for RFC 9111 §4.1 validation */
+  varySnapshot?: Record<string, string | null>
 }
 
 export interface ResponseCacheOptions {
@@ -295,15 +297,47 @@ export class ResponseCache implements Middleware {
     if (res.headers.get('Set-Cookie'))
       return false
 
-    // Don't cache cookie-authenticated responses in a shared cache unless explicitly marked public
-    if (req.headers.get('Cookie') && !resCacheControl.includes('public')) {
+    // RFC 9111 §3.5: shared caches must NOT cache Authorization or Cookie requests
+    // unless the origin explicitly marks the response `Cache-Control: public`
+    const isPublic = resCacheControl.includes('public')
+    if ((req.headers.get('Cookie') || req.headers.get('Authorization')) && !isPublic) {
+      return false
+    }
+
+    // Honor explicit max-age=0 / s-maxage=0 on the response
+    const directiveTtl = this.parseResponseMaxAgeMs(resCacheControl)
+    if (directiveTtl !== null && directiveTtl <= 0) {
       return false
     }
 
     return true
   }
 
-  private getTTL(req: EnhancedRequest): number {
+  private parseResponseMaxAgeMs(cacheControl: string): number | null {
+    if (!cacheControl)
+      return null
+    // Shared cache prioritizes s-maxage over max-age per RFC 9111 §5.2.2.10
+    const sMaxMatch = cacheControl.match(/\bs-maxage\s*=\s*(\d+)/i)
+    if (sMaxMatch) {
+      return Number.parseInt(sMaxMatch[1], 10) * 1000
+    }
+    const maxMatch = cacheControl.match(/\bmax-age\s*=\s*(\d+)/i)
+    if (maxMatch) {
+      return Number.parseInt(maxMatch[1], 10) * 1000
+    }
+    return null
+  }
+
+  private getTTL(req: EnhancedRequest, res?: Response): number {
+    // Respect response Cache-Control s-maxage / max-age when present
+    if (res) {
+      const resCC = res.headers.get('Cache-Control')?.toLowerCase() ?? ''
+      const headerTtl = this.parseResponseMaxAgeMs(resCC)
+      if (headerTtl !== null && headerTtl > 0) {
+        return headerTtl
+      }
+    }
+
     const upper = req.method.toUpperCase()
     const lower = req.method.toLowerCase()
     const url = new URL(req.url)
@@ -532,15 +566,25 @@ export class ResponseCache implements Middleware {
       condHeaders.set('ETag', entry.etag)
     if (entry.lastModified)
       condHeaders.set('Last-Modified', entry.lastModified)
-
-    // Check ETag (supports comma-separated lists, '*', and weak comparison)
-    if (ifNoneMatch && entry.etag) {
-      const stripWeak = (t: string) => t.trim().replace(/^W\//i, '')
-      const target = stripWeak(entry.etag)
-      const tags = ifNoneMatch.split(',').map(t => t.trim())
-      if (tags.includes('*') || tags.some(t => stripWeak(t) === target)) {
-        return new Response(null, { status: 304, headers: condHeaders })
+    // RFC 9110 §15.4.5: 304 MUST retain Cache-Control, Vary, and Expires from the representation
+    for (const [k, v] of Object.entries(entry.response.headers)) {
+      const lower = k.toLowerCase()
+      if (lower === 'cache-control' || lower === 'vary' || lower === 'expires') {
+        condHeaders.set(k, v)
       }
+    }
+
+    // RFC 9110 §13.1.3: When If-None-Match is present, ignore If-Modified-Since
+    if (ifNoneMatch !== null) {
+      if (entry.etag) {
+        const stripWeak = (t: string) => t.trim().replace(/^W\//i, '')
+        const target = stripWeak(entry.etag)
+        const tags = ifNoneMatch.split(',').map(t => t.trim())
+        if (tags.includes('*') || tags.some(t => stripWeak(t) === target)) {
+          return new Response(null, { status: 304, headers: condHeaders })
+        }
+      }
+      return null
     }
 
     // Check Last-Modified
@@ -556,6 +600,17 @@ export class ResponseCache implements Middleware {
     return null
   }
 
+  private matchesVarySnapshot(req: EnhancedRequest, entry: CacheEntry): boolean {
+    if (!entry.varySnapshot)
+      return true
+    for (const [headerName, cachedValue] of Object.entries(entry.varySnapshot)) {
+      if ((req.headers.get(headerName) ?? null) !== cachedValue) {
+        return false
+      }
+    }
+    return true
+  }
+
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
     if (!this.options.enabled) {
       const response = await next()
@@ -564,23 +619,33 @@ export class ResponseCache implements Middleware {
 
     const cacheKey = this.generateCacheKey(req)
 
-    // Check if this is an invalidating request
+    // Check if this is an invalidating request — only invalidate on successful 2xx/3xx responses (RFC 9111 §4.4)
     if (this.options.invalidation.methods?.includes(req.method)) {
       const response = await next()
       if (response) {
-        await this.invalidateCache(req)
+        if (response.status >= 200 && response.status < 400) {
+          await this.invalidateCache(req)
+        }
         return this.withHeader(response, 'X-Cache', 'MISS')
       }
       return new Response('Internal Server Error', { status: 500 })
     }
 
-    // Try to get cached response
-    let cachedEntry = await this.getCachedResponse(cacheKey)
+    // Respect request Cache-Control bypass directives (RFC 9111 §5.2.1)
+    const reqCC = req.headers.get('Cache-Control')?.toLowerCase() ?? ''
+    const bypassLookup = reqCC.includes('no-cache')
+      || reqCC.includes('no-store')
+      || /\bmax-age\s*=\s*0\b/.test(reqCC)
 
-    // Check if cached entry is expired
+    // Try to get cached response unless client requested revalidation/bypass
+    let cachedEntry = bypassLookup ? null : await this.getCachedResponse(cacheKey)
+
+    // Check if cached entry is expired or fails response Vary matching
     if (cachedEntry && cachedEntry.expiresAt <= Date.now()) {
-      // Remove expired entry
       await this.deleteCachedResponse(cacheKey)
+      cachedEntry = null
+    }
+    if (cachedEntry && !this.matchesVarySnapshot(req, cachedEntry)) {
       cachedEntry = null
     }
 
@@ -661,8 +726,21 @@ export class ResponseCache implements Middleware {
     // boxed every byte into a JS number array element).
     const body = await res.arrayBuffer()
     const bodyBytes = new Uint8Array(body)
-    const ttl = this.getTTL(req)
+    const ttl = this.getTTL(req, res)
     const now = Date.now()
+
+    // Snapshot any request headers named in response `Vary` for RFC 9111 §4.1 validation
+    const resVary = res.headers.get('Vary')
+    let varySnapshot: Record<string, string | null> | undefined
+    if (resVary) {
+      varySnapshot = {}
+      for (const name of resVary.split(',')) {
+        const trimmed = name.trim().toLowerCase()
+        if (trimmed && trimmed !== '*') {
+          varySnapshot[trimmed] = req.headers.get(trimmed) ?? null
+        }
+      }
+    }
 
     const entry: CacheEntry = {
       key: this.generateCacheKey(req),
@@ -676,6 +754,7 @@ export class ResponseCache implements Middleware {
       createdAt: now,
       expiresAt: now + ttl,
       size: bodyBytes.length,
+      ...(varySnapshot ? { varySnapshot } : {}),
     }
 
     const outHeaders = new Headers(res.headers)

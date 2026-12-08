@@ -25,6 +25,8 @@ export interface WebSocketClusterConfig {
   exposeStatsEndpoint?: boolean
   /** Optional authorization hook for /ws/stats */
   authorizeStats?: (request: Request) => boolean
+  /** Allowed `Origin` headers for `/ws` upgrades (prevents CSWSH). */
+  allowedOrigins?: string[] | ((origin: string | null, request: Request) => boolean)
 }
 
 export interface ClusterMessage {
@@ -71,9 +73,10 @@ export interface ClusterStats {
  * WebSocket cluster manager for distributing connections across workers
  */
 export class WebSocketCluster {
-  private config: Required<Omit<WebSocketClusterConfig, 'authorizeClusterCommand' | 'authorizeStats'>> & Pick<WebSocketClusterConfig, 'authorizeClusterCommand' | 'authorizeStats'>
+  private config: Required<Omit<WebSocketClusterConfig, 'authorizeClusterCommand' | 'authorizeStats' | 'allowedOrigins'>> & Pick<WebSocketClusterConfig, 'authorizeClusterCommand' | 'authorizeStats' | 'allowedOrigins'>
   private workers = new Map<string, Worker>()
   private connections = new Map<string, WebSocketConnection>()
+  private pendingUpgrades = 0
   private rooms = new Map<string, WebSocketRoom>()
   private workerStatsMap = new Map<string, { connections: number, rooms: number, memoryUsage: number, uptime: number }>()
   private stats: ClusterStats
@@ -95,6 +98,7 @@ export class WebSocketCluster {
       authorizeClusterCommand: config.authorizeClusterCommand,
       exposeStatsEndpoint: config.exposeStatsEndpoint ?? false,
       authorizeStats: config.authorizeStats,
+      allowedOrigins: config.allowedOrigins,
     }
 
     this.workerId = this.generateWorkerId()
@@ -124,10 +128,23 @@ export class WebSocketCluster {
         const url = new URL(req.url)
 
         if (url.pathname === '/ws') {
-          if (this.connections.size >= this.config.maxConnections) {
+          // Validate Origin against configured CSWSH protection
+          if (this.config.allowedOrigins !== undefined) {
+            const origin = req.headers.get('origin')
+            const allowed = this.config.allowedOrigins
+            const ok = typeof allowed === 'function'
+              ? allowed(origin, req)
+              : Boolean(origin && allowed.includes(origin))
+            if (!ok) {
+              return new Response('Forbidden: disallowed WebSocket origin', { status: 403 })
+            }
+          }
+
+          if (this.connections.size + this.pendingUpgrades >= this.config.maxConnections) {
             return new Response('Service Unavailable: max connections reached', { status: 503 })
           }
 
+          this.pendingUpgrades++
           const success = server.upgrade(req, {
             data: {
               connectionId: this.generateConnectionId(),
@@ -140,6 +157,7 @@ export class WebSocketCluster {
           })
 
           if (!success) {
+            this.pendingUpgrades = Math.max(0, this.pendingUpgrades - 1)
             return new Response('WebSocket upgrade failed', { status: 400 })
           }
 
@@ -170,8 +188,10 @@ export class WebSocketCluster {
         perMessageDeflate: this.config.compression,
 
         open: (ws) => {
+          this.pendingUpgrades = Math.max(0, this.pendingUpgrades - 1)
           try {
             const connectionId = (ws.data as any).connectionId
+            const upgradeReq = (ws.data as any).request as Request
             const connection: WebSocketConnection = {
               id: connectionId,
               workerId: this.workerId,
@@ -194,7 +214,13 @@ export class WebSocketCluster {
               timestamp: Date.now(),
             })
 
-            options.onConnection?.(ws, (ws.data as any).request)
+            try {
+              options.onConnection?.(ws, upgradeReq)
+            }
+            finally {
+              // Release the initial HTTP Request (and its Cookie/Authorization headers) so it isn't pinned for the socket lifetime
+              ;(ws.data as any).request = undefined
+            }
           }
           catch (err) {
             options.onError?.(ws, err instanceof Error ? err : new Error(String(err)))
@@ -334,7 +360,7 @@ export class WebSocketCluster {
 
       if (room.connections.size === 0) {
         this.rooms.delete(roomId)
-        this.stats.totalRooms--
+        this.stats.totalRooms = Math.max(0, this.stats.totalRooms - 1)
       }
     }
 
@@ -351,35 +377,34 @@ export class WebSocketCluster {
   }
 
   /**
-   * Broadcast message to all connections in a room
+   * Broadcast message to all connections in a room (including remote workers even when local room is empty)
    */
   broadcastToRoom(roomId: string, message: string | Buffer, excludeConnectionId?: string): number {
     const room = this.rooms.get(roomId)
-    if (!room)
-      return 0
-
     let sentCount = 0
 
-    // Send to local connections
-    room.connections.forEach((connectionId) => {
-      if (connectionId === excludeConnectionId)
-        return
+    // Send to local connections when present on this worker
+    if (room) {
+      room.connections.forEach((connectionId) => {
+        if (connectionId === excludeConnectionId)
+          return
 
-      const connection = this.connections.get(connectionId)
-      if (connection && connection.connected) {
-        try {
-          connection.socket.send(message)
-          sentCount++
-          this.stats.messagesSent++
-          this.stats.bytesTransferred += typeof message === 'string' ? message.length : message.byteLength
+        const connection = this.connections.get(connectionId)
+        if (connection && connection.connected) {
+          try {
+            connection.socket.send(message)
+            sentCount++
+            this.stats.messagesSent++
+            this.stats.bytesTransferred += typeof message === 'string' ? message.length : message.byteLength
+          }
+          catch (error) {
+            console.error('Failed to send message to connection:', error)
+          }
         }
-        catch (error) {
-          console.error('Failed to send message to connection:', error)
-        }
-      }
-    })
+      })
+    }
 
-    // Broadcast to other workers (preserve binary Uint8Array payloads without .toString() corruption)
+    // Always broadcast to other workers so rooms populated on sibling workers receive the message
     const ipcPayload = typeof message === 'string'
       ? message
       : new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
@@ -655,7 +680,10 @@ export class WebSocketCluster {
     switch (message.type) {
       case 'join':
         if (typeof message.roomId === 'string' && message.roomId.length > 0) {
-          this.joinRoom(connection.id, message.roomId, message.data || {})
+          const safeMeta = message.data && typeof message.data === 'object' && !Array.isArray(message.data)
+            ? message.data
+            : {}
+          this.joinRoom(connection.id, message.roomId, safeMeta)
         }
         break
 
@@ -666,8 +694,12 @@ export class WebSocketCluster {
         break
 
       case 'broadcast':
-        // Sender must belong to the room it is broadcasting to
-        if (typeof message.roomId === 'string' && connection.rooms.has(message.roomId) && message.data?.message !== undefined) {
+        // Sender must belong to the room and payload must be a string or Uint8Array
+        if (
+          typeof message.roomId === 'string'
+          && connection.rooms.has(message.roomId)
+          && (typeof message.data?.message === 'string' || message.data?.message instanceof Uint8Array)
+        ) {
           this.broadcastToRoom(message.roomId, message.data.message, connection.id)
         }
         break

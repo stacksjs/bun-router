@@ -1170,6 +1170,10 @@ export interface WebSocketConfig<T extends WebSocketData = WebSocketData> {
   }
   sendPings?: boolean
   publishToSelf?: boolean
+  /** Allowed `Origin` headers for WebSocket upgrades (prevents CSWSH). */
+  allowedOrigins?: string[] | ((origin: string | null, request: Request) => boolean)
+  /** Custom origin validation hook for WebSocket upgrades. */
+  verifyOrigin?: (origin: string | null, request: Request) => boolean
 }
 
 export type Compressor =

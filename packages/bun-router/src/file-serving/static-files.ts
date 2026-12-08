@@ -1,5 +1,72 @@
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
+
+function stripWeakPrefix(tag: string): string {
+  const trimmed = tag.trim()
+  return trimmed.startsWith('W/') || trimmed.startsWith('w/') ? trimmed.slice(2) : trimmed
+}
+
+function matchesIfNoneMatch(ifNoneMatch: string, etag: string): boolean {
+  const target = stripWeakPrefix(etag)
+  for (const raw of ifNoneMatch.split(',')) {
+    const token = raw.trim()
+    if (token === '*' || stripWeakPrefix(token) === target) {
+      return true
+    }
+  }
+  return false
+}
+
+function acceptsGzipEncoding(acceptEncoding: string): boolean {
+  if (!acceptEncoding)
+    return false
+  let gzipQ: number | null = null
+  let starQ: number | null = null
+  for (const part of acceptEncoding.split(',')) {
+    const segs = part.trim().split(';')
+    const enc = segs[0]?.trim().toLowerCase()
+    if (!enc)
+      continue
+    let q = 1
+    for (let i = 1; i < segs.length; i++) {
+      const param = segs[i].trim()
+      if (param.toLowerCase().startsWith('q=')) {
+        const parsed = Number.parseFloat(param.slice(2))
+        if (Number.isFinite(parsed))
+          q = parsed
+      }
+    }
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      gzipQ = q
+    }
+    else if (enc === '*') {
+      starQ = q
+    }
+  }
+  if (gzipQ !== null)
+    return gzipQ > 0
+  return starQ !== null && starQ > 0
+}
+
+function isIfRangeSatisfied(ifRange: string | null, etag: string | null, lastModified: string): boolean {
+  if (!ifRange)
+    return true
+  const trimmed = ifRange.trim()
+  // Entity-tag form: RFC 9110 §13.1.5 requires strong comparison (weak tags never match)
+  if (trimmed.startsWith('"') || trimmed.startsWith('W/') || trimmed.startsWith('w/')) {
+    if (trimmed.startsWith('W/') || trimmed.startsWith('w/'))
+      return false
+    if (!etag || etag.startsWith('W/') || etag.startsWith('w/'))
+      return false
+    return trimmed === etag
+  }
+  // HTTP-date form
+  const ifRangeMs = Date.parse(trimmed)
+  const lastModMs = Date.parse(lastModified)
+  if (Number.isNaN(ifRangeMs) || Number.isNaN(lastModMs))
+    return false
+  return lastModMs <= ifRangeMs
+}
 
 /**
  * Static File Serving
@@ -157,14 +224,17 @@ export class StaticFileServer {
       // Check if file exists and get stats
       const exists = await file.exists()
       if (!exists) {
+        if (cached) {
+          this.invalidateFile(filePath)
+        }
         return new Response('Not Found', { status: 404 })
       }
 
       const lastModified = new Date(file.lastModified).toUTCString()
       const size = file.size
 
-      // Check if cached version is still valid
-      if (cached && cached.lastModified === lastModified) {
+      // Check if cached version is still valid (verify BOTH mtime AND size)
+      if (cached && cached.lastModified === lastModified && cached.size === size) {
         return this.serveCachedFile(request, cached, requestPath, startTime)
       }
 
@@ -216,41 +286,20 @@ export class StaticFileServer {
   ): Response {
     const headers = new Headers()
 
-    // Check if client supports compression
+    // Check if client supports gzip compression (RFC 9110 quality values: honors q=0)
     const acceptEncoding = request.headers.get('accept-encoding') || ''
-    const supportsGzip = acceptEncoding.includes('gzip')
-    const useCompressed = supportsGzip && cached.compressed
+    const supportsGzip = acceptsGzipEncoding(acceptEncoding)
+    const rangeHeader = request.headers.get('range')
+    const hasBytesRange = Boolean(rangeHeader && /^bytes=/i.test(rangeHeader.trim()))
+    // Never combine partial Range slices with pre-compressed gzip variant
+    const useCompressed = !hasBytesRange && supportsGzip && Boolean(cached.compressed)
 
-    // Set content type & nosniff
+    // Set content type, nosniff, Accept-Ranges, Cache-Control, Vary BEFORE conditional checks
+    // (RFC 9110 §15.4.5 requires Cache-Control, Vary, ETag, Last-Modified on 304 responses)
     headers.set('Content-Type', cached.mimeType)
     headers.set('X-Content-Type-Options', 'nosniff')
+    headers.set('Accept-Ranges', 'bytes')
 
-    // Set ETag
-    if (this.config.etag) {
-      const etag = useCompressed ? cached.compressedEtag! : cached.etag
-      headers.set('ETag', etag)
-
-      // Check if client has cached version
-      const ifNoneMatch = request.headers.get('if-none-match')
-      if (ifNoneMatch === etag) {
-        this.updateStats(requestPath, 0, startTime, true)
-        return new Response(null, { status: 304, headers })
-      }
-    }
-
-    // Set Last-Modified
-    if (this.config.lastModified) {
-      headers.set('Last-Modified', cached.lastModified)
-
-      // Check if client has cached version
-      const ifModifiedSince = request.headers.get('if-modified-since')
-      if (ifModifiedSince === cached.lastModified) {
-        this.updateStats(requestPath, 0, startTime, true)
-        return new Response(null, { status: 304, headers })
-      }
-    }
-
-    // Set cache control
     if (this.config.cacheControl) {
       headers.set('Cache-Control', this.config.cacheControl)
     }
@@ -261,11 +310,81 @@ export class StaticFileServer {
       headers.set('Cache-Control', cacheControl)
     }
 
-    // Set compression headers — always emit Vary when a compressed variant exists
-    const content = useCompressed ? cached.compressed! : cached.content
     if (cached.compressed) {
       headers.set('Vary', 'Accept-Encoding')
     }
+
+    const etag = this.config.etag ? (useCompressed ? cached.compressedEtag! : cached.etag) : null
+    if (etag) {
+      headers.set('ETag', etag)
+    }
+    if (this.config.lastModified) {
+      headers.set('Last-Modified', cached.lastModified)
+    }
+
+    // RFC 9110 §13.1.2 / §13.1.3: If-None-Match takes precedence over If-Modified-Since
+    const ifNoneMatch = request.headers.get('if-none-match')
+    if (ifNoneMatch !== null) {
+      if (etag && matchesIfNoneMatch(ifNoneMatch, etag)) {
+        this.updateStats(requestPath, 0, startTime, true)
+        const res304 = new Response(null, { status: 304, headers })
+        this.config.setHeaders(res304, requestPath, { size: cached.size })
+        return res304
+      }
+    }
+    else if (this.config.lastModified) {
+      const ifModifiedSince = request.headers.get('if-modified-since')
+      if (ifModifiedSince) {
+        const imsMs = Date.parse(ifModifiedSince)
+        const lastModMs = Date.parse(cached.lastModified)
+        if (!Number.isNaN(imsMs) && !Number.isNaN(lastModMs) && lastModMs <= imsMs) {
+          this.updateStats(requestPath, 0, startTime, true)
+          const res304 = new Response(null, { status: 304, headers })
+          this.config.setHeaders(res304, requestPath, { size: cached.size })
+          return res304
+        }
+      }
+    }
+
+    // Range requests on cached files (with If-Range validation)
+    if (hasBytesRange && rangeHeader && isIfRangeSatisfied(request.headers.get('if-range'), cached.etag, cached.lastModified)) {
+      const size = cached.content.byteLength
+      const rangeMatch = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i)
+      if (!rangeMatch || (rangeMatch[1] === '' && rangeMatch[2] === '')) {
+        headers.set('Content-Range', `bytes */${size}`)
+        return new Response(null, { status: 416, headers })
+      }
+      let start: number
+      let end: number
+      if (rangeMatch[1] === '') {
+        const suffixLength = Number(rangeMatch[2])
+        if (suffixLength <= 0 || size === 0) {
+          headers.set('Content-Range', `bytes */${size}`)
+          return new Response(null, { status: 416, headers })
+        }
+        start = Math.max(0, size - suffixLength)
+        end = size - 1
+      }
+      else {
+        start = Number(rangeMatch[1])
+        end = rangeMatch[2] === '' ? size - 1 : Math.min(Number(rangeMatch[2]), size - 1)
+      }
+      if (start > end || start >= size) {
+        headers.set('Content-Range', `bytes */${size}`)
+        return new Response(null, { status: 416, headers })
+      }
+      const slice = cached.content.slice(start, end + 1)
+      headers.set('Content-Range', `bytes ${start}-${end}/${size}`)
+      headers.set('Content-Length', String(slice.byteLength))
+      const isHead = request.method === 'HEAD'
+      this.updateStats(requestPath, isHead ? 0 : slice.byteLength, startTime, false)
+      const res206 = new Response(isHead ? null : slice, { status: 206, headers })
+      this.config.setHeaders(res206, requestPath, { size: cached.size })
+      return res206
+    }
+
+    // Set compression headers
+    const content = useCompressed ? cached.compressed! : cached.content
     if (useCompressed) {
       headers.set('Content-Encoding', 'gzip')
     }
@@ -286,6 +405,10 @@ export class StaticFileServer {
 
   private setCachedEntry(filePath: string, entry: FileCache): void {
     const entrySize = entry.content.byteLength + (entry.compressed?.byteLength ?? 0)
+    // Never evict the whole cache for a single entry larger than the total cache budget
+    if (entrySize > this.config.maxCacheTotalSize) {
+      return
+    }
     const existing = this.cache.get(filePath)
     if (existing) {
       this.cacheBytes -= existing.content.byteLength + (existing.compressed?.byteLength ?? 0)
@@ -305,7 +428,7 @@ export class StaticFileServer {
 
   /**
    * Stream a file from disk without buffering it into memory.
-   * Supports single-range HTTP Range requests (RFC 9110 §14).
+   * Supports single-range HTTP Range requests (RFC 9110 §14), ETag, and If-Range.
    */
   private serveStreamedFile(
     request: Request,
@@ -323,14 +446,6 @@ export class StaticFileServer {
     headers.set('X-Content-Type-Options', 'nosniff')
     headers.set('Accept-Ranges', 'bytes')
 
-    if (this.config.lastModified) {
-      headers.set('Last-Modified', lastModified)
-      if (request.headers.get('if-modified-since') === lastModified) {
-        this.updateStats(requestPath, 0, startTime, true)
-        return new Response(null, { status: 304, headers })
-      }
-    }
-
     if (this.config.cacheControl) {
       headers.set('Cache-Control', this.config.cacheControl)
     }
@@ -340,15 +455,58 @@ export class StaticFileServer {
         : `public, max-age=${this.config.maxAge}`)
     }
 
-    // Single-range requests: "bytes=start-end", "bytes=start-", "bytes=-suffix"
+    const etag = this.config.etag ? `W/"${size.toString(16)}-${Date.parse(lastModified).toString(16)}"` : null
+    if (etag) {
+      headers.set('ETag', etag)
+    }
+    if (this.config.lastModified) {
+      headers.set('Last-Modified', lastModified)
+    }
+
+    const ifNoneMatch = request.headers.get('if-none-match')
+    if (ifNoneMatch !== null) {
+      if (etag && matchesIfNoneMatch(ifNoneMatch, etag)) {
+        this.updateStats(requestPath, 0, startTime, true)
+        const res304 = new Response(null, { status: 304, headers })
+        this.config.setHeaders(res304, requestPath, { size })
+        return res304
+      }
+    }
+    else if (this.config.lastModified) {
+      const ifModifiedSince = request.headers.get('if-modified-since')
+      if (ifModifiedSince) {
+        const imsMs = Date.parse(ifModifiedSince)
+        const lastModMs = Date.parse(lastModified)
+        if (!Number.isNaN(imsMs) && !Number.isNaN(lastModMs) && lastModMs <= imsMs) {
+          this.updateStats(requestPath, 0, startTime, true)
+          const res304 = new Response(null, { status: 304, headers })
+          this.config.setHeaders(res304, requestPath, { size })
+          return res304
+        }
+      }
+    }
+
+    // Single-range requests: "bytes=start-end", "bytes=start-", "bytes=-suffix" (with If-Range check)
     const rangeHeader = request.headers.get('range')
-    const rangeMatch = rangeHeader?.match(/^bytes=(\d*)-(\d*)$/)
-    if (rangeMatch && (rangeMatch[1] !== '' || rangeMatch[2] !== '')) {
+    if (
+      rangeHeader
+      && /^bytes=/i.test(rangeHeader.trim())
+      && isIfRangeSatisfied(request.headers.get('if-range'), etag, lastModified)
+    ) {
+      const rangeMatch = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i)
+      if (!rangeMatch || (rangeMatch[1] === '' && rangeMatch[2] === '')) {
+        headers.set('Content-Range', `bytes */${size}`)
+        return new Response(null, { status: 416, headers })
+      }
       let start: number
       let end: number
       if (rangeMatch[1] === '') {
         // Suffix range: last N bytes
         const suffixLength = Number(rangeMatch[2])
+        if (suffixLength <= 0 || size === 0) {
+          headers.set('Content-Range', `bytes */${size}`)
+          return new Response(null, { status: 416, headers })
+        }
         start = Math.max(0, size - suffixLength)
         end = size - 1
       }
@@ -380,7 +538,9 @@ export class StaticFileServer {
   }
 
   /**
-   * Resolve file path safely within root, handling index files, extensions, and symlinks
+   * Resolve file path safely within root, handling index files, extensions, and symlinks.
+   * Uses `fs.stat()` rather than `Bun.file().exists()` because `Bun.file(dir).exists()`
+   * returns false for directories in Bun.
    */
   private async resolveFile(pathname: string): Promise<string | null> {
     const relativePath = pathname.replace(/^\/+/, '')
@@ -390,38 +550,44 @@ export class StaticFileServer {
       return null
     }
 
-    // Try exact path first
-    const file = Bun.file(fullPath)
-    if (await file.exists()) {
-      const stat = await file.stat()
-      if (stat.isFile()) {
+    // Try exact path first via fs.stat() so directories resolve to index files cleanly
+    try {
+      const pathStat = await stat(fullPath)
+      if (pathStat.isFile()) {
         return (await this.isContainedInRoot(fullPath)) ? fullPath : null
       }
 
       // If directory, try index files
-      if (stat.isDirectory()) {
+      if (pathStat.isDirectory()) {
         for (const index of this.config.index) {
           const indexPath = resolve(fullPath, index)
-          const indexFile = Bun.file(indexPath)
-          if (await indexFile.exists()) {
-            const indexStat = await indexFile.stat()
+          try {
+            const indexStat = await stat(indexPath)
             if (indexStat.isFile() && await this.isContainedInRoot(indexPath)) {
               return indexPath
             }
           }
+          catch {
+            // Try next index candidate
+          }
         }
       }
+    }
+    catch {
+      // Fall through to extension probing
     }
 
     // Try with extensions
     for (const ext of this.config.extensions) {
       const extPath = fullPath + ext
-      const extFile = Bun.file(extPath)
-      if (await extFile.exists()) {
-        const extStat = await extFile.stat()
+      try {
+        const extStat = await stat(extPath)
         if (extStat.isFile() && await this.isContainedInRoot(extPath)) {
           return extPath
         }
+      }
+      catch {
+        // Try next extension
       }
     }
 
@@ -437,12 +603,12 @@ export class StaticFileServer {
   }
 
   /**
-   * Compress content using gzip
+   * Compress content using gzip (slices exact view so pooled backing buffers never leak trailing bytes)
    */
   private async compressContent(content: ArrayBuffer): Promise<ArrayBuffer | null> {
     try {
       const compressed = Bun.gzipSync(new Uint8Array(content))
-      return compressed.buffer
+      return compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength)
     }
     catch (error) {
       console.error('Compression failed:', error)

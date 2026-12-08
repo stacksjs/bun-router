@@ -173,9 +173,18 @@ export class StreamHandler {
             if (cancelled || buffer.length === 0)
               return
             const chunk = buffer.join('')
-            controller.enqueue(sharedTextEncoder.encode(chunk))
             buffer = []
             bufferLength = 0
+            try {
+              controller.enqueue(sharedTextEncoder.encode(chunk))
+            }
+            catch {
+              cancelled = true
+              if (flushTimer) {
+                clearInterval(flushTimer)
+                flushTimer = undefined
+              }
+            }
           }
 
           // Set up flush interval (unref so it never blocks process exit)
@@ -490,22 +499,36 @@ export class FileStreamHandler {
         return new Response('File not found', { status: 404 })
       }
       const fileSize = file.size
+      const lastModified = new Date(file.lastModified).toUTCString()
       const range = enableRanges ? request.headers.get('range') : null
+      const isHead = request.method === 'HEAD'
 
-      if (range && enableRanges) {
-        return FileStreamHandler.handleRangeRequest(file, range, contentType)
+      // RFC 9110 §14.2: ignore Range headers with unknown units (serve 200 full representation);
+      // also honor If-Range before serving 206 partial content.
+      if (range && enableRanges && /^bytes=/i.test(range.trim())) {
+        const ifRange = request.headers.get('if-range')
+        let ifRangeOk = true
+        if (ifRange) {
+          const ifRangeMs = Date.parse(ifRange.trim())
+          const lastModMs = Date.parse(lastModified)
+          ifRangeOk = !Number.isNaN(ifRangeMs) && !Number.isNaN(lastModMs) && lastModMs <= ifRangeMs
+        }
+        if (ifRangeOk) {
+          return FileStreamHandler.handleRangeRequest(file, range, contentType, isHead, lastModified)
+        }
       }
 
       const headers = new Headers({
         'Content-Length': fileSize.toString(),
         'Accept-Ranges': enableRanges ? 'bytes' : 'none',
+        'Last-Modified': lastModified,
       })
 
       if (contentType) {
         headers.set('Content-Type', contentType)
       }
 
-      return new Response(file.stream(), {
+      return new Response(isHead ? null : file.stream(), {
         status: 200,
         headers,
       })
@@ -523,6 +546,8 @@ export class FileStreamHandler {
     file: BunFile,
     rangeHeader: string,
     contentType?: ContentType,
+    isHead = false,
+    lastModified?: string,
   ): Promise<Response> {
     const ranges = FileStreamHandler.parseRangeHeader(rangeHeader, file.size)
 
@@ -543,6 +568,9 @@ export class FileStreamHandler {
       'Content-Length': contentLength.toString(),
       'Accept-Ranges': 'bytes',
     })
+    if (lastModified) {
+      headers.set('Last-Modified', lastModified)
+    }
 
     if (contentType) {
       headers.set('Content-Type', contentType)
@@ -550,7 +578,7 @@ export class FileStreamHandler {
 
     const slice = file.slice(start, end + 1)
 
-    return new Response(slice.stream(), {
+    return new Response(isHead ? null : slice.stream(), {
       status: 206,
       headers,
     })
