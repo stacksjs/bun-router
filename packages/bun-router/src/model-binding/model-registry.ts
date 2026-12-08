@@ -91,13 +91,14 @@ export class ModelRegistry {
     }
 
     try {
-      // Check cache first — ALWAYS re-run config.validator on cache hits so
-      // per-request authorization/ownership checks can never be bypassed!
+      // Check cache first — cache stores the RAW pre-transform model so
+      // per-request authorization/ownership validators ALWAYS inspect full raw
+      // fields (even ones omitted by config.transformer), and then transform.
       if (config.cache?.enabled) {
-        const cached = this.getCachedModel<T>(modelName, params, config)
-        if (cached !== null) {
+        const cachedRaw = this.getCachedModel<T>(modelName, params, config)
+        if (cachedRaw !== null) {
           if (config.validator) {
-            const validationResult = await config.validator(cached, params, req)
+            const validationResult = await config.validator(cachedRaw, params, req)
             if (!validationResult.valid) {
               return {
                 model: null,
@@ -106,7 +107,10 @@ export class ModelRegistry {
               }
             }
           }
-          return { model: cached }
+          const finalCached = config.transformer
+            ? await config.transformer(cachedRaw, params, req)
+            : cachedRaw
+          return { model: finalCached }
         }
       }
 
@@ -119,6 +123,13 @@ export class ModelRegistry {
           error: `${modelName} not found`,
           status: 404,
         }
+      }
+
+      // Cache the raw model BEFORE validation/transformation so valid raw records
+      // can be reused across authorized requests without losing fields stripped
+      // by transformer (validator always re-runs on every hit).
+      if (config.cache?.enabled) {
+        this.cacheModel(modelName, params, model, config)
       }
 
       // Validate the model
@@ -137,11 +148,6 @@ export class ModelRegistry {
       let finalModel = model
       if (config.transformer) {
         finalModel = await config.transformer(model, params, req)
-      }
-
-      // Cache the result
-      if (config.cache?.enabled) {
-        this.cacheModel(modelName, params, finalModel, config)
       }
 
       return { model: finalModel }

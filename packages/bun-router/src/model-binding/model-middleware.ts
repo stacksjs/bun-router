@@ -162,11 +162,11 @@ export function bindModel(
 }
 
 /**
- * Route parameter model binding decorator
+ * Route parameter model binding decorator (supports both TC39 stage-3 and legacy experimental decorators).
  */
 export function withModelBinding<TPath extends string>(
   bindings: ModelBindingRef[],
-) {
+): any {
   // Hoist middleware creation once at decoration time instead of per request
   const middleware = createModelBindingMiddleware(bindings, {
     failOnError: true,
@@ -174,26 +174,39 @@ export function withModelBinding<TPath extends string>(
   })
 
   return function (
-    _target: any,
-    _propertyKey: string,
-    descriptor: PropertyDescriptor,
-  ): PropertyDescriptor {
-    const originalMethod = descriptor.value
+    targetOrMethod: any,
+    propertyKeyOrContext: any,
+    descriptor?: PropertyDescriptor,
+  ): any {
+    // TC39 stage-3 method decorator: (originalMethod, context)
+    if (typeof targetOrMethod === 'function' && descriptor === undefined) {
+      const originalMethod = targetOrMethod
+      return async function (
+        this: any,
+        req: EnhancedRequest & { params: ExtractRouteParams<TPath> },
+        ...args: any[]
+      ) {
+        return await middleware(req, () => Promise.resolve(originalMethod.call(this, req, ...args)))
+      }
+    }
+
+    // Legacy experimental method decorator: (target, propertyKey, descriptor)
+    if (!descriptor) {
+      descriptor = Object.getOwnPropertyDescriptor(targetOrMethod, propertyKeyOrContext)
+    }
+    const originalMethod = descriptor?.value
+    if (!descriptor || typeof originalMethod !== 'function') {
+      throw new TypeError('@withModelBinding can only decorate methods')
+    }
 
     descriptor.value = async function (
       req: EnhancedRequest & { params: ExtractRouteParams<TPath> },
       ...args: any[]
     ) {
-      const mockNext = () => Promise.resolve(new Response('OK'))
-      const response = await middleware(req, mockNext)
-
-      // If middleware returned an error response, return it
-      if (response.status >= 400) {
-        return response
-      }
-
-      // Otherwise, call the original method
-      return originalMethod.call(this, req, ...args)
+      // Delegate directly into middleware's `next` so custom 302 redirects,
+      // headers, and non-200 responses from either error handlers or the
+      // decorated method are preserved intact.
+      return await middleware(req, () => Promise.resolve(originalMethod.call(this, req, ...args)))
     }
 
     return descriptor
@@ -292,28 +305,106 @@ export const ModelBindingUtils = {
   },
 
   /**
-   * Create middleware that caches resolved models
+   * Create middleware that caches resolved models with a bounded TTL cache.
+   * Re-runs any validator configured on `modelRegistry` on every cache hit.
    */
   withCache(
     modelName: string,
     paramName: string,
-    _options: {
+    options: {
       ttl?: number
+      maxEntries?: number
       keyGenerator?: (params: Record<string, string>) => string
     } = {},
   ) {
+    const ttl = options.ttl ?? 60_000
+    const maxEntries = options.maxEntries ?? 500
+    const localCache = new Map<string, { model: any, expiresAt: number }>()
+
     return async (req: EnhancedRequest, next: () => Promise<Response>): Promise<Response> => {
       const paramValue = req.params?.[paramName]
       if (!paramValue) {
         return new Response('Missing required parameter', { status: 400 })
       }
 
-      const result = await modelRegistry.resolve(
-        modelName,
-        { [paramName]: paramValue, ...req.params },
-        req,
-      )
+      const params = { [paramName]: paramValue, ...req.params }
+      const cacheKey = options.keyGenerator
+        ? options.keyGenerator(params)
+        : `${modelName}:${paramName}=${encodeURIComponent(paramValue)}`
 
+      const now = Date.now()
+      const cached = localCache.get(cacheKey)
+      if (cached && now < cached.expiresAt) {
+        const config = modelRegistry.get(modelName)
+        if (config?.validator) {
+          const validationResult = await config.validator(cached.model, params, req)
+          if (!validationResult.valid) {
+            return modelRegistry.createErrorResponse(modelName, {
+              model: null,
+              error: validationResult.error || 'Model validation failed',
+              status: validationResult.status || 422,
+            }, params)
+          }
+        }
+        const finalModel = config?.transformer
+          ? await config.transformer(cached.model, params, req)
+          : cached.model
+        attachBoundModel(req, modelName, undefined, finalModel, true)
+        return next()
+      }
+      if (cached) {
+        localCache.delete(cacheKey)
+      }
+
+      // Resolve raw model when possible so cached entry retains fields for validator
+      const config = modelRegistry.get(modelName)
+      if (config) {
+        let rawModel: any
+        try {
+          rawModel = await config.resolver(params, req)
+        }
+        catch (error) {
+          return modelRegistry.createErrorResponse(modelName, {
+            model: null,
+            error: error instanceof Error ? error.message : 'Model resolution failed',
+            status: 500,
+          }, params)
+        }
+
+        if (rawModel === null || rawModel === undefined) {
+          return modelRegistry.createErrorResponse(modelName, {
+            model: null,
+            error: `${modelName} not found`,
+            status: 404,
+          }, params)
+        }
+
+        if (localCache.size >= maxEntries && !localCache.has(cacheKey)) {
+          const oldest = localCache.keys().next().value
+          if (oldest !== undefined)
+            localCache.delete(oldest)
+        }
+        localCache.set(cacheKey, { model: rawModel, expiresAt: now + ttl })
+
+        if (config.validator) {
+          const validationResult = await config.validator(rawModel, params, req)
+          if (!validationResult.valid) {
+            return modelRegistry.createErrorResponse(modelName, {
+              model: null,
+              error: validationResult.error || 'Model validation failed',
+              status: validationResult.status || 422,
+            }, params)
+          }
+        }
+
+        const finalModel = config.transformer
+          ? await config.transformer(rawModel, params, req)
+          : rawModel
+        attachBoundModel(req, modelName, undefined, finalModel, true)
+        return next()
+      }
+
+      const result = await modelRegistry.resolve(modelName, params, req)
       if (result.model === null) {
         return modelRegistry.createErrorResponse(modelName, result, req.params || {})
       }

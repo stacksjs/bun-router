@@ -132,35 +132,83 @@ export class BunQueryBuilderModel<T extends Model = Model> {
 }
 
 /**
- * Parse route parameter to extract model name and custom key
- * Examples: {user} -> {name: 'user', key: undefined}
- *          {post:slug} -> {name: 'post', key: 'slug'}
+ * Parse route parameter to extract model name, optional custom field key,
+ * regex constraint (if present), and optionality flag.
+ *
+ * Examples:
+ * - `{user}` -> `{ name: 'user', key: undefined, optional: false }`
+ * - `{user?}` -> `{ name: 'user', key: undefined, optional: true }`
+ * - `{post:slug}` -> `{ name: 'post', key: 'slug', optional: false }`
+ * - `{id:[0-9]+}` -> `{ name: 'id', key: undefined, constraint: '[0-9]+', optional: false }`
+ * - `{at:\d{2}:\d{2}?}` -> `{ name: 'at', key: undefined, constraint: '\\d{2}:\\d{2}', optional: true }`
  */
-/**
- * Parse multiple route parameters from path
- */
-export function parseRouteParameters(path: string): { name: string, key?: string }[] {
+export function parseRouteParameters(path: string): { name: string, key?: string, constraint?: string, optional?: boolean }[] {
   return extractModelParameters(path)
 }
 
-export function parseRouteParameter(param: string): { name: string, key?: string } {
-  const match = param.match(/^\{(\w+)(?::(\w+))?\}$/)
-  if (!match) {
+export function parseRouteParameter(param: string): { name: string, key?: string, constraint?: string, optional?: boolean } {
+  if (!param.startsWith('{') || !param.endsWith('}')) {
     throw new Error(`Invalid route parameter format: ${param}`)
   }
 
-  return {
-    name: match[1],
-    key: match[2],
+  let inner = param.slice(1, -1)
+  let optional = false
+  if (inner.endsWith('?')) {
+    optional = true
+    inner = inner.slice(0, -1)
   }
+
+  const colonIdx = inner.indexOf(':')
+  if (colonIdx === -1) {
+    if (!/^\w+$/.test(inner)) {
+      throw new Error(`Invalid route parameter format: ${param}`)
+    }
+    return optional ? { name: inner, key: undefined, optional: true } : { name: inner, key: undefined }
+  }
+
+  const name = inner.slice(0, colonIdx)
+  const spec = inner.slice(colonIdx + 1)
+  if (!/^\w+$/.test(name) || !spec) {
+    throw new Error(`Invalid route parameter format: ${param}`)
+  }
+
+  // A bare identifier after `:` (e.g. `{post:slug}`) is a model lookup key;
+  // anything with regex metacharacters (e.g. `{id:[0-9]+}`, `{at:\d{2}:\d{2}}`)
+  // is a route constraint rather than a DB column name.
+  if (/^[a-zA-Z_]\w*$/.test(spec)) {
+    return optional ? { name, key: spec, optional: true } : { name, key: spec }
+  }
+
+  return optional
+    ? { name, key: undefined, constraint: spec, optional: true }
+    : { name, key: undefined, constraint: spec }
 }
 
 /**
- * Extract model parameters from route path
+ * Extract model parameters from route path (balanced-brace safe for nested regex quantifiers).
  */
-export function extractModelParameters(path: string): { name: string, key?: string }[] {
-  const paramMatches = path.match(/\{[^}]+\}/g) || []
-  return paramMatches.map(parseRouteParameter)
+export function extractModelParameters(path: string): { name: string, key?: string, constraint?: string, optional?: boolean }[] {
+  const tokens: string[] = []
+  let depth = 0
+  let start = -1
+
+  for (let i = 0; i < path.length; i++) {
+    const ch = path[i]!
+    if (ch === '{') {
+      if (depth === 0)
+        start = i
+      depth++
+    }
+    else if (ch === '}') {
+      depth--
+      if (depth === 0 && start !== -1) {
+        tokens.push(path.slice(start, i + 1))
+        start = -1
+      }
+    }
+  }
+
+  return tokens.map(parseRouteParameter)
 }
 
 /**

@@ -4,9 +4,34 @@ import type {
   NextFunction,
 } from '../types'
 import type { Router } from './router'
-import {
-  modelRegistry,
-} from '../model-binding/model-registry'
+import { ModelRegistry } from '../model-binding/model-registry'
+
+const routerRegistries = new WeakMap<Router, ModelRegistry>()
+
+const HARD_RESERVED_REQUEST_PROPS = new Set([
+  'headers',
+  'url',
+  'method',
+  'params',
+  'query',
+  'cookies',
+  'models',
+  'modelErrors',
+  'session',
+  'body',
+  '__proto__',
+  'constructor',
+  'prototype',
+])
+
+function getRouterModelRegistry(router: Router): ModelRegistry {
+  let registry = routerRegistries.get(router)
+  if (!registry) {
+    registry = new ModelRegistry()
+    routerRegistries.set(router, registry)
+  }
+  return registry
+}
 
 /**
  * Model binding extension for Router class
@@ -14,11 +39,15 @@ import {
 export function registerModelBinding(RouterClass: typeof Router): void {
   Object.defineProperties(RouterClass.prototype, {
     /**
-     * Model binding registry for this router instance
+     * Per-router ModelRegistry (isolated per Router instance to prevent cross-router pollution).
      */
     modelRegistry: {
-      value: modelRegistry,
-      writable: true,
+      get(this: Router): ModelRegistry {
+        return getRouterModelRegistry(this)
+      },
+      set(this: Router, registry: ModelRegistry): void {
+        routerRegistries.set(this, registry)
+      },
       configurable: true,
     },
 
@@ -34,13 +63,9 @@ export function registerModelBinding(RouterClass: typeof Router): void {
         callback?: (model: T | null) => Response | null,
       ): Router {
         if (typeof modelClass === 'string') {
-          // Register string-based model class
           this.modelRegistry.register(key, {
             resolver: async (params: Record<string, string>) => {
-              // For string-based registration, we'll just pass through
-              // In a real Laravel app, this would resolve the model class
               console.warn(`Model class ${modelClass} not implemented`)
-              // Return a mock model for testing
               return { id: params[key], modelClass }
             },
             errorHandling: callback
@@ -51,7 +76,6 @@ export function registerModelBinding(RouterClass: typeof Router): void {
           })
         }
         else {
-          // Register function-based resolver
           this.modelRegistry.register(key, {
             resolver: async (params: Record<string, string>) => {
               const value = params[key]
@@ -84,16 +108,13 @@ export function registerModelBinding(RouterClass: typeof Router): void {
             return result || new Response('Not Found', { status: 404 })
           }
 
-          // Resolve all parameters that might be models
-          for (const [paramName, _paramValue] of Object.entries(req.params)) {
-            // Check if we have a registered model for this parameter
+          for (const [paramName] of Object.entries(req.params)) {
             if (this.modelRegistry.has(paramName)) {
               try {
                 const result = await this.modelRegistry.resolve(paramName, req.params, req)
 
                 if (result.model === null) {
                   if (result.status === 500) {
-                    // Handle resolver errors
                     return new Response(JSON.stringify({
                       error: 'Internal Server Error',
                       message: result.error || 'Model resolution failed',
@@ -102,17 +123,23 @@ export function registerModelBinding(RouterClass: typeof Router): void {
                       headers: { 'Content-Type': 'application/json' },
                     })
                   }
-                  else if (result.status === 404) {
-                    return this.modelRegistry.createErrorResponse(paramName, result, req.params)
-                  }
+                  // Respect ALL error statuses (401, 403, 404, 422, etc.) instead of falling through
+                  return this.modelRegistry.createErrorResponse(paramName, result, req.params)
                 }
                 else {
-                  // Attach the resolved model to the request
-                  ;(req as any)[paramName] = result.model
+                  if (!req.models) {
+                    req.models = {}
+                  }
+                  req.models[paramName] = result.model
+
+                  // Never overwrite reserved Request properties or an already-authenticated req.user
+                  const isProtectedAuthUser = paramName === 'user' && (req as any).user !== undefined
+                  if (!HARD_RESERVED_REQUEST_PROPS.has(paramName) && !isProtectedAuthUser) {
+                    ;(req as any)[paramName] = result.model
+                  }
                 }
               }
               catch (error) {
-                // Handle unexpected errors in model resolution
                 return new Response(JSON.stringify({
                   error: 'Internal Server Error',
                   message: error instanceof Error ? error.message : 'Model resolution failed',
@@ -147,7 +174,6 @@ export function registerModelBinding(RouterClass: typeof Router): void {
           }
           catch (error) {
             console.error(error)
-            // If it's a model not found error, use the custom callback
             return callback(req)
           }
         }
@@ -158,7 +184,7 @@ export function registerModelBinding(RouterClass: typeof Router): void {
 
     /**
      * Laravel-style scoped bindings
-     * Scope a model binding to its parent
+     * Verifies that resolved child models belong to their resolved parent model.
      */
     scopedBindings: {
       value(this: Router, bindings: Record<string, string>): MiddlewareHandler {
@@ -168,11 +194,38 @@ export function registerModelBinding(RouterClass: typeof Router): void {
             return result || new Response('Not Found', { status: 404 })
           }
 
-          // Apply scoped bindings
           for (const [childParam, parentParam] of Object.entries(bindings)) {
-            if (req.params[childParam] && req.params[parentParam]) {
-              // This would validate that the child belongs to the parent
-              // For now, we just pass through
+            if (!req.params[childParam] || !req.params[parentParam]) {
+              continue
+            }
+
+            const child = req.models?.[childParam] ?? (req as any)[childParam]
+            const parent = req.models?.[parentParam] ?? (req as any)[parentParam]
+
+            if (!child || !parent || typeof child !== 'object' || typeof parent !== 'object') {
+              continue
+            }
+
+            const parentId = parent.id
+            if (parentId === undefined || parentId === null) {
+              continue
+            }
+
+            const camelFk = `${parentParam}Id`
+            const snakeFk = `${parentParam}_id`
+            const hasCamel = Object.hasOwn(child, camelFk)
+            const hasSnake = Object.hasOwn(child, snakeFk)
+            if (hasCamel || hasSnake) {
+              const childFk = hasCamel ? child[camelFk] : child[snakeFk]
+              if (childFk === undefined || childFk === null || String(childFk) !== String(parentId)) {
+                return new Response(JSON.stringify({
+                  error: 'Not Found',
+                  message: `${childParam} does not belong to ${parentParam}`,
+                }), {
+                  status: 404,
+                  headers: { 'Content-Type': 'application/json' },
+                })
+              }
             }
           }
 
