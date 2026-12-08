@@ -164,9 +164,9 @@ export class CircularDependencyException extends RouterException {
       }
     }
 
-    // Show the cycle
+    // Show the cycle target (last element in chain, not always chain[0] when A -> B -> C -> B)
     lines.push('  │')
-    lines.push(`  └── cycles back to: ${chain[0]}`)
+    lines.push(`  └── cycles back to: ${chain[chain.length - 1] ?? chain[0]}`)
 
     return lines.join('\n')
   }
@@ -446,18 +446,27 @@ Example model binding:
   }
 }
 
+const MAX_LEVENSHTEIN_LENGTH = 256
+
 /**
- * Utility to find similar routes using Levenshtein distance
+ * Utility to find similar routes using O(min(m,n))-memory Levenshtein distance.
+ * Returns empty in production unless explicitly requested so attackers cannot enumerate routes.
  */
 export function findSimilarRoutes(
   requestedPath: string,
   availableRoutes: Array<{ method: string, path: string }>,
   maxResults: number = 5,
+  allowInProduction: boolean = false,
 ): SimilarRoute[] {
+  if (!allowInProduction && Bun.env.NODE_ENV === 'production') {
+    return []
+  }
+
+  const boundedPath = requestedPath.slice(0, MAX_LEVENSHTEIN_LENGTH)
   const results: SimilarRoute[] = []
 
   for (const route of availableRoutes) {
-    const similarity = calculateSimilarity(requestedPath, route.path)
+    const similarity = calculateSimilarity(boundedPath, route.path.slice(0, MAX_LEVENSHTEIN_LENGTH))
     if (similarity > 0.3) { // Only include routes with >30% similarity
       results.push({
         method: route.method,
@@ -473,42 +482,47 @@ export function findSimilarRoutes(
 }
 
 /**
- * Calculate string similarity using Levenshtein distance
+ * Calculate string similarity using O(min(m,n)) two-row Levenshtein distance
  */
 function calculateSimilarity(str1: string, str2: string): number {
-  const len1 = str1.length
-  const len2 = str2.length
+  let a = str1
+  let b = str2
+  if (a.length < b.length) {
+    const tmp = a
+    a = b
+    b = tmp
+  }
 
-  if (len1 === 0)
-    return len2 === 0 ? 1 : 0
-  if (len2 === 0)
+  const lenA = a.length
+  const lenB = b.length
+  if (lenA === 0)
+    return 1
+  if (lenB === 0)
     return 0
 
-  const matrix: number[][] = []
-
-  for (let i = 0; i <= len1; i++) {
-    matrix[i] = [i]
+  let prev = new Uint16Array(lenB + 1)
+  let curr = new Uint16Array(lenB + 1)
+  for (let j = 0; j <= lenB; j++) {
+    prev[j] = j
   }
 
-  for (let j = 0; j <= len2; j++) {
-    matrix[0][j] = j
-  }
-
-  for (let i = 1; i <= len1; i++) {
-    for (let j = 1; j <= len2; j++) {
-      const cost = str1[i - 1] === str2[j - 1] ? 0 : 1
-      matrix[i][j] = Math.min(
-        matrix[i - 1][j] + 1,
-        matrix[i][j - 1] + 1,
-        matrix[i - 1][j - 1] + cost,
-      )
+  for (let i = 1; i <= lenA; i++) {
+    curr[0] = i
+    const charA = a.charCodeAt(i - 1)
+    for (let j = 1; j <= lenB; j++) {
+      const cost = charA === b.charCodeAt(j - 1) ? 0 : 1
+      const del = prev[j]! + 1
+      const ins = curr[j - 1]! + 1
+      const sub = prev[j - 1]! + cost
+      curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub)
     }
+    const swap = prev
+    prev = curr
+    curr = swap
   }
 
-  const distance = matrix[len1][len2]
-  const maxLen = Math.max(len1, len2)
-
-  return 1 - distance / maxLen
+  const distance = prev[lenB]!
+  return 1 - distance / lenA
 }
 
 /**
@@ -592,9 +606,9 @@ function routesConflict(path1: string, path2: string): boolean {
     if (seg1 === '*' || seg2 === '*')
       return true
 
-    // Both static segments
-    const isDynamic1 = seg1.startsWith('{') && seg1.endsWith('}')
-    const isDynamic2 = seg2.startsWith('{') && seg2.endsWith('}')
+    // Both static segments — support both `{param}` and `:param` dynamic syntax
+    const isDynamic1 = (seg1.startsWith('{') && seg1.endsWith('}')) || seg1.startsWith(':')
+    const isDynamic2 = (seg2.startsWith('{') && seg2.endsWith('}')) || seg2.startsWith(':')
 
     if (!isDynamic1 && !isDynamic2) {
       if (seg1 !== seg2)

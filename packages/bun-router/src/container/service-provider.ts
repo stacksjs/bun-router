@@ -169,6 +169,7 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
   private deferredProviders = new Map<string, DeferredServiceProvider>()
   private loadedProviders = new Set<string>()
   private bootedProviders = new Set<string>()
+  private pendingConditionalRegistrations: Promise<void>[] = []
   private container: Container
 
   constructor(container: Container) {
@@ -183,11 +184,13 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
     if (this.isConditionalProvider(provider)) {
       const shouldLoad = provider.shouldLoad(this.container)
       if (shouldLoad instanceof Promise) {
-        shouldLoad.then((load) => {
+        const pending = shouldLoad.then((load) => {
           if (load) {
             this.doRegister(provider)
           }
         })
+        this.pendingConditionalRegistrations.push(pending)
+        return this
       }
       else if (!shouldLoad) {
         return this
@@ -199,25 +202,55 @@ export class DefaultServiceProviderManager implements ServiceProviderManager {
   }
 
   /**
-   * Boot all registered providers
+   * Boot all registered providers in topological dependency order (with priority tie-breaking)
    */
   async boot(): Promise<void> {
-    // Sort providers by priority (higher priority first)
-    const providers = Array.from(this.providers.values())
+    if (this.pendingConditionalRegistrations.length > 0) {
+      const pending = this.pendingConditionalRegistrations.splice(0)
+      await Promise.all(pending)
+    }
+
+    const allProviders = Array.from(this.providers.values())
       .sort((a, b) => (b.priority || 0) - (a.priority || 0))
 
-    // Check dependencies
-    this.validateDependencies(providers)
+    // Validate dependencies
+    this.validateDependencies(allProviders)
+
+    // Topological sort respecting `dependencies` before priority
+    const byName = new Map(allProviders.map(p => [p.name, p]))
+    const visited = new Set<string>()
+    const visiting = new Set<string>()
+    const ordered: ServiceProvider[] = []
+
+    const visit = (p: ServiceProvider): void => {
+      if (visited.has(p.name))
+        return
+      if (visiting.has(p.name))
+        throw new Error(`Circular dependency detected in service provider "${p.name}"`)
+      visiting.add(p.name)
+      for (const depName of p.dependencies ?? []) {
+        const dep = byName.get(depName)
+        if (dep)
+          visit(dep)
+      }
+      visiting.delete(p.name)
+      visited.add(p.name)
+      ordered.push(p)
+    }
+
+    for (const p of allProviders) {
+      visit(p)
+    }
 
     // Register all providers first
-    for (const provider of providers) {
+    for (const provider of ordered) {
       if (!this.loadedProviders.has(provider.name)) {
         await this.loadProvider(provider)
       }
     }
 
     // Boot all providers
-    for (const provider of providers) {
+    for (const provider of ordered) {
       if (!this.bootedProviders.has(provider.name)) {
         await this.bootProvider(provider)
       }
@@ -372,9 +405,9 @@ export class ConfigServiceProvider extends BaseServiceProvider {
     container.singleton('config', ConfigService)
 
     // Register environment-specific configs
-    this.forEnvironment(container, 'development').bind('config.debug').toValue(true)
-    this.forEnvironment(container, 'production').bind('config.debug').toValue(false)
-    this.forEnvironment(container, 'test').bind('config.debug').toValue(false)
+    this.forEnvironment(container, 'development').bind('config.debug').toValue(true).build()
+    this.forEnvironment(container, 'production').bind('config.debug').toValue(false).build()
+    this.forEnvironment(container, 'test').bind('config.debug').toValue(false).build()
   }
 }
 
@@ -395,6 +428,7 @@ export class LoggingServiceProvider extends BaseServiceProvider {
     this.forEnvironment(container, 'development')
       .bind('logger')
       .toFactory(() => new ConsoleLogger())
+      .build()
 
     // Register file logger for production
     this.forEnvironment(container, 'production')
@@ -402,6 +436,7 @@ export class LoggingServiceProvider extends BaseServiceProvider {
       .toFactory((config: ConfigService) =>
         new FileLogger(config.get('logging.file', './app.log')),
       )
+      .build()
   }
 }
 
@@ -449,12 +484,14 @@ export class CacheServiceProvider extends BaseServiceProvider {
     this.forEnvironment(container, 'development')
       .bind('cache.store')
       .toFactory(() => new MemoryCache())
+      .build()
 
     this.forEnvironment(container, 'production')
       .bind('cache.store')
       .toFactory((config: ConfigService) =>
         new RedisCache(config.get('cache.redis')),
       )
+      .build()
   }
 }
 

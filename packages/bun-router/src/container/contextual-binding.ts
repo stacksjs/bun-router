@@ -285,6 +285,7 @@ export class DefaultContextualBindingBuilder<T> implements ContextualBindingBuil
  */
 export class ContextualContainer extends Container {
   private contextualBindings = new Map<Token, ContextualBinding[]>()
+  private contextualSingletons = new WeakMap<ContextualBinding, unknown>()
   private environmentManager: EnvironmentManager
 
   constructor(options?: any) {
@@ -343,7 +344,7 @@ export class ContextualContainer extends Container {
   }
 
   /**
-   * Override resolve to handle contextual bindings
+   * Override resolve to seed current environment
    */
   resolve<T>(token: Token, context?: Partial<ResolutionContext>): T {
     const resolutionContext: ResolutionContext = {
@@ -356,14 +357,19 @@ export class ContextualContainer extends Container {
       parent: context?.parent,
     }
 
-    // Try contextual bindings first
-    const contextualBinding = this.findContextualBinding(token, resolutionContext)
+    return this.resolveInternal<T>(token, resolutionContext)
+  }
+
+  /**
+   * Override resolveInternal so both top-level and transitive dependencies check contextual bindings
+   */
+  protected override resolveInternal<T>(token: Token, context: ResolutionContext): T {
+    const contextualBinding = this.findContextualBinding(token, context)
     if (contextualBinding) {
-      return this.createInstanceFromContextualBinding<T>(contextualBinding, resolutionContext)
+      return this.createInstanceFromContextualBinding<T>(contextualBinding, context)
     }
 
-    // Fall back to regular resolution
-    return super.resolve<T>(token, resolutionContext)
+    return super.resolveInternal<T>(token, context)
   }
 
   /**
@@ -408,8 +414,20 @@ export class ContextualContainer extends Container {
     binding: ContextualBinding<T>,
     context: ResolutionContext,
   ): T {
+    // Scope contextual singletons per ContextualBinding so distinct env bindings never collide in this.instances
+    if (binding.metadata.scope === 'singleton' && this.contextualSingletons.has(binding)) {
+      return this.contextualSingletons.get(binding) as T
+    }
+
     try {
-      return this.createInstance<T>(binding, context)
+      const transientBinding: Binding<T> = binding.metadata.scope === 'singleton'
+        ? { ...binding, metadata: { ...binding.metadata, scope: 'transient' } }
+        : binding
+      const instance = this.createInstance<T>(transientBinding, context)
+      if (binding.metadata.scope === 'singleton') {
+        this.contextualSingletons.set(binding, instance)
+      }
+      return instance
     }
     catch (error) {
       if (binding.fallback) {

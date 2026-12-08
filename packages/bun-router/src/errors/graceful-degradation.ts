@@ -6,6 +6,7 @@
 
 import type { EnhancedRequest } from '../types'
 import type { ErrorContext, RouterException } from './exceptions'
+import { LRUCache } from '../cache/lru-cache'
 
 export interface DegradationConfig {
   enabled: boolean
@@ -129,17 +130,16 @@ export class ServiceHealthMonitor {
     const startTime = Date.now()
     let isHealthy = false
 
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
     try {
       const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), config.timeout)
+      timeoutId = setTimeout(() => controller.abort(), config.timeout)
 
       const response = await fetch(config.endpoint, {
         signal: controller.signal,
         headers: config.headers,
         method: 'GET',
       })
-
-      clearTimeout(timeoutId)
 
       // Check status code
       isHealthy = config.expectedStatus.includes(response.status)
@@ -154,10 +154,17 @@ export class ServiceHealthMonitor {
           isHealthy = config.expectedBody.test(body)
         }
       }
+      else {
+        await response.body?.cancel().catch(() => {})
+      }
     }
     catch (error) {
       console.error(error)
       isHealthy = false
+    }
+    finally {
+      if (timeoutId)
+        clearTimeout(timeoutId)
     }
 
     const responseTime = Date.now() - startTime
@@ -234,7 +241,7 @@ export class ServiceHealthMonitor {
 export class GracefulDegradationManager {
   private config: DegradationConfig
   private healthMonitor: ServiceHealthMonitor
-  private cache = new Map<string, { data: any, expires: Date }>()
+  private cache = new LRUCache<{ data: any, expires: Date }>({ maxSize: 1000 })
   private metrics = new Map<string, { requests: number, errors: number, totalTime: number }>()
 
   constructor(config: DegradationConfig) {
@@ -276,8 +283,9 @@ export class GracefulDegradationManager {
     context: DegradationContext,
     originalHandler: () => Promise<Response>,
   ): Promise<Response> {
-    // Try with retries and backoff
-    if (context.attemptCount <= strategy.retries) {
+    // Try with retries and backoff (skip if retries <= 0 since originalHandler already failed once)
+    if (strategy.retries > 0 && context.attemptCount <= strategy.retries) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       try {
         // Apply backoff delay
         if (context.attemptCount > 1) {
@@ -287,7 +295,7 @@ export class GracefulDegradationManager {
 
         // Retry original handler with timeout
         const timeoutPromise = new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error('Timeout')), strategy.timeout)
+          timeoutId = setTimeout(() => reject(new Error('Timeout')), strategy.timeout)
         })
 
         const result = await Promise.race([originalHandler(), timeoutPromise])
@@ -303,6 +311,10 @@ export class GracefulDegradationManager {
           return this.executeFallbackStrategy(strategy, context, originalHandler)
         }
         // Fall through to fallback strategies
+      }
+      finally {
+        if (timeoutId)
+          clearTimeout(timeoutId)
       }
     }
 
@@ -420,12 +432,17 @@ export class GracefulDegradationManager {
     try {
       const response = await strategy.fallbackHandler(context.error, context.error.context)
 
-      // Add degradation headers
-      response.headers.set('X-Degraded', 'true')
-      response.headers.set('X-Fallback-Type', 'custom')
-      response.headers.set('X-Service-Status', this.healthMonitor.getServiceHealth(context.serviceName)?.status || 'unknown')
+      // Clone headers so immutable responses (e.g. Response.redirect) never throw on .set()
+      const headers = new Headers(response.headers)
+      headers.set('X-Degraded', 'true')
+      headers.set('X-Fallback-Type', 'custom')
+      headers.set('X-Service-Status', this.healthMonitor.getServiceHealth(context.serviceName)?.status || 'unknown')
 
-      return response
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      })
     }
     catch (fallbackError) {
       console.error(fallbackError)
@@ -436,14 +453,14 @@ export class GracefulDegradationManager {
   /**
    * Cache successful responses for fallback use
    */
-  cacheResponse(serviceName: string, key: string, data: any, ttl: number): void {
+  cacheResponse(serviceName: string, key: string, data: any, ttl: number, request?: EnhancedRequest): void {
     const strategy = this.config.fallbackStrategies[serviceName]
     if (strategy?.type === 'cache' && strategy.cacheConfig) {
-      const cacheKey = this.generateCacheKey(key, { serviceName } as DegradationContext)
+      const cacheKey = this.generateCacheKey(key, { serviceName, request: request ?? ({} as EnhancedRequest) } as DegradationContext)
       this.cache.set(cacheKey, {
         data,
         expires: new Date(Date.now() + ttl * 1000),
-      })
+      }, ttl * 1000)
     }
   }
 

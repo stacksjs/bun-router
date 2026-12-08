@@ -87,9 +87,21 @@ export class CircuitBreaker {
       consecutiveSuccesses: 0,
     }
 
-    // Clean up old requests periodically (unref'd so the timer never
-    // keeps the process alive)
-    setInterval(() => this.cleanupOldRequests(), this.config.monitoringPeriod / 4).unref?.()
+    // Clean up old requests periodically (unref'd and stored for cleanup in destroy())
+    this.cleanupTimer = setInterval(() => this.cleanupOldRequests(), this.config.monitoringPeriod / 4)
+    this.cleanupTimer.unref?.()
+  }
+
+  private cleanupTimer?: ReturnType<typeof setInterval>
+
+  /**
+   * Release timers held by this circuit breaker
+   */
+  destroy(): void {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer)
+      this.cleanupTimer = undefined
+    }
   }
 
   /**
@@ -155,15 +167,22 @@ export class CircuitBreaker {
         this.halfOpenCallCount++
       }
 
-      // Execute with timeout
+      // Execute with timeout (always cleared in finally so timers never leak)
       const timeout = call.timeout || this.config.timeout
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => {
+        timeoutId = setTimeout(() => {
           reject(new TimeoutException(`Circuit breaker timeout for ${this.config.name}`, timeout, call.context))
         }, timeout)
       })
 
-      result = await Promise.race([call.execute(), timeoutPromise])
+      try {
+        result = await Promise.race([call.execute(), timeoutPromise])
+      }
+      finally {
+        if (timeoutId)
+          clearTimeout(timeoutId)
+      }
 
       // Success
       this.onSuccess(Date.now() - startTime)
@@ -288,14 +307,14 @@ export class CircuitBreaker {
       responseTime,
     })
 
-    // Check if we should trip the circuit breaker
-    if (this.shouldTrip(error)) {
-      if (this.state === 'CLOSED') {
+    // In HALF_OPEN state, ANY probe failure immediately re-opens the circuit
+    if (this.state === 'HALF_OPEN') {
+      if (!this.config.shouldTripOnError || this.config.shouldTripOnError(error)) {
         this.transitionToOpen()
       }
-      else if (this.state === 'HALF_OPEN') {
-        this.transitionToOpen()
-      }
+    }
+    else if (this.state === 'CLOSED' && this.shouldTrip(error)) {
+      this.transitionToOpen()
     }
 
     if (this.config.onFailure) {
@@ -332,6 +351,8 @@ export class CircuitBreaker {
     this.state = 'CLOSED'
     this.nextAttemptTime = undefined
     this.halfOpenCallCount = 0
+    this.metrics.consecutiveFailures = 0
+    this.metrics.consecutiveSuccesses = 0
     this.metrics.state = this.state
 
     if (this.config.onStateChange) {
@@ -343,6 +364,7 @@ export class CircuitBreaker {
     this.state = 'OPEN'
     this.nextAttemptTime = new Date(Date.now() + this.config.recoveryTimeout)
     this.halfOpenCallCount = 0
+    this.metrics.consecutiveSuccesses = 0
     this.metrics.state = this.state
     this.metrics.nextAttemptTime = this.nextAttemptTime
 
@@ -354,6 +376,8 @@ export class CircuitBreaker {
   private transitionToHalfOpen(): void {
     this.state = 'HALF_OPEN'
     this.halfOpenCallCount = 0
+    this.metrics.consecutiveFailures = 0
+    this.metrics.consecutiveSuccesses = 0
     this.metrics.state = this.state
 
     if (this.config.onStateChange) {

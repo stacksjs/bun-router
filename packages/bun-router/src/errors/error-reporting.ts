@@ -4,6 +4,7 @@
  * Integration with external error reporting services (Sentry, Bugsnag, etc.)
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { ErrorContext, RouterException } from './exceptions'
 
 export interface ErrorReportingConfig {
@@ -80,7 +81,7 @@ export class SentryReporter implements ErrorReporter {
         dsn: this.config.dsn,
         environment: this.config.environment || 'production',
         release: this.config.release,
-        sampleRate: this.config.sampleRate || 1.0,
+        sampleRate: this.config.sampleRate ?? 1.0,
         beforeSend: (event: any, hint: any) => {
           const error = hint.originalException as RouterException
           if (error && this.config.beforeSend) {
@@ -509,16 +510,38 @@ export class CustomReporter implements ErrorReporter {
   }
 }
 
+interface RequestReportingScope {
+  breadcrumbs: Array<{ message: string, timestamp: Date, data?: any }>
+  user?: Record<string, any>
+  tags: Record<string, string>
+  extras: Record<string, any>
+  contexts: Record<string, Record<string, any>>
+}
+
 /**
- * Error reporting manager
+ * Error reporting manager (uses AsyncLocalStorage when run inside `runWithScope()` so
+ * concurrent requests never cross-contaminate user identity, tags, or breadcrumbs).
  */
 export class ErrorReportingManager {
   private reporters: ErrorReporter[] = []
   private breadcrumbs: Array<{ message: string, timestamp: Date, data?: any }> = []
   private maxBreadcrumbs = 50
+  private scopeStorage = new AsyncLocalStorage<RequestReportingScope>()
 
   constructor(configs: ErrorReportingConfig[]) {
     this.initializeReporters(configs)
+  }
+
+  /**
+   * Execute `fn` inside an isolated per-request error-reporting scope
+   */
+  runWithScope<T>(fn: () => T): T {
+    return this.scopeStorage.run({
+      breadcrumbs: [],
+      tags: {},
+      extras: {},
+      contexts: {},
+    }, fn)
   }
 
   private initializeReporters(configs: ErrorReportingConfig[]): void {
@@ -546,6 +569,7 @@ export class ErrorReportingManager {
 
   async report(error: RouterException, context?: ErrorContext): Promise<string[]> {
     const reportIds: string[] = []
+    const scope = this.scopeStorage.getStore()
 
     // Add breadcrumb for this error
     this.addBreadcrumb(`Error occurred: ${error.message}`, 'error', {
@@ -553,10 +577,23 @@ export class ErrorReportingManager {
       severity: error.severity,
     })
 
+    const mergedContext: ErrorContext | undefined = scope
+      ? {
+          ...context,
+          metadata: {
+            ...context?.metadata,
+            ...(scope.user ? { user: scope.user } : {}),
+            ...(Object.keys(scope.tags).length > 0 ? { tags: scope.tags } : {}),
+            ...(Object.keys(scope.extras).length > 0 ? { extras: scope.extras } : {}),
+            breadcrumbs: [...scope.breadcrumbs],
+          },
+        }
+      : context
+
     // Report to all configured reporters
     const promises = this.reporters.map(async (reporter) => {
       try {
-        const reportId = await reporter.report(error, context)
+        const reportId = await reporter.report(error, mergedContext)
         if (reportId) {
           reportIds.push(reportId)
         }
@@ -571,14 +608,22 @@ export class ErrorReportingManager {
   }
 
   addBreadcrumb(message: string, category = 'default', data?: any): void {
-    // Add to internal breadcrumbs
-    this.breadcrumbs.push({
+    const entry = {
       message,
       timestamp: new Date(),
       data: { category, ...data },
-    })
+    }
+    const scope = this.scopeStorage.getStore()
+    if (scope) {
+      scope.breadcrumbs.push(entry)
+      if (scope.breadcrumbs.length > this.maxBreadcrumbs) {
+        scope.breadcrumbs = scope.breadcrumbs.slice(-this.maxBreadcrumbs)
+      }
+      return
+    }
 
-    // Keep only recent breadcrumbs
+    // Add to internal breadcrumbs when outside a request scope
+    this.breadcrumbs.push(entry)
     if (this.breadcrumbs.length > this.maxBreadcrumbs) {
       this.breadcrumbs = this.breadcrumbs.slice(-this.maxBreadcrumbs)
     }
@@ -590,18 +635,38 @@ export class ErrorReportingManager {
   }
 
   setUser(user: Record<string, any>): void {
+    const scope = this.scopeStorage.getStore()
+    if (scope) {
+      scope.user = user
+      return
+    }
     this.reporters.forEach(reporter => reporter.setUser(user))
   }
 
   setTag(key: string, value: string): void {
+    const scope = this.scopeStorage.getStore()
+    if (scope) {
+      scope.tags[key] = value
+      return
+    }
     this.reporters.forEach(reporter => reporter.setTag(key, value))
   }
 
   setExtra(key: string, value: any): void {
+    const scope = this.scopeStorage.getStore()
+    if (scope) {
+      scope.extras[key] = value
+      return
+    }
     this.reporters.forEach(reporter => reporter.setExtra(key, value))
   }
 
   setContext(key: string, context: Record<string, any>): void {
+    const scope = this.scopeStorage.getStore()
+    if (scope) {
+      scope.contexts[key] = context
+      return
+    }
     this.reporters.forEach(reporter => reporter.setContext(key, context))
   }
 
@@ -612,7 +677,8 @@ export class ErrorReportingManager {
   }
 
   getBreadcrumbs(): Array<{ message: string, timestamp: Date, data?: any }> {
-    return [...this.breadcrumbs]
+    const scope = this.scopeStorage.getStore()
+    return scope ? [...scope.breadcrumbs] : [...this.breadcrumbs]
   }
 }
 

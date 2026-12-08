@@ -44,6 +44,7 @@ export interface Binding<T = any> {
 
 export interface ResolutionContext {
   container: Container
+  scopeContainer?: Container
   token: Token
   parent?: ResolutionContext
   environment?: string
@@ -94,6 +95,7 @@ export class Container {
   private interceptors = new Map<Token, ((..._args: any[]) => any)[]>()
   private parent?: Container
   private children = new Set<Container>()
+  private scopeId?: string
   private options: Required<ContainerOptions>
 
   constructor(options: ContainerOptions = {}) {
@@ -118,13 +120,14 @@ export class Container {
    * Register a binding
    */
   register<T>(binding: Binding<T>): this {
-    // Re-registering a token replaces its tag index entries
+    // Re-registering a token replaces its tag index entries and evicts any stale singleton
     const existing = this.bindings.get(binding.token)
     if (existing?.metadata?.tags) {
       for (const tag of existing.metadata.tags) {
         this.tagIndex.get(tag)?.delete(binding.token)
       }
     }
+    this.instances.delete(binding.token)
 
     this.bindings.set(binding.token, binding)
 
@@ -184,9 +187,10 @@ export class Container {
   resolve<T>(token: Token, context?: Partial<ResolutionContext>): T {
     const resolutionContext: ResolutionContext = {
       container: this,
+      scopeContainer: context?.scopeContainer ?? (this.scopeId ? this : undefined),
       token,
       environment: context?.environment || 'development',
-      requestId: context?.requestId || this.generateRequestId(),
+      requestId: context?.requestId ?? this.scopeId ?? this.generateRequestId(),
       depth: context?.depth || 0,
       resolving: context?.resolving || new Set(),
       parent: context?.parent,
@@ -306,8 +310,31 @@ export class Container {
    */
   createScope(scopeId: string): Container {
     const scope = this.createChild()
+    scope.scopeId = scopeId
     scope.scopedInstances.set(scopeId, new Map())
     return scope
+  }
+
+  /**
+   * Dispose a specific scope (or this container's own scope)
+   */
+  disposeScope(scopeId?: string): void {
+    const id = scopeId ?? this.scopeId
+    if (id) {
+      this.scopedInstances.delete(id)
+    }
+  }
+
+  /**
+   * Dispose this container and detach from parent
+   */
+  dispose(): void {
+    for (const child of Array.from(this.children)) {
+      child.dispose()
+    }
+    this.children.clear()
+    this.parent?.children.delete(this)
+    this.clear()
   }
 
   /**
@@ -329,23 +356,24 @@ export class Container {
   }
 
   /**
-   * Add interceptor
+   * Add interceptor (unified key with `addInterceptor` via `tokenToString`)
    */
   intercept<T>(
     token: string | symbol | ((..._args: any[]) => any),
     interceptor: (instance: T, context: ResolutionContext) => T,
   ): this {
-    if (!this.interceptors.has(token)) {
-      this.interceptors.set(token, [])
+    const key = this.tokenToString(token)
+    if (!this.interceptors.has(key)) {
+      this.interceptors.set(key, [])
     }
-    this.interceptors.get(token)!.push(interceptor)
+    this.interceptors.get(key)!.push(interceptor)
     return this
   }
 
   /**
    * Internal resolution logic
    */
-  private resolveInternal<T>(token: Token, context: ResolutionContext): T {
+  protected resolveInternal<T>(token: Token, context: ResolutionContext): T {
     // Check for circular dependencies
     if (context.resolving.has(token)) {
       // Build the dependency chain for better error message
@@ -380,15 +408,20 @@ export class Container {
         return this.createInstance<T>(binding, context)
       }
 
-      // Try parent container
+      // Try parent container — propagate resolving/depth/environment/requestId/parent/scopeContainer
       if (this.parent) {
-        // Create a fresh context for parent resolution to avoid false circular dependency detection
         const parentContext: ResolutionContext = {
-          resolving: new Set(),
-          depth: 0,
           container: this.parent,
+          scopeContainer: context.scopeContainer ?? (this.scopeId ? this : undefined),
           token,
+          environment: context.environment,
+          requestId: context.requestId ?? this.scopeId,
+          depth: context.depth,
+          resolving: new Set(context.resolving),
+          parent: context.parent,
         }
+        // Remove current token from parent's resolving copy because we haven't resolved it yet
+        parentContext.resolving.delete(token)
         return this.parent.resolveInternal<T>(token, parentContext)
       }
 
@@ -420,23 +453,27 @@ export class Container {
    */
   protected createInstance<T>(binding: Binding<T>, context: ResolutionContext): T {
     let instance: T
+    const scope = binding.metadata.scope
 
     // Check for existing singleton
-    if (binding.metadata.scope === 'singleton' && this.instances.has(binding.token)) {
+    if (scope === 'singleton' && this.instances.has(binding.token)) {
       instance = this.instances.get(binding.token)
     }
-    // Check for scoped instance
-    else if (binding.metadata.scope === 'scoped' && context.requestId) {
-      const scopedMap = this.scopedInstances.get(context.requestId)
+    // Check for scoped or request-scoped instance
+    else if ((scope === 'scoped' || scope === 'request') && (this.scopeId || context.requestId)) {
+      const scopeOwner = context.scopeContainer ?? this
+      const effectiveScopeId = scopeOwner.scopeId || context.requestId!
+      let scopedMap = scopeOwner.scopedInstances.get(effectiveScopeId)
       if (scopedMap?.has(binding.token)) {
         instance = scopedMap.get(binding.token)
       }
       else {
         instance = this.createNewInstance<T>(binding, context)
         if (!scopedMap) {
-          this.scopedInstances.set(context.requestId, new Map())
+          scopedMap = new Map()
+          scopeOwner.scopedInstances.set(effectiveScopeId, scopedMap)
         }
-        this.scopedInstances.get(context.requestId)!.set(binding.token, instance)
+        scopedMap.set(binding.token, instance)
       }
     }
     // Create new instance
@@ -444,7 +481,7 @@ export class Container {
       instance = this.createNewInstance<T>(binding, context)
 
       // Store singleton
-      if (binding.metadata.scope === 'singleton') {
+      if (scope === 'singleton') {
         this.instances.set(binding.token, instance)
       }
     }
@@ -454,7 +491,7 @@ export class Container {
     if (this.interceptors.has(tokenKey)) {
       const interceptors = this.interceptors.get(tokenKey)!
       for (const interceptor of interceptors) {
-        instance = interceptor(instance)
+        instance = (interceptor as (inst: T, ctx: ResolutionContext) => T)(instance, context)
       }
     }
 
@@ -492,8 +529,59 @@ export class Container {
     constructor: new (...args: any[]) => T,
     context: ResolutionContext,
   ): T {
+    const injectMeta = (Reflect.getMetadata?.(INJECT_METADATA_KEY, constructor) as InjectMetadata[] | undefined)
+      ?? ((constructor as any)[INJECT_METADATA_KEY] as InjectMetadata[] | undefined)
+    const optionalMeta = (Reflect.getMetadata?.(OPTIONAL_METADATA_KEY, constructor) as boolean[] | undefined)
+      ?? ((constructor as any)[OPTIONAL_METADATA_KEY] as boolean[] | undefined)
+    const taggedMeta = (Reflect.getMetadata?.(TAGGED_METADATA_KEY, constructor) as string[] | undefined)
+      ?? ((constructor as any)[TAGGED_METADATA_KEY] as string[] | undefined)
+
     const dependencies = this.getConstructorDependencies(constructor)
-    const resolvedDependencies = this.resolveDependencies(dependencies, context)
+    const maxLen = Math.max(
+      dependencies.length,
+      injectMeta?.length ?? 0,
+      optionalMeta?.length ?? 0,
+      taggedMeta?.length ?? 0,
+    )
+
+    const childContext: ResolutionContext = {
+      ...context,
+      parent: context,
+    }
+
+    const resolvedDependencies: any[] = []
+    for (let i = 0; i < maxLen; i++) {
+      const tag = taggedMeta?.[i]
+      if (tag) {
+        resolvedDependencies.push(this.resolveTagged(tag))
+        continue
+      }
+
+      const dep = dependencies[i]
+      const isOptional = Boolean(optionalMeta?.[i] || injectMeta?.[i]?.optional)
+
+      if (dep === undefined) {
+        resolvedDependencies.push(undefined)
+        continue
+      }
+
+      if (isOptional && !this.isBound(dep) && typeof dep !== 'function') {
+        resolvedDependencies.push(undefined)
+        continue
+      }
+
+      try {
+        resolvedDependencies.push(this.resolveInternal(dep, { ...childContext, token: dep }))
+      }
+      catch (err) {
+        if (isOptional && !(err instanceof CircularDependencyException)) {
+          resolvedDependencies.push(undefined)
+        }
+        else {
+          throw err
+        }
+      }
+    }
 
     const instance = new constructor(...resolvedDependencies)
 
@@ -574,18 +662,23 @@ export class Container {
     dependencies: Token[],
     context: ResolutionContext,
   ): any[] {
-    return dependencies.map(dep => this.resolveInternal(dep, context))
+    const childContext: ResolutionContext = {
+      ...context,
+      parent: context,
+    }
+    return dependencies.map(dep => this.resolveInternal(dep, { ...childContext, token: dep }))
   }
 
   /**
-   * Auto-register and resolve
+   * Auto-register and resolve (calls createInstance directly so token already in context.resolving doesn't false-cycle)
    */
   private autoRegisterAndResolve<T>(
     constructor: new (...args: any[]) => T,
     context: ResolutionContext,
   ): T {
     // Check for injectable metadata
-    const metadata = Reflect.getMetadata?.(INJECTABLE_METADATA_KEY, constructor) as InjectableMetadata
+    const metadata = (Reflect.getMetadata?.(INJECTABLE_METADATA_KEY, constructor) as InjectableMetadata | undefined)
+      ?? ((constructor as any)[INJECTABLE_METADATA_KEY] as InjectableMetadata | undefined)
 
     const binding: Binding<T> = {
       token: constructor,
@@ -597,7 +690,7 @@ export class Container {
     }
 
     this.register(binding)
-    return this.resolveInternal<T>(constructor, context)
+    return this.createInstance<T>(binding, context)
   }
 
   /**

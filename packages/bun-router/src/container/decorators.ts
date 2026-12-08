@@ -23,6 +23,7 @@ export { INJECT_METADATA_KEY, INJECTABLE_METADATA_KEY, OPTIONAL_METADATA_KEY, TA
 export const CONTROLLER_METADATA_KEY: unique symbol = Symbol('controller')
 export const ROUTE_METADATA_KEY: unique symbol = Symbol('route')
 export const MIDDLEWARE_METADATA_KEY: unique symbol = Symbol('middleware')
+export const METHOD_MIDDLEWARE_METADATA_KEY: unique symbol = Symbol('methodMiddleware')
 export const PARAM_METADATA_KEY: unique symbol = Symbol('param')
 
 // Decorator metadata interfaces
@@ -103,10 +104,11 @@ export function Inject(token: string | symbol | Function, options?: {
  */
 export function Optional(): ParameterDecorator {
   return (target: any, _propertyKey: string | symbol | undefined, parameterIndex: number) => {
-    if (!target[OPTIONAL_METADATA_KEY]) {
-      target[OPTIONAL_METADATA_KEY] = []
+    const classConstructor = target.constructor === Function ? target : target.constructor
+    if (!classConstructor[OPTIONAL_METADATA_KEY]) {
+      classConstructor[OPTIONAL_METADATA_KEY] = []
     }
-    target[OPTIONAL_METADATA_KEY][parameterIndex] = true
+    classConstructor[OPTIONAL_METADATA_KEY][parameterIndex] = true
   }
 }
 
@@ -115,10 +117,11 @@ export function Optional(): ParameterDecorator {
  */
 export function Tagged(tag: string): ParameterDecorator {
   return function (target: any, _propertyKey: string | symbol | undefined, parameterIndex: number) {
-    if (!target[TAGGED_METADATA_KEY]) {
-      target[TAGGED_METADATA_KEY] = []
+    const classConstructor = target.constructor === Function ? target : target.constructor
+    if (!classConstructor[TAGGED_METADATA_KEY]) {
+      classConstructor[TAGGED_METADATA_KEY] = []
     }
-    target[TAGGED_METADATA_KEY][parameterIndex] = tag
+    classConstructor[TAGGED_METADATA_KEY][parameterIndex] = tag
   }
 }
 
@@ -200,11 +203,11 @@ function createRouteDecorator(method: string, path: string, options?: { middlewa
 export function UseMiddleware(...middleware: Function[]): ClassDecorator & MethodDecorator {
   return function (target: any, propertyKey?: string | symbol, descriptor?: PropertyDescriptor) {
     if (propertyKey && descriptor) {
-      // Method decorator
-      if (!target.constructor[MIDDLEWARE_METADATA_KEY]) {
-        target.constructor[MIDDLEWARE_METADATA_KEY] = new Map()
+      // Method decorator — stored under dedicated symbol so class middleware is never clobbered
+      if (!target.constructor[METHOD_MIDDLEWARE_METADATA_KEY]) {
+        target.constructor[METHOD_MIDDLEWARE_METADATA_KEY] = new Map()
       }
-      target.constructor[MIDDLEWARE_METADATA_KEY].set(propertyKey, middleware)
+      target.constructor[METHOD_MIDDLEWARE_METADATA_KEY].set(propertyKey, middleware)
     }
     else {
       // Class decorator
@@ -295,10 +298,11 @@ export class MetadataReader {
 
   static getMiddlewareMetadata(target: Function, propertyKey?: string | symbol): Function[] {
     if (propertyKey) {
-      const methodMiddleware = (target as any)[MIDDLEWARE_METADATA_KEY]?.get(propertyKey)
+      const methodMiddleware = (target as any)[METHOD_MIDDLEWARE_METADATA_KEY]?.get(propertyKey)
       return methodMiddleware || []
     }
-    return (target as any)[MIDDLEWARE_METADATA_KEY] || []
+    const classMiddleware = (target as any)[MIDDLEWARE_METADATA_KEY]
+    return Array.isArray(classMiddleware) ? classMiddleware : []
   }
 
   static getParamMetadata(target: Function, propertyKey: string | symbol): ParamMetadata[] {

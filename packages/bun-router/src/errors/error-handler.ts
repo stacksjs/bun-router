@@ -214,26 +214,27 @@ export class AdvancedErrorHandler {
       return error
     }
 
-    // Standard Error
+    // Standard Error — classify ONLY by explicit error.name (never by substring matching
+    // on error.message, which could reclassify 5xx DB/internal errors into 4xx and bypass
+    // production sanitization).
     if (error instanceof Error) {
-      // Check for specific error types
       if (error.name === 'ValidationError') {
         return ErrorFactory.validation(error.message, {}, errorContext)
       }
 
-      if (error.name === 'UnauthorizedError' || error.message.includes('unauthorized')) {
+      if (error.name === 'UnauthorizedError') {
         return ErrorFactory.authentication(error.message, errorContext)
       }
 
-      if (error.name === 'ForbiddenError' || error.message.includes('forbidden')) {
+      if (error.name === 'ForbiddenError') {
         return ErrorFactory.authorization(error.message, [], errorContext)
       }
 
-      if (error.name === 'NotFoundError' || error.message.includes('not found')) {
+      if (error.name === 'NotFoundError') {
         return ErrorFactory.notFound(undefined, undefined, errorContext)
       }
 
-      if (error.name === 'TimeoutError' || error.message.includes('timeout')) {
+      if (error.name === 'TimeoutError') {
         return ErrorFactory.timeout(30000, error.message, errorContext)
       }
 
@@ -337,15 +338,43 @@ export class AdvancedErrorHandler {
   }
 
   /**
-   * Log error with appropriate level
+   * Log error with sensitive headers and query credentials redacted
    */
   private logError(error: RouterException, req: EnhancedRequest): void {
+    const SENSITIVE_HEADERS = new Set([
+      'authorization',
+      'proxy-authorization',
+      'cookie',
+      'set-cookie',
+      'x-api-key',
+      'x-auth-token',
+      'x-csrf-token',
+    ])
+    const redactedHeaders: Record<string, string> = {}
+    req.headers.forEach((value, key) => {
+      redactedHeaders[key] = SENSITIVE_HEADERS.has(key.toLowerCase()) ? '[REDACTED]' : value
+    })
+
+    let safeUrl = req.url
+    try {
+      const parsed = new URL(req.url)
+      for (const param of Array.from(parsed.searchParams.keys())) {
+        if (/token|key|secret|password|auth|credential/i.test(param)) {
+          parsed.searchParams.set(param, '[REDACTED]')
+        }
+      }
+      safeUrl = parsed.toString()
+    }
+    catch {
+      // Keep original URL string if unparseable
+    }
+
     const logData = {
       error: error.toJSON(),
       request: {
         method: req.method,
-        url: req.url,
-        headers: Object.fromEntries(req.headers.entries()),
+        url: safeUrl,
+        headers: redactedHeaders,
         userAgent: (req as any).userAgent?.() || undefined,
         ip: (req as any).ip?.() || undefined,
         requestId: req.requestId,
