@@ -19,6 +19,8 @@ export interface SQLiteCacheConfig {
   defaultTTL?: number
   cleanupInterval?: number
   compression?: boolean
+  /** Update access timestamp/hit counter on get() (set false for pure-read performance). Defaults to true. */
+  touchOnGet?: boolean
 }
 
 export interface CacheEntry {
@@ -54,6 +56,7 @@ export class SQLiteCache {
   private stats: CacheStats
   private totalHits = 0
   private totalMisses = 0
+  private estimatedSize = 0
   private cleanupTimer?: ReturnType<typeof setInterval>
   private preparedStatements!: {
     get: any
@@ -80,6 +83,7 @@ export class SQLiteCache {
       defaultTTL: config.defaultTTL ?? 3600, // 1 hour
       cleanupInterval: config.cleanupInterval ?? 300, // 5 minutes
       compression: config.compression ?? true,
+      touchOnGet: config.touchOnGet ?? true,
     }
 
     this.stats = {
@@ -111,8 +115,10 @@ export class SQLiteCache {
         return null
       }
 
-      // Update access statistics (params order: accessed, key)
-      this.preparedStatements.touch.run(Date.now(), key)
+      // Update access statistics only when touchOnGet is enabled
+      if (this.config.touchOnGet) {
+        this.preparedStatements.touch.run(Date.now(), key)
+      }
 
       let value = result.value
       if (result.compressed) {
@@ -136,40 +142,49 @@ export class SQLiteCache {
     const startTime = performance.now()
 
     try {
-      const serialized = JSON.stringify(value)
+      const serialized = value === undefined ? 'null' : JSON.stringify(value)
+      if (serialized === undefined) {
+        return false
+      }
       const effectiveTtl = ttl ?? this.config.defaultTTL
-      const expires = Date.now() + (effectiveTtl * 1000)
-      const created = Date.now()
+      const now = Date.now()
+      const expires = now + (effectiveTtl * 1000)
 
       let finalValue = serialized
       let compressed = false
-      let size = serialized.length
+      const uncompressedBytes = Buffer.byteLength(serialized, 'utf8')
+      let size = uncompressedBytes
 
       // Compress if enabled and value is large enough
-      if (this.config.compression && serialized.length > 1024) {
+      if (this.config.compression && uncompressedBytes > 1024) {
         const compressedValue = this.compress(serialized)
-        if (compressedValue && compressedValue.length < serialized.length) {
-          finalValue = compressedValue
-          compressed = true
-          size = compressedValue.length
+        if (compressedValue) {
+          const compressedBytes = Buffer.byteLength(compressedValue, 'utf8')
+          if (compressedBytes < uncompressedBytes) {
+            finalValue = compressedValue
+            compressed = true
+            size = compressedBytes
+          }
         }
       }
 
-      // Check if we need to evict entries
-      this.evictIfNeeded(size)
+      // Check if we need to evict entries (only hits SQLite when near maxSize)
+      if (this.estimatedSize + size > this.config.maxSize) {
+        this.evictIfNeeded(size)
+      }
 
       this.preparedStatements.set.run(
         key,
         finalValue,
         expires,
-        created,
-        created, // accessed
+        now,
+        now, // accessed
         0, // hits
         size,
         compressed ? 1 : 0,
       )
 
-      this.updateCacheStats()
+      this.estimatedSize += size
       this.updateStats('set', performance.now() - startTime)
       return true
     }
@@ -185,7 +200,6 @@ export class SQLiteCache {
   delete(key: string): boolean {
     try {
       const result = this.preparedStatements.delete.run(key)
-      this.updateCacheStats()
       return result.changes > 0
     }
     catch (error) {
@@ -214,7 +228,9 @@ export class SQLiteCache {
   clear(): boolean {
     try {
       this.preparedStatements.clear.run()
-      this.updateCacheStats()
+      this.estimatedSize = 0
+      this.stats.totalEntries = 0
+      this.stats.totalSize = 0
       return true
     }
     catch (error) {
@@ -265,12 +281,15 @@ export class SQLiteCache {
   }
 
   /**
-   * Set multiple values at once
+   * Set multiple values at once atomically (rolls back the entire transaction on any failure)
    */
   mset<T = any>(entries: Record<string, T>, ttl?: number): boolean {
     const transaction = this.db.transaction(() => {
       for (const [key, value] of Object.entries(entries)) {
-        this.set(key, value, ttl)
+        const ok = this.set(key, value, ttl)
+        if (!ok) {
+          throw new Error(`Failed to set cache entry for key "${key}"`)
+        }
       }
     })
 
@@ -285,13 +304,32 @@ export class SQLiteCache {
   }
 
   /**
-   * Increment numeric value atomically
+   * Increment numeric value atomically (preserves existing window expiry when key is still live)
    */
   increment(key: string, delta: number = 1, ttl?: number): number | null {
     const tx = this.db.transaction((): number | null => {
-      const current = this.get<number>(key)
-      const newValue = (typeof current === 'number' ? current : 0) + delta
-      return this.set(key, newValue, ttl) ? newValue : null
+      const now = Date.now()
+      const existing = this.preparedStatements.get.get(key, now) as CacheEntry | null
+      let current = 0
+      let remainingTtlSec = ttl
+
+      if (existing) {
+        let raw = existing.value
+        if (existing.compressed) {
+          raw = this.decompress(raw)
+        }
+        const parsed = JSON.parse(raw)
+        if (typeof parsed === 'number' && Number.isFinite(parsed)) {
+          current = parsed
+        }
+        // Preserve remaining TTL when caller passed a fixed window
+        if (ttl !== undefined) {
+          remainingTtlSec = Math.max(0.001, (existing.expires - now) / 1000)
+        }
+      }
+
+      const newValue = current + delta
+      return this.set(key, newValue, remainingTtlSec) ? newValue : null
     })
     return tx()
   }
@@ -405,10 +443,11 @@ export class SQLiteCache {
       ? this.config.pageSize
       : 4096
 
+    // PRAGMA page_size MUST run before journal_mode / schema creation to take effect
+    this.db.exec(`PRAGMA page_size = ${pageSize}`)
     this.db.exec(`PRAGMA synchronous = ${syncMode}`)
     this.db.exec(`PRAGMA journal_mode = ${journalMode}`)
     this.db.exec(`PRAGMA cache_size = ${cacheSize}`)
-    this.db.exec(`PRAGMA page_size = ${pageSize}`)
     this.db.exec('PRAGMA temp_store = MEMORY')
     this.db.exec('PRAGMA mmap_size = 268435456') // 256MB
 
@@ -489,9 +528,13 @@ export class SQLiteCache {
   }
 
   /**
-   * Evict entries until projected size fits within maxSize
+   * Evict expired entries first, then LRU live entries until projected size fits within maxSize
    */
   private evictIfNeeded(newEntrySize: number): void {
+    const nowInit = Date.now()
+    // Reclaim expired entries before evicting any live data
+    this.preparedStatements.cleanup.run(nowInit)
+
     const evictQuery = this.db.query(`
       DELETE FROM cache
       WHERE key IN (
@@ -509,10 +552,13 @@ export class SQLiteCache {
         total_size: number
       } | null
 
+      const actualSize = currentStats?.total_size || 0
+      this.estimatedSize = actualSize
+
       if (!currentStats || !currentStats.total_entries)
         return
 
-      const projectedSize = (currentStats.total_size || 0) + newEntrySize
+      const projectedSize = actualSize + newEntrySize
       if (projectedSize <= this.config.maxSize)
         return
 
@@ -710,11 +756,19 @@ export function createSQLiteCacheMiddleware(cache: SQLiteCache, options: {
     const cached = cache.get<{
       status: number
       headers: Record<string, string>
-      body: string
+      body: string | null
+      isBinary?: boolean
     }>(cacheKey)
 
     if (cached) {
-      return new Response(cached.body, {
+      const isNullBodyStatus = cached.status === 204 || cached.status === 205 || cached.status === 304
+      const restoredBody = isNullBodyStatus || cached.body === null
+        ? null
+        : cached.isBinary
+          ? new Uint8Array(Buffer.from(cached.body, 'base64'))
+          : cached.body
+
+      return new Response(restoredBody, {
         status: cached.status,
         headers: {
           ...cached.headers,
@@ -737,9 +791,42 @@ export function createSQLiteCacheMiddleware(cache: SQLiteCache, options: {
 
     // Only cache safe successful responses
     if (response.status >= 200 && response.status < 300 && !uncacheable) {
-      const body = await response.text()
       const headers = Object.fromEntries(response.headers.entries())
+      const isNullBodyStatus = response.status === 204 || response.status === 205
+      const ct = (response.headers.get('content-type') || '').toLowerCase()
+      const isBinary = !isNullBodyStatus && (
+        ct.includes('application/octet-stream')
+        || ct.startsWith('image/')
+        || ct.startsWith('audio/')
+        || ct.startsWith('video/')
+        || ct.includes('application/pdf')
+        || ct.includes('application/zip')
+        || ct.startsWith('font/')
+      )
 
+      if (isNullBodyStatus) {
+        cache.set(cacheKey, { status: response.status, headers, body: null }, ttl)
+        return new Response(null, {
+          status: response.status,
+          headers: { ...headers, 'X-Cache': 'MISS' },
+        })
+      }
+
+      if (isBinary) {
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        cache.set(cacheKey, {
+          status: response.status,
+          headers,
+          body: Buffer.from(bytes).toString('base64'),
+          isBinary: true,
+        }, ttl)
+        return new Response(bytes, {
+          status: response.status,
+          headers: { ...headers, 'X-Cache': 'MISS' },
+        })
+      }
+
+      const body = await response.text()
       cache.set(cacheKey, {
         status: response.status,
         headers,
@@ -787,10 +874,7 @@ export const SQLiteCacheHelpers = {
     reset: (key: string) => boolean
   } => ({
     increment: (key: string, window = 60): number => {
-      const current = cache.get<number>(`rate:${key}`) || 0
-      const newValue = current + 1
-      cache.set(`rate:${key}`, newValue, window)
-      return newValue
+      return cache.increment(`rate:${key}`, 1, window) ?? 1
     },
 
     get: (key: string): number => cache.get<number>(`rate:${key}`) || 0,

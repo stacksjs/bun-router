@@ -82,8 +82,9 @@ export class StreamingCache {
     }
 
     try {
-      // Read response body
-      const bodyBuffer = await response.arrayBuffer()
+      // Clone before reading so callers can still consume/return the original Response
+      const cloned = response.clone()
+      const bodyBuffer = await cloned.arrayBuffer()
       const bodyArray = new Uint8Array(bodyBuffer)
       const originalSize = bodyArray.length
 
@@ -92,12 +93,16 @@ export class StreamingCache {
         return
       }
 
-      // Apply compression if enabled and size threshold is met
+      // Skip re-compression when response already carries a Content-Encoding
+      const existingEncoding = (response.headers.get('content-encoding') || '').trim().toLowerCase()
+      const alreadyEncoded = existingEncoding.length > 0 && existingEncoding !== 'identity'
+
       let finalBody = bodyArray
       let compressed = false
 
       if (
-        this.options.compressionEnabled
+        !alreadyEncoded
+        && this.options.compressionEnabled
         && originalSize >= this.options.compressionThreshold
       ) {
         const compResult = await this.compressData(bodyArray)
@@ -105,17 +110,15 @@ export class StreamingCache {
         compressed = compResult.compressed
       }
 
-      // Generate ETag if requested
+      // Generate RFC 9110 weak ETag if requested
       let etag: string | undefined
       if (options.generateETag) {
         etag = await this.generateETag(bodyArray)
       }
 
-      // Account for replaced entry so totalSize never drifts on overwrite
-      const previous = this.cache.peek(key)
-      if (previous) {
-        this.updateStatsOnEviction(previous)
-      }
+      // Delete any existing entry (including expired entries) BEFORE set() so onEvict
+      // fires cleanly and totalSize/totalResponses never drift on overwrite.
+      this.cache.delete(key)
 
       // Create cached response
       const cachedResponse: CachedResponse = {
@@ -272,11 +275,17 @@ export class StreamingCache {
   createConditionalResponse(key: string, ifNoneMatch?: string): Response | null {
     const cachedResponse = this.cache.get(key)
 
-    if (!cachedResponse || !cachedResponse.etag) {
+    if (!cachedResponse || !cachedResponse.etag || !ifNoneMatch) {
       return null
     }
 
-    if (ifNoneMatch === cachedResponse.etag) {
+    const normalizeTag = (t: string): string => t.trim().replace(/^W\//i, '')
+    const currentNorm = normalizeTag(cachedResponse.etag)
+    const matched = ifNoneMatch.trim() === '*' || ifNoneMatch
+      .split(',')
+      .some(candidate => normalizeTag(candidate) === currentNorm)
+
+    if (matched) {
       return new Response(null, {
         status: 304,
         statusText: 'Not Modified',
@@ -478,14 +487,14 @@ export class StreamingCache {
   }
 
   /**
-   * Generate ETag for response body
+   * Generate RFC 9110 weak ETag for response body
    */
   private async generateETag(data: Uint8Array): Promise<string> {
     try {
       // Use Bun's built-in hashing if available
       if (typeof Bun !== 'undefined' && Bun.hash) {
         const hash = Bun.hash(data)
-        return `"${hash.toString(16)}"`
+        return `W/"${hash.toString(16)}"`
       }
 
       // Fallback to Web Crypto API
@@ -495,7 +504,7 @@ export class StreamingCache {
         .map(b => b.toString(16).padStart(2, '0'))
         .join('')
 
-      return `"${hashHex.slice(0, 16)}"` // Use first 16 characters
+      return `W/"${hashHex.slice(0, 16)}"` // Use first 16 characters
     }
     catch {
       // Simple fallback hash
@@ -503,7 +512,7 @@ export class StreamingCache {
       for (let i = 0; i < data.length; i++) {
         hash = ((hash << 5) - hash + data[i]) & 0xFFFFFFFF
       }
-      return `"${Math.abs(hash).toString(16)}"`
+      return `W/"${Math.abs(hash).toString(16)}"`
     }
   }
 

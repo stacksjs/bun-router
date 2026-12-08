@@ -36,18 +36,20 @@ class LRUNode<T = any> {
   constructor(
     public key: string,
     public entry: CacheEntry<T>,
+    public estimatedBytes: number = 0,
     public prev: LRUNode<T> | null = null,
     public next: LRUNode<T> | null = null,
   ) {}
 }
 
 /**
- * High-performance LRU cache with TTL support and detailed statistics
+ * High-performance LRU cache with TTL support and O(1) statistics
  */
 export class LRUCache<T = any> {
   private cache = new Map<string, LRUNode<T>>()
   private head: LRUNode<T> | null = null
   private tail: LRUNode<T> | null = null
+  private estimatedMemoryUsage = 0
   private stats = {
     hits: 0,
     misses: 0,
@@ -88,10 +90,13 @@ export class LRUCache<T = any> {
     entry.accessCount++
     this.stats.hits++
 
-    // Move to front (most recently used) if updateAgeOnGet is enabled
-    if (this.options.updateAgeOnGet !== false) {
-      this.moveToFront(node)
+    // Refresh TTL timestamp when sliding expiration (`updateAgeOnGet`) is enabled
+    if (this.options.updateAgeOnGet === true) {
+      entry.timestamp = now
     }
+
+    // Always move accessed entry to front (most recently used)
+    this.moveToFront(node)
 
     return entry.value
   }
@@ -102,9 +107,12 @@ export class LRUCache<T = any> {
   set(key: string, value: T, ttl?: number): void {
     const now = Date.now()
     const existingNode = this.cache.get(key)
+    const entryBytes = this.estimateEntryBytes(key, value)
 
     if (existingNode) {
-      // Update existing entry
+      // Update existing entry and adjust incremental byte counter
+      this.estimatedMemoryUsage = Math.max(0, this.estimatedMemoryUsage - existingNode.estimatedBytes + entryBytes)
+      existingNode.estimatedBytes = entryBytes
       existingNode.entry.value = value
       existingNode.entry.timestamp = now
       existingNode.entry.lastAccessed = now
@@ -122,10 +130,11 @@ export class LRUCache<T = any> {
       ttl: ttl ?? this.options.ttl,
     }
 
-    const newNode = new LRUNode(key, entry)
+    const newNode = new LRUNode(key, entry, entryBytes)
 
     // Add to cache
     this.cache.set(key, newNode)
+    this.estimatedMemoryUsage += entryBytes
     this.addToFront(newNode)
 
     // Check size limit and evict if necessary
@@ -143,6 +152,7 @@ export class LRUCache<T = any> {
       return false
 
     this.cache.delete(key)
+    this.estimatedMemoryUsage = Math.max(0, this.estimatedMemoryUsage - node.estimatedBytes)
     this.removeNode(node)
 
     if (this.options.onEvict) {
@@ -197,6 +207,7 @@ export class LRUCache<T = any> {
     this.cache.clear()
     this.head = null
     this.tail = null
+    this.estimatedMemoryUsage = 0
     this.stats.evictions += count
   }
 
@@ -231,10 +242,9 @@ export class LRUCache<T = any> {
   }
 
   /**
-   * Get cache statistics
+   * Get cache statistics (O(1) using incremental byte tracking)
    */
   getStats(): CacheStats {
-    const memoryUsage = this.estimateMemoryUsage()
     const totalRequests = this.stats.hits + this.stats.misses
 
     return {
@@ -244,7 +254,7 @@ export class LRUCache<T = any> {
       misses: this.stats.misses,
       evictions: this.stats.evictions,
       hitRate: totalRequests > 0 ? this.stats.hits / totalRequests : 0,
-      memoryUsage,
+      memoryUsage: this.estimatedMemoryUsage,
     }
   }
 
@@ -355,7 +365,7 @@ export class LRUCache<T = any> {
   }
 
   /**
-   * Remove node from list
+   * Remove node from list and sever prev/next pointers to aid GC
    */
   private removeNode(node: LRUNode<T>): void {
     if (node.prev) {
@@ -371,6 +381,9 @@ export class LRUCache<T = any> {
     else {
       this.tail = node.prev
     }
+
+    node.prev = null
+    node.next = null
   }
 
   /**
@@ -380,11 +393,13 @@ export class LRUCache<T = any> {
     if (!this.tail)
       return
 
-    const key = this.tail.key
-    const value = this.tail.entry.value
+    const evicted = this.tail
+    const key = evicted.key
+    const value = evicted.entry.value
 
     this.cache.delete(key)
-    this.removeNode(this.tail)
+    this.estimatedMemoryUsage = Math.max(0, this.estimatedMemoryUsage - evicted.estimatedBytes)
+    this.removeNode(evicted)
     this.stats.evictions++
 
     if (this.options.onEvict) {
@@ -393,26 +408,10 @@ export class LRUCache<T = any> {
   }
 
   /**
-   * Estimate memory usage in bytes
+   * Estimate bytes for a single cache entry (key + value + node/Map overhead)
    */
-  private estimateMemoryUsage(): number {
-    let totalSize = 0
-
-    for (const [key, node] of this.cache) {
-      // Estimate key size (2 bytes per character for UTF-16)
-      totalSize += key.length * 2
-
-      // Estimate value size (rough approximation)
-      totalSize += this.estimateValueSize(node.entry.value)
-
-      // Add overhead for entry metadata
-      totalSize += 64 // timestamp, accessCount, lastAccessed, ttl
-    }
-
-    // Add overhead for Map and linked list structure
-    totalSize += this.cache.size * 48 // rough estimate for Map entry + node overhead
-
-    return totalSize
+  private estimateEntryBytes(key: string, value: any): number {
+    return key.length * 2 + this.estimateValueSize(value) + 112
   }
 
   /**

@@ -39,6 +39,8 @@ export interface MemoizationStats {
  */
 export class MiddlewareMemoizer {
   private cache: LRUCache<MemoizedResult>
+  private inFlight = new Map<string, Promise<any>>()
+  private tagIndex = new Map<string, Set<string>>()
   private stats: MemoizationStats = {
     totalRequests: 0,
     cacheHits: 0,
@@ -69,6 +71,7 @@ export class MiddlewareMemoizer {
       keyGenerator?: (req: EnhancedRequest) => string
       shouldMemoize?: (req: EnhancedRequest, result: any) => boolean
       ttl?: number
+      tags?: string[]
     } = {},
   ): MiddlewareHandler {
     const middlewareName = options.name || middleware.name || 'anonymous'
@@ -77,7 +80,7 @@ export class MiddlewareMemoizer {
       this.stats.totalRequests++
 
       // Generate cache key
-      const cacheKey = this.generateCacheKey(req, middlewareName, options.keyGenerator)
+      const cacheKey = this.generateCacheKey(req, middlewareName, options.keyGenerator, options.tags)
 
       // Try to get cached result
       const cachedResult = this.cache.get(cacheKey)
@@ -101,67 +104,95 @@ export class MiddlewareMemoizer {
         return result
       }
 
+      // Single-flight stampede deduplication for concurrent misses on the same key
+      const existingInFlight = this.inFlight.get(cacheKey)
+      if (existingInFlight) {
+        this.stats.cacheHits++
+        this.updateHitRate()
+        const shared = await existingInFlight
+        return shared instanceof Response ? shared.clone() : shared
+      }
+
       // Cache miss - execute middleware
       this.stats.cacheMisses++
       const startTime = performance.now()
 
-      const result = await middleware(req, next)
-      const executionTime = performance.now() - startTime
+      const runPromise = (async () => {
+        const result = await middleware(req, next)
+        const executionTime = performance.now() - startTime
 
-      // Update average execution time
-      this.stats.averageExecutionTime
-        = (this.stats.averageExecutionTime * (this.stats.totalRequests - 1) + executionTime)
-          / this.stats.totalRequests
+        // Average execution time across actual executions (cacheMisses), not totalRequests
+        this.stats.averageExecutionTime
+          = (this.stats.averageExecutionTime * (this.stats.cacheMisses - 1) + executionTime)
+            / this.stats.cacheMisses
 
-      // Check if result should be memoized (default: only cache safe GET/HEAD non-error responses without private/Set-Cookie)
-      const shouldMemoize = options.shouldMemoize || this.options.shouldMemoize
-      let allowMemoize: boolean
-      if (shouldMemoize) {
-        allowMemoize = shouldMemoize(req, result)
-      }
-      else if (result instanceof Response) {
-        const cc = (result.headers.get('cache-control') || '').toLowerCase()
-        allowMemoize = (req.method === 'GET' || req.method === 'HEAD')
-          && result.status >= 200
-          && result.status < 400
-          && !cc.includes('private')
-          && !cc.includes('no-store')
-          && !cc.includes('no-cache')
-          && !result.headers.has('set-cookie')
-      }
-      else {
-        allowMemoize = req.method === 'GET' || req.method === 'HEAD'
-      }
-
-      if (allowMemoize) {
-        // Serialize and cache result
-        let serializedResult = this.options.resultSerializer
-          ? this.options.resultSerializer(result)
-          : result
-
-        // Clone Response objects before caching to preserve body
-        if (result instanceof Response && !this.options.resultSerializer) {
-          serializedResult = result.clone()
+        // Check if result should be memoized
+        const shouldMemoize = options.shouldMemoize || this.options.shouldMemoize
+        let allowMemoize: boolean
+        if (shouldMemoize) {
+          allowMemoize = shouldMemoize(req, result)
+        }
+        else if (result instanceof Response) {
+          const cc = (result.headers.get('cache-control') || '').toLowerCase()
+          allowMemoize = (req.method === 'GET' || req.method === 'HEAD')
+            && result.status >= 200
+            && result.status < 400
+            && !cc.includes('private')
+            && !cc.includes('no-store')
+            && !cc.includes('no-cache')
+            && !result.headers.has('set-cookie')
+        }
+        else {
+          allowMemoize = req.method === 'GET' || req.method === 'HEAD'
         }
 
-        const memoizedResult: MemoizedResult = {
-          value: serializedResult,
-          timestamp: Date.now(),
-          requestFingerprint: this.generateRequestFingerprint(req),
-          executionTime,
-          hitCount: 0,
+        if (allowMemoize) {
+          let serializedResult = this.options.resultSerializer
+            ? this.options.resultSerializer(result)
+            : result
+
+          if (result instanceof Response && !this.options.resultSerializer) {
+            serializedResult = result.clone()
+          }
+
+          const memoizedResult: MemoizedResult = {
+            value: serializedResult,
+            timestamp: Date.now(),
+            requestFingerprint: this.generateRequestFingerprint(req),
+            executionTime,
+            hitCount: 0,
+          }
+
+          this.cache.set(cacheKey, memoizedResult, options.ttl)
+          if (options.tags && options.tags.length > 0) {
+            for (const tag of options.tags) {
+              let set = this.tagIndex.get(tag)
+              if (!set) {
+                set = new Set()
+                this.tagIndex.set(tag, set)
+              }
+              set.add(cacheKey)
+            }
+          }
         }
 
-        this.cache.set(cacheKey, memoizedResult, options.ttl)
-      }
+        this.updateHitRate()
+        return result
+      })()
 
-      this.updateHitRate()
-      return result
+      this.inFlight.set(cacheKey, runPromise)
+      try {
+        const result = await runPromise
+        return result instanceof Response ? result.clone() : result
+      }
+      finally {
+        this.inFlight.delete(cacheKey)
+      }
     }
   }
 
   /**
-   * Create a memoized async function (not middleware)
+   * Create a memoized async function (not middleware) with single-flight deduplication
    */
   memoizeFunction<TArgs extends any[], TResult>(
     fn: (...args: TArgs) => Promise<TResult>,
@@ -170,6 +201,7 @@ export class MiddlewareMemoizer {
       keyGenerator?: (...args: TArgs) => string
       shouldMemoize?: (result: TResult, ...args: TArgs) => boolean
       ttl?: number
+      tags?: string[]
     } = {},
   ): (...args: TArgs) => Promise<TResult> {
     const functionName = options.name || fn.name || 'anonymous'
@@ -177,12 +209,10 @@ export class MiddlewareMemoizer {
     return async (...args: TArgs): Promise<TResult> => {
       this.stats.totalRequests++
 
-      // Generate cache key
       const cacheKey = options.keyGenerator
         ? `${functionName}:${options.keyGenerator(...args)}`
         : `${functionName}:${JSON.stringify(args)}`
 
-      // Try to get cached result
       const cachedResult = this.cache.get(cacheKey)
 
       if (cachedResult) {
@@ -196,36 +226,62 @@ export class MiddlewareMemoizer {
           : cachedResult.value
       }
 
+      const existingInFlight = this.inFlight.get(cacheKey)
+      if (existingInFlight) {
+        this.stats.cacheHits++
+        this.updateHitRate()
+        return await existingInFlight
+      }
+
       // Cache miss - execute function
       this.stats.cacheMisses++
       const startTime = performance.now()
 
-      const result = await fn(...args)
-      const executionTime = performance.now() - startTime
+      const runPromise = (async () => {
+        const result = await fn(...args)
+        const executionTime = performance.now() - startTime
 
-      this.stats.averageExecutionTime
-        = (this.stats.averageExecutionTime * (this.stats.totalRequests - 1) + executionTime)
-          / this.stats.totalRequests
+        this.stats.averageExecutionTime
+          = (this.stats.averageExecutionTime * (this.stats.cacheMisses - 1) + executionTime)
+            / this.stats.cacheMisses
 
-      // Check if result should be memoized
-      if (!options.shouldMemoize || options.shouldMemoize(result, ...args)) {
-        const serializedResult = this.options.resultSerializer
-          ? this.options.resultSerializer(result)
-          : result
+        if (!options.shouldMemoize || options.shouldMemoize(result, ...args)) {
+          const serializedResult = this.options.resultSerializer
+            ? this.options.resultSerializer(result)
+            : result
 
-        const memoizedResult: MemoizedResult = {
-          value: serializedResult,
-          timestamp: Date.now(),
-          requestFingerprint: JSON.stringify(args),
-          executionTime,
-          hitCount: 0,
+          const memoizedResult: MemoizedResult = {
+            value: serializedResult,
+            timestamp: Date.now(),
+            requestFingerprint: JSON.stringify(args),
+            executionTime,
+            hitCount: 0,
+          }
+
+          this.cache.set(cacheKey, memoizedResult, options.ttl)
+          if (options.tags && options.tags.length > 0) {
+            for (const tag of options.tags) {
+              let set = this.tagIndex.get(tag)
+              if (!set) {
+                set = new Set()
+                this.tagIndex.set(tag, set)
+              }
+              set.add(cacheKey)
+            }
+          }
         }
 
-        this.cache.set(cacheKey, memoizedResult, options.ttl)
-      }
+        this.updateHitRate()
+        return result
+      })()
 
-      this.updateHitRate()
-      return result
+      this.inFlight.set(cacheKey, runPromise)
+      try {
+        return await runPromise
+      }
+      finally {
+        this.inFlight.delete(cacheKey)
+      }
     }
   }
 
@@ -262,10 +318,21 @@ export class MiddlewareMemoizer {
   }
 
   /**
-   * Invalidate cached results by tag
+   * Invalidate cached results by tag (matches both indexed tags and `tag:<tag>` key segments)
    */
   invalidateByTag(tag: string): number {
-    return this.invalidate(`tag:${tag}`)
+    let invalidatedCount = 0
+    const indexed = this.tagIndex.get(tag)
+    if (indexed) {
+      for (const key of indexed) {
+        if (this.cache.delete(key)) {
+          invalidatedCount++
+        }
+      }
+      this.tagIndex.delete(tag)
+    }
+    invalidatedCount += this.invalidate(`tag:${tag}`)
+    return invalidatedCount
   }
 
   /**
@@ -317,6 +384,8 @@ export class MiddlewareMemoizer {
    */
   clear(): void {
     this.cache.clear()
+    this.tagIndex.clear()
+    this.inFlight.clear()
     this.stats = {
       totalRequests: 0,
       cacheHits: 0,
@@ -342,26 +411,29 @@ export class MiddlewareMemoizer {
     req: EnhancedRequest,
     middlewareName: string,
     customKeyGenerator?: (req: EnhancedRequest) => string,
+    tags?: string[],
   ): string {
+    const tagSuffix = tags && tags.length > 0 ? `:${tags.map(t => `tag:${t}`).join(':')}` : ''
+
     if (customKeyGenerator) {
-      return `${middlewareName}:${customKeyGenerator(req)}`
+      return `${middlewareName}:${customKeyGenerator(req)}${tagSuffix}`
     }
 
     if (this.options.keyGenerator) {
-      return `${middlewareName}:${this.options.keyGenerator(req)}`
+      return `${middlewareName}:${this.options.keyGenerator(req)}${tagSuffix}`
     }
 
-    // Default key generation
+    // Default key generation — includes `user:<id>` prefix so `invalidateForUser(id)` matches
     const url = new URL(req.url)
     const keyParts = [
       middlewareName,
       req.method,
       url.pathname,
       url.search,
-      req.user?.id || 'anonymous',
+      `user:${req.user?.id || 'anonymous'}`,
     ]
 
-    return keyParts.join(':')
+    return `${keyParts.join(':')}${tagSuffix}`
   }
 
   /**
@@ -506,33 +578,54 @@ export class MemoizationPatterns {
 }
 
 /**
- * Decorator for memoizing class methods
+ * Decorator for memoizing class methods (per-instance cache isolation,
+ * supports both TC39 stage-3 and legacy experimental decorators).
  */
 export function Memoize(options?: {
   memoizer?: MiddlewareMemoizer
   keyGenerator?: (...args: any[]) => string
   ttl?: number
-}): MethodDecorator {
-  // Allocate a dedicated memoizer per decorated method when none is explicitly supplied
-  const memoizer = options?.memoizer ?? new MiddlewareMemoizer({ maxSize: 100 })
+}): any {
+  const sharedMemoizer = options?.memoizer
+  let instanceCounter = 0
 
-  return function (target: any, propertyKey: string | symbol, descriptor: PropertyDescriptor): PropertyDescriptor {
-    const originalMethod = descriptor.value
+  const wrapMethod = (originalMethod: (...args: any[]) => any, methodLabel: string) => {
+    const perInstance = new WeakMap<object, (...args: any[]) => Promise<any>>()
 
-    descriptor.value = function (...args: any[]) {
-      const memoizedMethod = memoizer.memoizeFunction(
-        originalMethod.bind(this),
-        {
-          name: `${target.constructor.name}.${String(propertyKey)}`,
-          keyGenerator: options?.keyGenerator,
-          ttl: options?.ttl,
-        },
-      )
-
+    return function (this: any, ...args: any[]) {
+      const owner = (this && typeof this === 'object') ? this : globalThis
+      let memoizedMethod = perInstance.get(owner)
+      if (!memoizedMethod) {
+        const instanceId = ++instanceCounter
+        const memoizer = sharedMemoizer ?? new MiddlewareMemoizer({ maxSize: 100 })
+        memoizedMethod = memoizer.memoizeFunction(
+          originalMethod.bind(this),
+          {
+            name: `${methodLabel}#${instanceId}`,
+            keyGenerator: options?.keyGenerator,
+            ttl: options?.ttl,
+          },
+        )
+        perInstance.set(owner, memoizedMethod)
+      }
       return memoizedMethod(...args)
     }
+  }
 
-    return descriptor
+  return function (targetOrMethod: any, propertyKeyOrContext: any, descriptor?: PropertyDescriptor): any {
+    if (typeof targetOrMethod === 'function' && descriptor === undefined) {
+      const name = typeof propertyKeyOrContext?.name === 'string' ? propertyKeyOrContext.name : (targetOrMethod.name || 'method')
+      return wrapMethod(targetOrMethod, name)
+    }
+
+    const desc = descriptor ?? Object.getOwnPropertyDescriptor(targetOrMethod, propertyKeyOrContext)
+    if (!desc || typeof desc.value !== 'function') {
+      throw new TypeError('@Memoize can only decorate methods')
+    }
+
+    const label = `${targetOrMethod?.constructor?.name || 'Class'}.${String(propertyKeyOrContext)}`
+    desc.value = wrapMethod(desc.value, label)
+    return desc
   }
 }
 

@@ -103,6 +103,7 @@ export class RouteCacheWarmer {
 
   private warmupTimer?: ReturnType<typeof setInterval>
   private isWarming = false
+  private warmupRuns = 0
 
   constructor(
     private config: WarmupConfig,
@@ -177,12 +178,14 @@ export class RouteCacheWarmer {
     // Warm routes with concurrency control
     const results = await this.warmRoutesWithConcurrency(routesToWarm)
 
-    // Update statistics
+    // Update statistics with true running average (no first-run halving)
+    const duration = Date.now() - startTime
+    this.warmupRuns++
     this.stats.successfulWarmups += results.successful
     this.stats.failedWarmups += results.failed
     this.stats.lastWarmupTime = Date.now()
     this.stats.averageWarmupTime
-      = (this.stats.averageWarmupTime + (Date.now() - startTime)) / 2
+      = ((this.stats.averageWarmupTime * (this.warmupRuns - 1)) + duration) / this.warmupRuns
 
     return this.stats
   }
@@ -310,6 +313,7 @@ export class RouteCacheWarmer {
    * Clear warmup statistics
    */
   resetStats(): void {
+    this.warmupRuns = 0
     this.stats = {
       totalRoutes: this.routes.length,
       successfulWarmups: 0,
@@ -420,11 +424,15 @@ export class RouteCacheWarmer {
   private buildRouteUrl(route: WarmupRoute): string {
     let path = route.path
 
-    // Replace path parameters with percent-encoding
+    // Replace path parameters with percent-encoding and word boundaries
+    // so `:id` never clobbers `:id_extra`
     if (route.params) {
       for (const [key, value] of Object.entries(route.params)) {
+        const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
         const encoded = encodeURIComponent(value)
-        path = path.replaceAll(`{${key}}`, encoded).replaceAll(`:${key}`, encoded)
+        path = path
+          .replace(new RegExp(`\\{${escapedKey}(?::[^}]*)?\\??\\}`, 'g'), () => encoded)
+          .replace(new RegExp(`:${escapedKey}(?![A-Za-z0-9_])`, 'g'), () => encoded)
       }
     }
 

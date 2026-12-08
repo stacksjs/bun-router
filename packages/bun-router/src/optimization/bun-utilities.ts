@@ -14,6 +14,8 @@ export interface BunOptimizationConfig {
   cpuLimit?: number
   enableProfiling?: boolean
   enableTracing?: boolean
+  /** Start background monitoring timers immediately in constructor (default: false; call startMonitoring() explicitly). */
+  autoStartMonitoring?: boolean
 }
 
 export interface PerformanceMetrics {
@@ -53,6 +55,7 @@ export class BunOptimizer {
   private gcObserver?: PerformanceObserver
   private performanceObserver?: PerformanceObserver
   private intervals: ReturnType<typeof setInterval>[] = []
+  private monitoringStarted = false
 
   constructor(config: BunOptimizationConfig = {}) {
     this.config = {
@@ -62,10 +65,25 @@ export class BunOptimizer {
       cpuLimit: config.cpuLimit ?? 80, // 80% CPU
       enableProfiling: config.enableProfiling ?? false,
       enableTracing: config.enableTracing ?? false,
+      autoStartMonitoring: config.autoStartMonitoring ?? false,
       ...config,
     }
 
     this.metrics = this.initializeMetrics()
+    if (this.config.autoStartMonitoring) {
+      this.startMonitoring()
+    }
+  }
+
+  /**
+   * Explicitly start background monitoring timers and JIT warmup (idempotent).
+   * Keeping constructor side-effect free prevents leaked timers and startup stalls
+   * when callers only want helper utilities like optimizeFunction/createBufferOptimizer.
+   */
+  startMonitoring(): void {
+    if (this.monitoringStarted)
+      return
+    this.monitoringStarted = true
     this.setupOptimizations()
     this.setupMonitoring()
   }
@@ -324,37 +342,37 @@ export class BunOptimizer {
 
     const optimizedFn = ((...args: any[]) => {
       callCount++
+      const start = options.profile ? performance.now() : 0
 
-      if (options.profile) {
-        const start = performance.now()
-        const result = fn(...args)
-        const duration = performance.now() - start
-
-        if (duration > 10) { // Log slow calls
-          // eslint-disable-next-line pickier/no-unused-vars
-          console.warn(`Slow function call: ${fn.name || 'anonymous'} took ${duration.toFixed(2)}ms`)
-        }
-
-        return result
-      }
-
+      let result: any
       if (memoCache) {
         const key = JSON.stringify(args)
         if (memoCache.has(key)) {
-          return memoCache.get(key)
+          result = memoCache.get(key)
         }
-
-        const result = fn(...args)
-        if (memoCache.size >= maxCacheSize) {
-          const oldestKey = memoCache.keys().next().value
-          if (oldestKey !== undefined)
-            memoCache.delete(oldestKey)
+        else {
+          result = fn(...args)
+          if (memoCache.size >= maxCacheSize) {
+            const oldestKey = memoCache.keys().next().value
+            if (oldestKey !== undefined)
+              memoCache.delete(oldestKey)
+          }
+          memoCache.set(key, result)
         }
-        memoCache.set(key, result)
-        return result
+      }
+      else {
+        result = fn(...args)
       }
 
-      return fn(...args)
+      if (options.profile) {
+        const duration = performance.now() - start
+        if (duration > 10) {
+          // eslint-disable-next-line pickier/no-unused-vars
+          console.warn(`Slow function call: ${fn.name || 'anonymous'} took ${duration.toFixed(2)}ms`)
+        }
+      }
+
+      return result
     }) as T
 
     // Add metadata
@@ -493,11 +511,10 @@ export class BunOptimizer {
     }>()
     let nextTaskId = 1
     let currentWorker = 0
+    let terminated = false
 
-    // Initialize workers
-    for (let i = 0; i < poolSize; i++) {
+    const spawnWorker = (workerIndex: number): Worker => {
       const worker = new Worker(workerScript)
-      const workerIndex = i
 
       worker.onmessage = (event) => {
         const payload = event.data
@@ -539,9 +556,30 @@ export class BunOptimizer {
             pending.reject(error)
           }
         }
+
+        // Respawn crashed worker so round-robin slots stay healthy
+        if (!terminated && workers[workerIndex] === worker) {
+          try {
+            worker.terminate()
+          }
+          catch {
+            // ignore terminate failure on dead worker
+          }
+          try {
+            workers[workerIndex] = spawnWorker(workerIndex)
+          }
+          catch {
+            // keep slot empty if respawn itself throws
+          }
+        }
       }
 
-      workers.push(worker)
+      return worker
+    }
+
+    // Initialize workers
+    for (let i = 0; i < poolSize; i++) {
+      workers.push(spawnWorker(i))
     }
 
     return {
@@ -549,7 +587,7 @@ export class BunOptimizer {
        * Execute task in worker
        */
       execute: <T>(data: any): Promise<T> => {
-        if (workers.length === 0) {
+        if (terminated || workers.length === 0) {
           return Promise.reject(new Error('Worker pool has been terminated'))
         }
         return new Promise((resolve, reject) => {
@@ -567,6 +605,7 @@ export class BunOptimizer {
        * Terminate all workers and reject any pending tasks
        */
       terminate: (): void => {
+        terminated = true
         for (const [id, task] of pendingTasks) {
           pendingTasks.delete(id)
           task.reject(new Error('Worker pool terminated'))
@@ -640,6 +679,7 @@ export class BunOptimizer {
     this.intervals.length = 0
     this.gcObserver?.disconnect()
     this.performanceObserver?.disconnect()
+    this.monitoringStarted = false
   }
 }
 
