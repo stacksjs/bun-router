@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { Router } from './router'
+import { joinPaths } from '../utils'
 
 /**
  * Auto-discover API route files from routes/ directory.
@@ -79,8 +81,8 @@ function discoverRouteFiles(dir: string, baseDir: string): Array<{ filePath: str
       results.push(...discoverRouteFiles(fullPath, baseDir))
     }
     else if (ROUTE_EXTENSIONS.includes(extname(entry.name))) {
-      // Compute prefix from file path relative to base dir
-      const relDir = dir === baseDir ? '' : dir.slice(baseDir.length)
+      // Compute prefix from file path relative to base dir (normalize Windows backslashes)
+      const relDir = dir === baseDir ? '' : dir.slice(baseDir.length).replace(/\\/g, '/')
       const name = basename(entry.name, extname(entry.name))
 
       // web.ts, index.ts → no filename prefix (root routes, Laravel convention)
@@ -102,7 +104,7 @@ function discoverRouteFiles(dir: string, baseDir: string): Array<{ filePath: str
  */
 async function loadRouteFile(router: Router, filePath: string, prefix: string, verbose: boolean): Promise<number> {
   try {
-    const mod = await import(filePath)
+    const mod = await import(pathToFileURL(filePath).href)
     let count = 0
     const routesBefore = (router as any).routes?.length || 0
 
@@ -117,13 +119,13 @@ async function loadRouteFile(router: Router, filePath: string, prefix: string, v
       }
       count = ((router as any).routes?.length || 0) - routesBefore
     }
-    // Pattern 2: named 'routes' export is an array of { method, path, handler }
+    // Pattern 2: named 'routes' export is an array of { method, path, handler, name?, middleware? }
     else if (Array.isArray(mod.routes)) {
       for (const route of mod.routes) {
         const method = (route.method || 'GET').toLowerCase()
-        const path = `${prefix}${route.path}`
+        const path = prefix ? joinPaths(prefix, route.path || '/') : (route.path || '/')
         if (typeof (router as any)[method] === 'function') {
-          await (router as any)[method](path, route.handler)
+          await (router as any)[method](path, route.handler, route.type, route.name, route.middleware)
           count++
         }
       }

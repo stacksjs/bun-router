@@ -46,10 +46,11 @@ export class MiddlewareGroupRegistry {
   }
 
   /**
-   * Get middleware for a group
+   * Get middleware for a group (defensive copy)
    */
   get(name: string): (MiddlewareReference | MiddlewareHandler)[] {
-    return this.groups.get(name) || []
+    const group = this.groups.get(name)
+    return group ? [...group] : []
   }
 
   /**
@@ -75,14 +76,26 @@ export class MiddlewareGroupRegistry {
    * declares its aliases in `RouterTypeRegistry` lists its group names there
    * too.
    */
-  resolve(middleware: MiddlewareReference | MiddlewareHandler): (MiddlewareReference | MiddlewareHandler)[] {
+  resolve(
+    middleware: MiddlewareReference | MiddlewareHandler,
+    visited: Set<string> = new Set(),
+  ): (MiddlewareReference | MiddlewareHandler)[] {
     if (typeof middleware === 'function') {
       return [middleware]
     }
 
-    // Check if it's a group name
-    if (this.groups.has(middleware)) {
-      return this.get(middleware)
+    // Recursively expand nested groups with cycle detection
+    if (typeof middleware === 'string' && this.groups.has(middleware)) {
+      if (visited.has(middleware)) {
+        throw new Error(`Circular middleware group reference detected: "${middleware}"`)
+      }
+      const nextVisited = new Set(visited)
+      nextVisited.add(middleware)
+      const expanded: (MiddlewareReference | MiddlewareHandler)[] = []
+      for (const item of this.groups.get(middleware)!) {
+        expanded.push(...this.resolve(item, nextVisited))
+      }
+      return expanded
     }
 
     // It's an individual middleware reference
@@ -90,7 +103,7 @@ export class MiddlewareGroupRegistry {
   }
 
   /**
-   * Resolve multiple middleware references, expanding groups
+   * Resolve multiple middleware references, expanding groups recursively
    */
   resolveAll(middleware: (MiddlewareReference | MiddlewareHandler)[]): (MiddlewareReference | MiddlewareHandler)[] {
     const resolved: (MiddlewareReference | MiddlewareHandler)[] = []
@@ -123,10 +136,17 @@ export class MiddlewareGroupRegistry {
   /**
    * Remove middleware from the global stack
    */
-  removeGlobal(middleware: string): this {
-    this.globalMiddleware = this.globalMiddleware.filter(mw =>
-      typeof mw === 'string' ? mw !== middleware : true,
-    )
+  removeGlobal(middleware: string | MiddlewareHandler): this {
+    this.globalMiddleware = this.globalMiddleware.filter((mw) => {
+      if (typeof middleware === 'function') {
+        return mw !== middleware
+      }
+      if (typeof mw === 'string') {
+        const baseName = mw.includes(':') ? mw.slice(0, mw.indexOf(':')) : mw
+        return mw !== middleware && baseName !== middleware
+      }
+      return mw.name !== middleware
+    })
     return this
   }
 
@@ -151,11 +171,16 @@ export class MiddlewareGroupRegistry {
    * Sort middleware by priority
    */
   sortByPriority(middleware: (MiddlewareReference | MiddlewareHandler)[]): (MiddlewareReference | MiddlewareHandler)[] {
+    const getName = (mw: MiddlewareReference | MiddlewareHandler): string => {
+      if (typeof mw === 'string') {
+        const colon = mw.indexOf(':')
+        return colon === -1 ? mw : mw.slice(0, colon)
+      }
+      return mw.name || ''
+    }
     return [...middleware].sort((a, b) => {
-      const nameA = typeof a === 'string' ? a.split(':')[0] : ''
-      const nameB = typeof b === 'string' ? b.split(':')[0] : ''
-      const priorityA = this.middlewarePriority.get(nameA) ?? 100
-      const priorityB = this.middlewarePriority.get(nameB) ?? 100
+      const priorityA = this.middlewarePriority.get(getName(a)) ?? 100
+      const priorityB = this.middlewarePriority.get(getName(b)) ?? 100
       return priorityA - priorityB
     })
   }
@@ -163,7 +188,7 @@ export class MiddlewareGroupRegistry {
   // ─── Route-Level Exclusions ────────────────────────────────────
 
   /**
-   * Filter middleware by applying except/only rules.
+   * Filter middleware by applying except/only rules (both may be combined).
    *
    * @param middleware - Full middleware list
    * @param options - except or only filter
@@ -172,27 +197,32 @@ export class MiddlewareGroupRegistry {
     middleware: (MiddlewareReference | MiddlewareHandler)[],
     options: { except?: string[], only?: string[] },
   ): (MiddlewareReference | MiddlewareHandler)[] {
+    const getName = (mw: MiddlewareReference | MiddlewareHandler): string => {
+      if (typeof mw === 'string') {
+        const colon = mw.indexOf(':')
+        return colon === -1 ? mw : mw.slice(0, colon)
+      }
+      return mw.name || ''
+    }
+
+    let result = middleware
     if (options.only && options.only.length > 0) {
-      return middleware.filter((mw) => {
-        if (typeof mw === 'string') {
-          const name = mw.split(':')[0]
-          return options.only!.includes(name)
-        }
-        return false
+      const onlySet = new Set(options.only)
+      result = result.filter((mw) => {
+        const name = getName(mw)
+        return name !== '' && onlySet.has(name)
       })
     }
 
     if (options.except && options.except.length > 0) {
-      return middleware.filter((mw) => {
-        if (typeof mw === 'string') {
-          const name = mw.split(':')[0]
-          return !options.except!.includes(name)
-        }
-        return true // Keep function middleware when using except
+      const exceptSet = new Set(options.except)
+      result = result.filter((mw) => {
+        const name = getName(mw)
+        return name === '' || !exceptSet.has(name)
       })
     }
 
-    return middleware
+    return result
   }
 
   /**

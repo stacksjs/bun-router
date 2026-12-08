@@ -108,28 +108,8 @@ export class RouteCompiler {
     return true
   }
 
-  /**
-   * Pre-compile route patterns for faster matching
-   */
   // Pattern cache for memory optimization
   private patternCache: Map<string, { exec: (url: URL) => PatternMatchResult | null }> = new Map()
-
-  /**
-   * Extract parameter names from a route path
-   */
-  private extractParamNames(path: string): string[] {
-    const paramNames: string[] = []
-    const regex = /\{([^}:]+)(?::[^}]+)?\}/g
-
-    // Using a safe approach to avoid lint error with assignment in while condition
-    let tempMatch: RegExpExecArray | null
-    // eslint-disable-next-line no-cond-assign
-    while (tempMatch = regex.exec(path)) {
-      paramNames.push(tempMatch[1].replace('?', ''))
-    }
-
-    return paramNames
-  }
 
   /**
    * Pre-compile route patterns for faster matching
@@ -245,8 +225,9 @@ export class RouteCompiler {
 
     let regexPattern = withTokens.replace(/[.+*?^${}()|[\]\\]/g, '\\$&')
 
-    // Convert placeholder tokens to named capture groups. Optional params
-    // (`{id?}`) make both the parameter and its leading slash optional.
+    // Convert placeholder tokens to positional capture groups so parameter names
+    // with hyphens (e.g. `{user-id}`) work without throwing Invalid capture group name.
+    const captureNames: string[] = []
     regexPattern = regexPattern.replace(/\/?\u0000(\d+)\u0000/g, (token, idx: string) => {
       const inner = paramTokens[Number(idx)]
       const isOptional = inner.endsWith('?')
@@ -255,7 +236,8 @@ export class RouteCompiler {
       const name = colonIndex === -1 ? core : core.slice(0, colonIndex)
       const inlinePattern = colonIndex === -1 ? undefined : core.slice(colonIndex + 1)
       const pattern = constraints?.[name] ?? inlinePattern ?? '[^/]+'
-      const group = `(?<${name}>${pattern})`
+      captureNames.push(name)
+      const group = `(${pattern})`
       const leadingSlash = token.startsWith('/') ? '/' : ''
       return isOptional ? `(?:${leadingSlash}${group})?` : `${leadingSlash}${group}`
     })
@@ -263,8 +245,10 @@ export class RouteCompiler {
     // The catch-all goes back on last, unescaped and crossing separators.
     // It requires at least one character, so `/files/*` still declines
     // `/files` and `/files/` exactly as it did before it was compiled.
-    if (catchAll !== null)
-      regexPattern += `(?<${catchAll}>${constraints?.[catchAll] ?? '.+'})`
+    if (catchAll !== null) {
+      captureNames.push(catchAll)
+      regexPattern += `(${constraints?.[catchAll] ?? '.+'})`
+    }
 
     const regex = new RegExp(`^${regexPattern}$`)
 
@@ -274,9 +258,14 @@ export class RouteCompiler {
         if (!match)
           return null
 
-        return {
-          groups: match.groups || {},
+        const groups: Record<string, string> = {}
+        for (let i = 0; i < captureNames.length; i++) {
+          const val = match[i + 1]
+          if (val !== undefined) {
+            groups[captureNames[i]!] = val
+          }
         }
+        return { groups }
       },
     }
   }
@@ -322,8 +311,9 @@ export class RouteCompiler {
       }
     }
 
-    // Cache the result if enabled
-    if (cacheKey !== undefined) {
+    // Cache matched results only (skip caching 404 misses so random-URL floods
+    // never evict hot dynamic routes from matchCache)
+    if (cacheKey !== undefined && cachedEntry !== null) {
       this.addToCache(cacheKey, cachedEntry)
     }
 
@@ -617,7 +607,6 @@ export class RouteCompiler {
     }
 
     const maxLength = Math.max(segments1.length, segments2.length)
-    let potentialOverlap = true
 
     for (let i = 0; i < maxLength; i++) {
       const seg1 = i < segments1.length ? segments1[i] : null
@@ -642,23 +631,6 @@ export class RouteCompiler {
           return false
         }
       }
-      // Check for parameter constraints
-      else if (seg1.type === 'parameter' && seg2.type === 'parameter') {
-        // If both have patterns/constraints, check if they're mutually exclusive
-        if (seg1.pattern && seg2.pattern) {
-          // Simple check: if patterns are different, assume they might overlap
-          // A more sophisticated check would analyze the regex patterns
-          if (seg1.pattern.toString() === seg2.pattern.toString()) {
-            potentialOverlap = true
-          }
-        }
-
-        // If parameter names are the same, they likely represent the same entity
-        // This is a heuristic that helps identify conflicts
-        if (seg1.paramName === seg2.paramName) {
-          potentialOverlap = true
-        }
-      }
       // One static, one parameter
       else if (
         (seg1.type === 'static' && seg2.type === 'parameter')
@@ -680,7 +652,7 @@ export class RouteCompiler {
       }
     }
 
-    return potentialOverlap
+    return true
   }
 
   /**

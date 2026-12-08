@@ -212,6 +212,13 @@ export class Router {
     const cleanPrefix = prefix === '/' ? '' : (prefix.endsWith('/') ? prefix.slice(0, -1) : prefix)
     const addFn = (this as any).addRoute ? (this as any).addRoute.bind(this) : this.registerRoute.bind(this)
 
+    // Temporarily suppress webPrefix/apiPrefix so sub-router routes (whose paths
+    // are already finalized) are not double-prefixed on mount.
+    const prevWebPrefix = this.config.webPrefix
+    const prevApiPrefix = this.config.apiPrefix
+    this.config.webPrefix = ''
+    this.config.apiPrefix = ''
+
     const mountRoute = (route: Route) => {
       const combinedPath = cleanPrefix ? joinPaths(cleanPrefix, route.path) : route.path
       const combinedMiddleware = [
@@ -219,26 +226,49 @@ export class Router {
         ...(route.middleware || []),
       ]
       addFn(route.method, combinedPath, route.handler, undefined, route.name, combinedMiddleware)
-      if (route.constraints && !Array.isArray(route.constraints) && typeof (this as any).where === 'function') {
-        ;(this as any).where(route.constraints)
-      }
-    }
-
-    for (const route of subRouter.routes) {
-      mountRoute(route)
-    }
-
-    for (const [domainPattern, domainRoutes] of Object.entries(subRouter.domains)) {
-      const prevDomain = this.currentDomain
-      this.currentDomain = domainPattern
-      try {
-        for (const route of domainRoutes) {
-          mountRoute(route)
+      const lastRoutes = (this as any)._lastRegisteredRoutes as Route[] | undefined
+      const added = lastRoutes?.[lastRoutes.length - 1]
+      if (added) {
+        if (route.nativeDispatch === false) {
+          added.nativeDispatch = false
+          const staticMap = this.staticResponses.get(added.path)
+          if (staticMap) {
+            staticMap.delete(added.method)
+            if (staticMap.size === 0)
+              this.staticResponses.delete(added.path)
+          }
+        }
+        if (Array.isArray(route.constraints)) {
+          added.constraints = [...route.constraints]
         }
       }
-      finally {
-        this.currentDomain = prevDomain
+      if (route.constraints && !Array.isArray(route.constraints) && typeof (this as any).where === 'function') {
+        const whereFn = (this as any).where.bind(this)
+        whereFn(route.constraints)
       }
+    }
+
+    try {
+      for (const route of subRouter.routes) {
+        mountRoute(route)
+      }
+
+      for (const [domainPattern, domainRoutes] of Object.entries(subRouter.domains)) {
+        const prevDomain = this.currentDomain
+        this.currentDomain = domainPattern
+        try {
+          for (const route of domainRoutes) {
+            mountRoute(route)
+          }
+        }
+        finally {
+          this.currentDomain = prevDomain
+        }
+      }
+    }
+    finally {
+      this.config.webPrefix = prevWebPrefix
+      this.config.apiPrefix = prevApiPrefix
     }
 
     return this
@@ -926,12 +956,27 @@ export class Router {
       }
     }
 
-    // Dynamic routes: a single pass over the candidate pool covers exact,
-    // pattern, and wildcard matches for every method at once (the old
-    // implementation re-scanned the table once per HTTP method)
-    const potentialRoutes: Route[] = domain && this.domains[domain]
-      ? this.domains[domain]
-      : this.routes
+    // Flush any deferred `.where()` constraint updates before inspecting route.pattern
+    if ((this as any)._trieDirty && typeof (this as any).rebuildRouteCompiler === 'function') {
+      ;(this as any)._trieDirty = false
+      ;(this as any).rebuildRouteCompiler()
+    }
+
+    // Dynamic routes: scan ALL matching domain patterns (exact, wildcard *.example.com,
+    // and {tenant}.example.com) PLUS global routes (matching `matchRoute` fallback semantics).
+    const potentialRoutes: Route[] = []
+    if (domain && this._hasDomainRoutes) {
+      const matchDomainFn = (this as any).matchDomain as ((p: string, h: string) => boolean) | undefined
+      for (const [pattern, domainRoutes] of Object.entries(this.domains)) {
+        const matches = matchDomainFn
+          ? matchDomainFn.call(this, pattern, domain)
+          : pattern.toLowerCase() === domain.toLowerCase()
+        if (matches) {
+          potentialRoutes.push(...domainRoutes)
+        }
+      }
+    }
+    potentialRoutes.push(...this.routes)
 
     for (const route of potentialRoutes) {
       // Once a method is backed by a concrete route there is nothing left to

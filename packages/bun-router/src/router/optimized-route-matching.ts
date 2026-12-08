@@ -1,6 +1,25 @@
 import type { HTTPMethod, MatchResult, Route } from '../types'
 import type { Router } from './router'
+import { decodeParam } from '../utils/decode-param'
 import { RouteCompiler } from './route-compiler'
+
+function decodeParamsRecord(raw: Record<string, string> | undefined): Record<string, string> {
+  if (!raw)
+    return {}
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== undefined) {
+      out[k] = typeof v === 'string' && v.includes('%') ? decodeParam(v) : v
+    }
+  }
+  return out
+}
+
+function cloneMatchResult(result: MatchResult | undefined): MatchResult | undefined {
+  if (!result)
+    return undefined
+  return { route: result.route, params: { ...result.params } }
+}
 
 /**
  * Optimized route matching extension for Router class
@@ -77,8 +96,9 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
         }
 
         // Only fall back to linear scan if routes were pushed directly into `this.routes`
-        // outside `addRoute()` (avoiding O(2N) scans on every normal 404!)
-        if (this.routes.length > this.routeCompiler.routeCount) {
+        // outside `addRoute()` (ignoring duplicate global routes already rejected by RouteCompiler)
+        const expectedCompiled = this.routes.length - (this._duplicateGlobalRouteCount || 0)
+        if (expectedCompiled > this.routeCompiler.routeCount) {
           const fallback = this.fallbackMatchRoute(normalizedPath, method, undefined, true, false)
           if (fallback) {
             return fallback
@@ -110,9 +130,9 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
         // Generate cache key
         const cacheKey = `${domain || ''}:${domainOnly ? 'd' : 'g'}:${method}:${pathname}`
 
-        // Check legacy cache first
+        // Check legacy cache first — always hand each request its own params copy
         if (this.routeCache.has(cacheKey)) {
-          return this.routeCache.get(cacheKey)
+          return cloneMatchResult(this.routeCache.get(cacheKey))
         }
 
         // Bound the legacy cache
@@ -157,9 +177,9 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
               if (route.method === method && route.pattern) {
                 const match = route.pattern.exec(urlLike)
                 if (match) {
-                  const result = { route, params: { ...domainParams, ...match.pathname.groups } }
+                  const result = { route, params: { ...domainParams, ...decodeParamsRecord(match.pathname.groups) } }
                   this.routeCache.set(cacheKey, result)
-                  return result
+                  return cloneMatchResult(result)
                 }
               }
             }
@@ -176,7 +196,7 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
           if (route.method === method && route.path === pathname) {
             const result = { route, params: {} }
             this.routeCache.set(cacheKey, result)
-            return result
+            return cloneMatchResult(result)
           }
         }
 
@@ -185,9 +205,9 @@ export function registerOptimizedRouteMatching(RouterClass: typeof Router): void
           if (route.method === method && route.pattern) {
             const match = route.pattern.exec(urlLike)
             if (match) {
-              const result = { route, params: match.pathname.groups }
+              const result = { route, params: decodeParamsRecord(match.pathname.groups) }
               this.routeCache.set(cacheKey, result)
-              return result
+              return cloneMatchResult(result)
             }
           }
         }

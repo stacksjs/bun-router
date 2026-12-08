@@ -213,6 +213,25 @@ export async function resolveHandler(
 const resolvedStringHandlerCache = new Map<string, (req: EnhancedRequest) => Promise<Response>>()
 const FORBIDDEN_METHOD_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'])
 
+function isControllerMethodRef(handlerPath: string): boolean {
+  const atIdx = handlerPath.lastIndexOf('@')
+  // Ignore scoped package specifiers like `@acme/handlers/user`
+  return atIdx > 0 && !handlerPath.slice(atIdx + 1).includes('/')
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function')
+    && value !== null
+    && typeof (value as PromiseLike<unknown>).then === 'function'
+}
+
+/**
+ * Clear the resolved string handler cache (useful for tests & hot reload).
+ */
+export function clearResolvedHandlerCache(): void {
+  resolvedStringHandlerCache.clear()
+}
+
 /**
  * Resolves a string-based handler (cached after first successful import)
  */
@@ -232,9 +251,11 @@ async function resolveStringHandler(
 
   let invoker: (r: EnhancedRequest) => Promise<Response>
 
-  // Check if it's a Controller@method pattern
-  if (handlerPath.includes('@')) {
-    const [controllerName, methodName] = handlerPath.split('@')
+  // Check if it's a Controller@method pattern (not a scoped package like @scope/pkg)
+  if (isControllerMethodRef(handlerPath)) {
+    const atIdx = handlerPath.lastIndexOf('@')
+    const controllerName = handlerPath.slice(0, atIdx)
+    const methodName = handlerPath.slice(atIdx + 1)
     if (!methodName || FORBIDDEN_METHOD_NAMES.has(methodName)) {
       throw new TypeError(`Invalid controller method name "${methodName}"`)
     }
@@ -351,7 +372,7 @@ export function createHandlerInvoker(
       const result = handler(req)
       if (result instanceof Response)
         return result
-      return result instanceof Promise ? result.then(wrapResponse) : wrapResponse(result)
+      return isThenable(result) ? Promise.resolve(result).then(wrapResponse) : wrapResponse(result)
     }
   }
 
@@ -366,7 +387,18 @@ export function createHandlerInvoker(
       const result = new HandlerClass().handle(req)
       if (result instanceof Response)
         return result
-      return result instanceof Promise ? result.then(wrapResponse) : wrapResponse(result)
+      return isThenable(result) ? Promise.resolve(result).then(wrapResponse) : wrapResponse(result)
+    }
+  }
+
+  // Object instances with a handle() method
+  if (handler && typeof handler === 'object' && 'handle' in handler && typeof (handler as { handle?: unknown }).handle === 'function') {
+    const handlerObj = handler as { handle: (req: EnhancedRequest) => unknown }
+    return (req: EnhancedRequest) => {
+      const result = handlerObj.handle(req)
+      if (result instanceof Response)
+        return result
+      return isThenable(result) ? Promise.resolve(result).then(wrapResponse) : wrapResponse(result)
     }
   }
 

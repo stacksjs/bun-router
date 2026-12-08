@@ -2,6 +2,7 @@ import type { ActionHandler, EnhancedRequest, MiddlewareHandler, MiddlewareRefer
 import type { Router } from './router'
 import { registerNamedRoute } from '../url'
 import { extractParamNames, joinPaths, matchPath } from '../utils'
+import { middlewareGroups } from './middleware-groups'
 
 /**
  * HTTP methods extension for Router class
@@ -64,9 +65,16 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
             }
           }
 
-          // Resolve every group middleware item (supports string aliases like 'auth', 'throttle:60,1')
+          // Resolve every group middleware item (supports group names & string aliases like 'auth', 'throttle:60,1')
           if (this.currentGroup.middleware && this.currentGroup.middleware.length > 0) {
-            for (const middlewareItem of this.currentGroup.middleware) {
+            const expandedGroupMw = middlewareGroups.resolveAll(
+              Array.isArray(this.currentGroup.middleware) ? this.currentGroup.middleware : [this.currentGroup.middleware],
+            )
+            for (const middlewareItem of expandedGroupMw) {
+              if (typeof middlewareItem === 'string' && this.middlewareGroups?.has(middlewareItem)) {
+                routeMiddleware.push(...this.middlewareGroups.get(middlewareItem)!)
+                continue
+              }
               const resolved = this.resolveMiddleware(middlewareItem)
               if (resolved) {
                 routeMiddleware.push(resolved)
@@ -77,7 +85,12 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
 
         // Apply route-specific middleware if provided
         if (middleware && middleware.length > 0) {
-          for (const middlewareItem of middleware) {
+          const expandedRouteMw = middlewareGroups.resolveAll(middleware)
+          for (const middlewareItem of expandedRouteMw) {
+            if (typeof middlewareItem === 'string' && this.middlewareGroups?.has(middlewareItem)) {
+              routeMiddleware.push(...this.middlewareGroups.get(middlewareItem)!)
+              continue
+            }
             const resolved = this.resolveMiddleware(middlewareItem)
             if (resolved) {
               routeMiddleware.push(resolved)
@@ -183,6 +196,9 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
           this.domains[domain].push(route)
         }
         else {
+          if (alreadyRegistered) {
+            this._duplicateGlobalRouteCount = (this._duplicateGlobalRouteCount || 0) + 1
+          }
           this.routes.push(route)
         }
 
