@@ -251,12 +251,15 @@ export class Router {
     const middlewareHandlers: MiddlewareHandler[] = []
 
     for (const middlewareName of middlewareNames) {
-      const [name, params] = middlewareName.split(':')
-      const middlewareFactory = this.namedMiddleware.get(name)
+      const colonIdx = middlewareName.indexOf(':')
+      const mwName = colonIdx === -1 ? middlewareName : middlewareName.slice(0, colonIdx)
+      const params = colonIdx === -1 ? undefined : middlewareName.slice(colonIdx + 1)
+      const middlewareFactory = this.namedMiddleware.get(mwName)
 
-      if (middlewareFactory) {
-        middlewareHandlers.push(middlewareFactory(params))
+      if (!middlewareFactory) {
+        throw new Error(`Unknown middleware: ${mwName}`)
       }
+      middlewareHandlers.push(middlewareFactory(params))
     }
 
     this.middlewareGroups.set(name, middlewareHandlers)
@@ -282,7 +285,9 @@ export class Router {
    * Apply middleware with parameters
    */
   middleware(middlewareName: string): MiddlewareBuilder {
-    const [name, params] = middlewareName.split(':')
+    const colonIdx = middlewareName.indexOf(':')
+    const name = colonIdx === -1 ? middlewareName : middlewareName.slice(0, colonIdx)
+    const params = colonIdx === -1 ? undefined : middlewareName.slice(colonIdx + 1)
     const middlewareFactory = this.namedMiddleware.get(name)
 
     if (!middlewareFactory) {
@@ -1666,19 +1671,29 @@ export class ConditionalBuilder {
     private condition: MiddlewareCondition,
   ) {}
 
-  middleware(middlewareName: string): this {
-    const [name, params] = middlewareName.split(':')
-    const middlewareFactory = (this.router as any).namedMiddleware.get(name)
+  middleware(middleware: string | MiddlewareHandler): this {
+    let middlewareHandler: MiddlewareHandler
+    if (typeof middleware === 'function') {
+      middlewareHandler = middleware
+    }
+    else {
+      const colonIdx = middleware.indexOf(':')
+      const name = colonIdx === -1 ? middleware : middleware.slice(0, colonIdx)
+      const params = colonIdx === -1 ? undefined : middleware.slice(colonIdx + 1)
+      const middlewareFactory = (this.router as any).namedMiddleware.get(name)
 
-    if (!middlewareFactory) {
-      throw new Error(`Unknown middleware: ${name}`)
+      if (!middlewareFactory) {
+        throw new Error(`Unknown middleware: ${name}`)
+      }
+      middlewareHandler = middlewareFactory(params)
     }
 
-    const middlewareHandler = middlewareFactory(params);
-    (this.router as any).conditionalMiddleware.push({
+    const r = this.router as any
+    r.conditionalMiddleware.push({
       condition: this.condition,
       middleware: [middlewareHandler],
     })
+    r._mwEpoch = (r._mwEpoch || 0) + 1
 
     return this
   }
@@ -1693,21 +1708,38 @@ export class MiddlewareBuilder {
     private middleware: MiddlewareHandler[],
   ) {}
 
-  get(_path: string, _handler: RouteHandler): this {
-    // This would integrate with the router's route registration
+  private register(method: string, path: string, handler: RouteHandler): this {
+    const r = this.router as any
+    r.addRoute(method, path, handler, undefined, undefined, this.middleware)
     return this
   }
 
-  post(_path: string, _handler: RouteHandler): this {
-    return this
+  get(path: string, handler: RouteHandler): this {
+    return this.register('GET', path, handler)
   }
 
-  put(_path: string, _handler: RouteHandler): this {
-    return this
+  post(path: string, handler: RouteHandler): this {
+    return this.register('POST', path, handler)
   }
 
-  delete(_path: string, _handler: RouteHandler): this {
-    return this
+  put(path: string, handler: RouteHandler): this {
+    return this.register('PUT', path, handler)
+  }
+
+  patch(path: string, handler: RouteHandler): this {
+    return this.register('PATCH', path, handler)
+  }
+
+  delete(path: string, handler: RouteHandler): this {
+    return this.register('DELETE', path, handler)
+  }
+
+  options(path: string, handler: RouteHandler): this {
+    return this.register('OPTIONS', path, handler)
+  }
+
+  head(path: string, handler: RouteHandler): this {
+    return this.register('HEAD', path, handler)
   }
 }
 
@@ -1720,21 +1752,38 @@ export class RouteGroupBuilder {
     private middleware: MiddlewareHandler[],
   ) {}
 
-  get(_path: string, _handler: RouteHandler): this {
-    // This would integrate with the router's route registration
+  private register(method: string, path: string, handler: RouteHandler): this {
+    const r = this.router as any
+    r.addRoute(method, path, handler, undefined, undefined, this.middleware)
     return this
   }
 
-  post(_path: string, _handler: RouteHandler): this {
-    return this
+  get(path: string, handler: RouteHandler): this {
+    return this.register('GET', path, handler)
   }
 
-  put(_path: string, _handler: RouteHandler): this {
-    return this
+  post(path: string, handler: RouteHandler): this {
+    return this.register('POST', path, handler)
   }
 
-  delete(_path: string, _handler: RouteHandler): this {
-    return this
+  put(path: string, handler: RouteHandler): this {
+    return this.register('PUT', path, handler)
+  }
+
+  patch(path: string, handler: RouteHandler): this {
+    return this.register('PATCH', path, handler)
+  }
+
+  delete(path: string, handler: RouteHandler): this {
+    return this.register('DELETE', path, handler)
+  }
+
+  options(path: string, handler: RouteHandler): this {
+    return this.register('OPTIONS', path, handler)
+  }
+
+  head(path: string, handler: RouteHandler): this {
+    return this.register('HEAD', path, handler)
   }
 }
 
@@ -1781,7 +1830,12 @@ export function applyRequestEnhancements(
   req: Request | EnhancedRequest,
   params: Record<string, string> = {},
 ): EnhancedRequest {
-  if (typeof (req as any).bearerToken === 'function')
+  if (typeof (req as any).bearerToken === 'function') {
+    if (Object.keys(params).length > 0) {
+      const enhanced = req as EnhancedRequest
+      enhanced.params = { ...(enhanced.params || {}), ...params }
+    }
     return req as EnhancedRequest
+  }
   return getEnhancementHost().enhanceRequest(req as Request, params)
 }

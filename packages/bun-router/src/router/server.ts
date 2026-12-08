@@ -168,13 +168,46 @@ function buildServeRoutes(
     ? (router._buildNativeRoutes() ?? {})
     : {}
 
-  // Never bypass global middleware (auth, CORS, rate limit, security headers) with
-  // static prebuilt Responses in Bun's native route table!
-  if (router.globalMiddleware.length === 0) {
+  // Never bypass global or conditional middleware (auth, CORS, rate limit, security headers)
+  // with static prebuilt Responses in Bun's native route table!
+  const hasConditionalMw = Boolean((router as any).conditionalMiddleware?.length)
+  if (router.globalMiddleware.length === 0 && !hasConditionalMw) {
+    // Index all registered methods per exact static path so we never place a
+    // single-method static Response into `Bun.serve({ routes })` when another
+    // HTTP method on that exact path uses a dynamic handler (which Bun would
+    // otherwise intercept with a bare 405 before `fetch()` runs).
+    const registeredMethodsByPath = new Map<string, Set<string>>()
+    for (const r of router.routes as Route[]) {
+      if (r.domain)
+        continue
+      let set = registeredMethodsByPath.get(r.path)
+      if (!set) {
+        set = new Set<string>()
+        registeredMethodsByPath.set(r.path, set)
+      }
+      set.add(r.method)
+    }
+
     const preflightHandler = router.config.preflight ?? corsPreflightResponse
     for (const [path, methodResponses] of router.staticResponses) {
       if (userStaticRoutes?.[path])
         continue
+      // Verify every sibling HTTP method registered on this path is covered by
+      // either `methodResponses` or an already-built native route handler.
+      const siblingMethods = registeredMethodsByPath.get(path)
+      const existingNative = routes[path]
+      let hasUncoveredSibling = false
+      if (siblingMethods) {
+        for (const m of siblingMethods) {
+          if (!methodResponses.has(m) && !existingNative?.[m]) {
+            hasUncoveredSibling = true
+            break
+          }
+        }
+      }
+      if (hasUncoveredSibling)
+        continue
+
       const entry = routes[path] ??= {}
       for (const [method, response] of methodResponses) {
         entry[method] = response
@@ -201,13 +234,56 @@ function dispatchNativeRoute(
   req: Request & { params?: Record<string, string> },
 ): Response | Promise<Response> {
   const { router, route, isWildcard } = context
-  let params: Record<string, string> = req.params ?? {}
+  const drainState = router as unknown as {
+    _draining?: boolean
+    _inFlightRequests?: number
+    _drainWaiters?: Array<() => void>
+  }
+  if (drainState._draining) {
+    return new Response('Service Unavailable', {
+      status: 503,
+      headers: { Connection: 'close' },
+    })
+  }
+
+  drainState._inFlightRequests = (drainState._inFlightRequests || 0) + 1
+  const onFinish = () => {
+    drainState._inFlightRequests = Math.max(0, (drainState._inFlightRequests || 1) - 1)
+    if (drainState._inFlightRequests === 0 && drainState._drainWaiters && drainState._drainWaiters.length > 0) {
+      const waiters = drainState._drainWaiters.splice(0)
+      for (const wake of waiters) wake()
+    }
+  }
+
+  const rawParams = req.params
+  let params: Record<string, string> = {}
+  if (rawParams) {
+    let needsDecode = false
+    for (const k in rawParams) {
+      const v = rawParams[k]
+      if (typeof v === 'string' && v.includes('%')) {
+        needsDecode = true
+        break
+      }
+    }
+    if (needsDecode) {
+      for (const k in rawParams) {
+        const v = rawParams[k]
+        params[k] = typeof v === 'string' && v.includes('%') ? decodeParam(v) : v
+      }
+    }
+    else {
+      params = rawParams
+    }
+  }
+
   if (isWildcard) {
-    // Bun doesn't expose the wildcard remainder as a param; decode each
-    // segment identically to RouteTrie.paramsFor without allocating `new URL()`.
-    const pathname = getRequestPathname(req.url)
+    // Bun doesn't expose the wildcard remainder as a param; normalize consecutive
+    // slashes and decode each segment identically to RouteTrie.paramsFor.
+    const rawPathname = getRequestPathname(req.url)
+    const pathname = rawPathname.includes('//') ? rawPathname.replace(/\/{2,}/g, '/') : rawPathname
     const basePath = route.path === '*' ? '/' : route.path.slice(0, -1)
-    const rawRest = pathname.slice(basePath.length)
+    const rawRest = pathname.startsWith(basePath) ? pathname.slice(basePath.length) : ''
     const decodedRest = rawRest
       ? (rawRest.includes('%') ? rawRest.split('/').map(decodeParam).join('/') : rawRest)
       : ''
@@ -219,15 +295,26 @@ function dispatchNativeRoute(
     response = router._dispatchMatchedRoute(route, req, params)
   }
   catch (error) {
-    return finishNativeRouteError(router, req, error)
+    const errRes = finishNativeRouteError(router, req, error)
+    if (errRes instanceof Promise)
+      return errRes.finally(onFinish)
+    onFinish()
+    return errRes
   }
 
-  return response instanceof Promise
-    ? response.then(
-        resolved => finalizeResponse(resolved, req, router.config.compression),
-        error => finishNativeRouteError(router, req, error),
-      )
-    : finalizeResponse(response, req, router.config.compression)
+  if (response instanceof Promise) {
+    return response.then(
+      resolved => finalizeResponse(resolved, req, router.config.compression),
+      error => finishNativeRouteError(router, req, error),
+    ).finally(onFinish)
+  }
+
+  const finalized = finalizeResponse(response, req, router.config.compression)
+  if (finalized instanceof Promise) {
+    return finalized.finally(onFinish)
+  }
+  onFinish()
+  return finalized
 }
 
 // Helpers that frameworks layered on bun-router treat as guaranteed but
@@ -364,6 +451,7 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         }
 
         // Start the server
+        this._draining = false
         this.serverInstance = Bun.serve(serverOptions)
         // Middleware holding only a request asks this server for its socket peer.
         registerPeerSource(this.serverInstance)
@@ -398,32 +486,39 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         const drainTimeoutMs = typeof options === 'object' ? (options.drainTimeoutMs ?? 0) : 0
         const onShutdown = typeof options === 'object' ? options.onShutdown : undefined
 
-        if (drainTimeoutMs > 0 && (this._inFlightRequests || 0) > 0) {
-          await new Promise<void>((resolveDrain) => {
-            let settled = false
-            const done = () => {
-              if (!settled) {
-                settled = true
-                clearTimeout(timer)
-                resolveDrain()
+        // Stop admitting new requests while draining in-flight traffic and running hooks
+        this._draining = true
+        try {
+          if (drainTimeoutMs > 0 && (this._inFlightRequests || 0) > 0) {
+            await new Promise<void>((resolveDrain) => {
+              let settled = false
+              const done = () => {
+                if (!settled) {
+                  settled = true
+                  clearTimeout(timer)
+                  resolveDrain()
+                }
               }
-            }
-            const timer = setTimeout(done, drainTimeoutMs)
-            timer.unref?.()
-            const waiters: Array<() => void> = (this._drainWaiters ??= [])
-            waiters.push(done)
-          })
-        }
+              const timer = setTimeout(done, drainTimeoutMs)
+              timer.unref?.()
+              const waiters: Array<() => void> = (this._drainWaiters ??= [])
+              waiters.push(done)
+            })
+          }
 
-        if (onShutdown) {
-          await onShutdown()
-        }
+          if (onShutdown) {
+            await onShutdown()
+          }
 
-        if (this.serverInstance) {
-          const srv = this.serverInstance
-          this.serverInstance = null
-          unregisterPeerSource(srv)
-          await srv.stop(closeActiveConnections)
+          if (this.serverInstance) {
+            const srv = this.serverInstance
+            this.serverInstance = null
+            unregisterPeerSource(srv)
+            await srv.stop(closeActiveConnections)
+          }
+        }
+        finally {
+          this._draining = false
         }
       },
       writable: true,
@@ -446,9 +541,12 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         const port = this.serverInstance.port
         const hostname = this.serverInstance.hostname
 
-        // Close the current server cleanly before rebinding
-        unregisterPeerSource(this.serverInstance)
-        await this.serverInstance.stop()
+        // Close the current server cleanly and clear reference before rebinding
+        // so a failed Bun.serve() never leaves a stale stopped serverInstance.
+        const previousServer = this.serverInstance
+        this.serverInstance = null
+        unregisterPeerSource(previousServer)
+        await previousServer.stop()
 
         // Start a new server preserving TLS, idleTimeout, development, static, etc.
         const savedOptions = this._lastServeOptions || {}
@@ -490,8 +588,16 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         const self = this as unknown as {
           handleRequestImpl: (r: Request) => Response | Promise<Response>
           config?: { compression?: CompressionOptions }
+          _draining?: boolean
           _inFlightRequests?: number
           _drainWaiters?: Array<() => void>
+        }
+
+        if (self._draining) {
+          return new Response('Service Unavailable', {
+            status: 503,
+            headers: { Connection: 'close' },
+          })
         }
 
         self._inFlightRequests = (self._inFlightRequests || 0) + 1
@@ -544,32 +650,64 @@ export function registerServerHandling(RouterClass: typeof Router): void {
           _compiledChain?: (req: EnhancedRequest) => Response | null | Promise<Response | null>
           _chainEpoch?: number
           _chainMwLen?: number
+          _chainMwVersion?: number
+          _mwVersion?: number
         }
         const epoch: number = this._mwEpoch || 0
         const routeMwLen = route.middleware ? route.middleware.length : 0
+        const routeMwVersion = route._mwVersion || 0
         const globalMwLen = this.globalMiddleware.length
+        const condEntries = (this as any).conditionalMiddleware as Array<{
+          condition: (_req: EnhancedRequest) => boolean
+          middleware: any[]
+        }> | undefined
 
-        let chain = route._compiledChain
-        if (!chain || route._chainEpoch !== epoch || route._chainMwLen !== routeMwLen) {
-          // The handler's dispatch branch (function vs class vs string
-          // action) is resolved once here instead of per request
-          const invoke = createHandlerInvoker(route.handler, this.config)
+        let chain: ((_req: EnhancedRequest) => Response | null | Promise<Response | null>) | undefined
 
-          if (routeMwLen === 0 && globalMwLen === 0) {
-            // No middleware: the chain is the bare invoker — no
-            // closure tower, no next() allocations per request
-            chain = invoke
+        // Evaluate conditional middleware (from router.when(cond).middleware(...)) when registered
+        if (condEntries && condEntries.length > 0) {
+          const matchedConditional: any[] = []
+          for (const entry of condEntries) {
+            if (typeof entry.condition === 'function' && entry.condition(enhancedReq)) {
+              matchedConditional.push(...entry.middleware)
+            }
           }
-          else {
-            const middlewareStack = routeMwLen > 0
-              ? [...this.globalMiddleware, ...route.middleware]
-              : [...this.globalMiddleware]
-            middlewareStack.push((handlerReq: EnhancedRequest, _next: any) => invoke(handlerReq))
-            chain = resolveMiddlewareChain(this, middlewareStack)
+          if (matchedConditional.length > 0) {
+            const invoke = createHandlerInvoker(route.handler, this.config)
+            const stack = [
+              ...this.globalMiddleware,
+              ...matchedConditional,
+              ...(route.middleware || []),
+              (handlerReq: EnhancedRequest, _next: any) => invoke(handlerReq),
+            ]
+            chain = resolveMiddlewareChain(this, stack)
           }
-          route._compiledChain = chain
-          route._chainEpoch = epoch
-          route._chainMwLen = routeMwLen
+        }
+
+        if (!chain) {
+          chain = route._compiledChain
+          if (!chain || route._chainEpoch !== epoch || route._chainMwLen !== routeMwLen || route._chainMwVersion !== routeMwVersion) {
+            // The handler's dispatch branch (function vs class vs string
+            // action) is resolved once here instead of per request
+            const invoke = createHandlerInvoker(route.handler, this.config)
+
+            if (routeMwLen === 0 && globalMwLen === 0) {
+              // No middleware: the chain is the bare invoker — no
+              // closure tower, no next() allocations per request
+              chain = invoke
+            }
+            else {
+              const middlewareStack = routeMwLen > 0
+                ? [...this.globalMiddleware, ...route.middleware]
+                : [...this.globalMiddleware]
+              middlewareStack.push((handlerReq: EnhancedRequest, _next: any) => invoke(handlerReq))
+              chain = resolveMiddlewareChain(this, middlewareStack)
+            }
+            route._compiledChain = chain
+            route._chainEpoch = epoch
+            route._chainMwLen = routeMwLen
+            route._chainMwVersion = routeMwVersion
+          }
         }
 
         let response: Response | null | Promise<Response | null>
@@ -648,6 +786,60 @@ export function registerServerHandling(RouterClass: typeof Router): void {
           }
         }
 
+        // Pre-scan non-native routes (constrained, optional, opt-out, mixed segments)
+        // so broader native routes (wildcards / unconstrained params) never shadow them
+        // in Bun.serve's native route table (which runs BEFORE fetch).
+        const nonNativeRoutes: Route[] = []
+        for (const route of this.routes as Route[]) {
+          if (!NATIVE_METHODS.has(route.method))
+            continue
+          const isConstrained = Boolean(route.constraints && Object.keys(route.constraints).length > 0)
+          const isExcluded = route.nativeDispatch === false || isConstrained || !(route.handler instanceof Response) && !convertPath(route.path)
+          if (isExcluded) {
+            nonNativeRoutes.push(route)
+          }
+        }
+
+        const couldShadowNonNative = (bunPath: string, method: string): boolean => {
+          if (nonNativeRoutes.length === 0)
+            return false
+          const isWild = bunPath.endsWith('/*')
+          const wildPrefix = isWild ? (bunPath === '/*' ? '/' : bunPath.slice(0, -1)) : ''
+          const bunSegs = bunPath.split('/').filter(Boolean)
+
+          for (const nr of nonNativeRoutes) {
+            if (nr.method !== method && !(method === 'GET' && nr.method === 'HEAD'))
+              continue
+            if (isWild) {
+              if (wildPrefix === '/' || nr.path.startsWith(wildPrefix) || nr.path === wildPrefix.slice(0, -1)) {
+                return true
+              }
+              continue
+            }
+            if (!bunPath.includes(':'))
+              continue
+            const nrSegs = nr.path.split('/').filter(Boolean)
+            const nrHasOptOrWild = nr.path.includes('?') || nr.path.includes('*')
+            if (!nrHasOptOrWild && nrSegs.length !== bunSegs.length)
+              continue
+            let overlaps = true
+            const len = Math.min(bunSegs.length, nrSegs.length)
+            for (let i = 0; i < len; i++) {
+              const bs = bunSegs[i]!
+              const ns = nrSegs[i]!
+              if (ns === '*' || ns.startsWith('{') || bs.startsWith(':'))
+                continue
+              if (bs !== ns) {
+                overlaps = false
+                break
+              }
+            }
+            if (overlaps)
+              return true
+          }
+          return false
+        }
+
         const natives: Record<string, Record<string, (req: Request) => Response | Promise<Response>>> = {}
         // Bun resolves same-shape patterns by specificity, not by our
         // registration order — only the first registration of a given
@@ -672,6 +864,9 @@ export function registerServerHandling(RouterClass: typeof Router): void {
           }
           const bunPath = convertPath(route.path)
           if (!bunPath) {
+            continue
+          }
+          if (couldShadowNonNative(bunPath, route.method)) {
             continue
           }
 
@@ -718,7 +913,10 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         const handleError = (error: unknown): Response | Promise<Response> => {
           console.error('Error handling request:', error)
           if (this.errorHandler) {
-            return this.errorHandler(error as Error, req as EnhancedRequest)
+            const enhanced = typeof (req as any).bearerToken === 'function'
+              ? (req as EnhancedRequest)
+              : this.enhanceRequest(req, {})
+            return this.errorHandler(error as Error, enhanced)
           }
           return defaultErrorResponse(error)
         }
@@ -793,8 +991,13 @@ export function registerServerHandling(RouterClass: typeof Router): void {
                 this._unmatchedGlobalChainEpoch = epoch
               }
               ;(enhancedReq as any)._unmatchedTerminal = terminal
-              const response = await this._unmatchedGlobalChain(enhancedReq)
-              delete (enhancedReq as any)._unmatchedTerminal
+              let response: Response | null
+              try {
+                response = await this._unmatchedGlobalChain(enhancedReq)
+              }
+              finally {
+                delete (enhancedReq as any)._unmatchedTerminal
+              }
               if (response)
                 return this.applyModifiedCookies(response, enhancedReq)
             }

@@ -48,8 +48,10 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
         }
 
         if (typeof middleware === 'string') {
-          // Check named middleware registry first (synchronous)
-          const [name, params] = middleware.split(':')
+          // Check named middleware registry first (split on first ':' so colons inside params are preserved)
+          const colonIdx = middleware.indexOf(':')
+          const name = colonIdx === -1 ? middleware : middleware.slice(0, colonIdx)
+          const params = colonIdx === -1 ? undefined : middleware.slice(colonIdx + 1)
           const factory = (this as any).namedMiddleware?.get(name)
           if (factory) {
             return factory(params)
@@ -141,7 +143,8 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
         // Validate string middleware names against the named middleware registry
         for (const mw of middleware) {
           if (typeof mw === 'string') {
-            const [name] = mw.split(':')
+            const colonIdx = mw.indexOf(':')
+            const name = colonIdx === -1 ? mw : mw.slice(0, colonIdx)
             if (!this.namedMiddleware.has(name)) {
               throw new Error(`Unknown middleware: ${name}`)
             }
@@ -175,10 +178,25 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
      */
     applyMiddlewareToRoute: {
       value(route: Route, middleware: (MiddlewareReference | MiddlewareHandler)[]): void {
+        let added = false
         for (const mw of middleware) {
           const resolvedMiddleware = this.resolveMiddleware(mw)
           if (resolvedMiddleware) {
             route.middleware.push(resolvedMiddleware)
+            added = true
+          }
+        }
+        if (added) {
+          // Bump per-route middleware version so compiled chains rebuild
+          const versioned = route as Route & { _mwVersion?: number }
+          versioned._mwVersion = (versioned._mwVersion || 0) + 1
+          // Evict from staticResponses so chained `.middleware()` on a Response route is NEVER bypassed
+          const methodResponses = this.staticResponses?.get(route.path)
+          if (methodResponses) {
+            methodResponses.delete(route.method)
+            if (methodResponses.size === 0) {
+              this.staticResponses.delete(route.path)
+            }
           }
         }
       },

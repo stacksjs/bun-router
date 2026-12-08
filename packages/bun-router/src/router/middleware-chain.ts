@@ -7,8 +7,10 @@ interface MiddlewareChainHost {
   buildMiddlewareChain: (middlewares: MiddlewareHandler[]) => PublicMiddlewareChain
 }
 
-function normalizeMiddlewareResult(result: Response | null | Promise<Response | null>): Response | null | Promise<Response | null> {
-  if (result === null || result instanceof Response)
+function normalizeMiddlewareResult(result: Response | null | undefined | Promise<Response | null>): Response | null | Promise<Response | null> {
+  if (result === null || result === undefined)
+    return null
+  if (result instanceof Response)
     return result
   return Promise.resolve(result)
 }
@@ -30,8 +32,13 @@ export function compileMiddlewareChain(middlewares: MiddlewareHandler[]): Compil
     const middleware = middlewares[index]
     const nextChain = chain
     chain = (request) => {
+      let nextCalled = false
       try {
         return normalizeMiddlewareResult(middleware(request, () => {
+          if (nextCalled) {
+            return Promise.reject(new Error('next() called multiple times'))
+          }
+          nextCalled = true
           try {
             return continueMiddleware(nextChain(request))
           }

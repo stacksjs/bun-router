@@ -45,13 +45,21 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
               resolvedHandler = `${groupController}@${resolvedHandler}` as ActionHandler
             }
             else if (typeof groupController === 'function') {
-              const methodName = resolvedHandler
+              const methodName: string = resolvedHandler
+              if (methodName === '__proto__' || methodName === 'constructor' || methodName === 'prototype' || methodName === 'toString' || methodName === 'valueOf' || methodName === 'hasOwnProperty') {
+                throw new TypeError(`Invalid controller method name "${methodName}"`)
+              }
+              const proto = groupController.prototype
+              const hasProtoMethod = Boolean(proto && Object.prototype.hasOwnProperty.call(proto, methodName) && typeof proto[methodName] === 'function')
               resolvedHandler = (req: EnhancedRequest) => {
                 const instance = new groupController()
-                if (typeof instance[methodName] !== 'function') {
-                  throw new Error(`Controller method "${methodName}" not found`)
+                const fn = (hasProtoMethod || Object.prototype.hasOwnProperty.call(instance, methodName))
+                  ? instance[methodName]
+                  : undefined
+                if (typeof fn !== 'function') {
+                  throw new TypeError(`Controller method "${methodName}" not found`)
                 }
-                return instance[methodName](req)
+                return fn.call(instance, req)
               }
             }
           }
@@ -156,9 +164,9 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
         const alreadyRegistered = this._registeredRouteKeys.has(regKey)
         this._registeredRouteKeys.add(regKey)
 
-        // Only promote Response handlers to Bun's static route bypass when they have
-        // no route-level middleware (otherwise auth/rate-limit middleware would be skipped!)
-        if (resolvedHandler instanceof Response && !domain && !alreadyRegistered && routeMiddleware.length === 0) {
+        // Only promote static (non-dynamic) Response handlers to Bun's static route bypass
+        // when they have no route-level middleware (otherwise auth/rate-limit middleware would be skipped!)
+        if (resolvedHandler instanceof Response && !domain && !isDynamicPath && !alreadyRegistered && routeMiddleware.length === 0) {
           const methodResponses = this.staticResponses.get(routePath) ?? new Map<string, Response>()
           if (!methodResponses.has(route.method)) {
             methodResponses.set(route.method, resolvedHandler)
@@ -405,6 +413,12 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
           }
         }
 
+        // Reject missing required route parameters rather than emitting broken literal `{id}` URLs
+        const missingMatch = url.match(/\{([^}:?]+)(?::[^}]+)?\}/)
+        if (missingMatch) {
+          throw new Error(`Missing required route parameter "${missingMatch[1]}" for route "${name}"`)
+        }
+
         return url
       },
       writable: true,
@@ -451,9 +465,23 @@ export function registerRedirectMethods(RouterClass: typeof Router): void {
 
     redirectRoute: {
       value(from: string, to: string, status: 301 | 302 | 303 | 307 | 308 = 302): Router {
-        this.get(from, (_req: EnhancedRequest) => {
-          return this.redirect(to, status)
-        })
+        const handler = (req: EnhancedRequest) => {
+          let target = to
+          if (target.includes('{') && req.params) {
+            for (const [param, value] of Object.entries(req.params)) {
+              const escaped = param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+              target = target.replace(new RegExp(`\\{${escaped}(?::[^}]+)?\\??\\}`, 'g'), encodeURIComponent(String(value)))
+            }
+          }
+          return this.redirect(target, status)
+        }
+        // 307/308 preserve HTTP method (POST/PUT/PATCH/DELETE), so register across methods
+        if (status === 307 || status === 308) {
+          this.match(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], from, handler)
+        }
+        else {
+          this.get(from, handler)
+        }
         return this
       },
       writable: true,
