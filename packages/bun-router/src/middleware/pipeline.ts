@@ -9,6 +9,11 @@ import { clientAddress } from '../request/client-address'
  * dependency injection, and short-circuiting capabilities
  */
 
+/**
+ * Metadata symbol for declaring explicit middleware dependencies (replaces fragile `Function.toString()` parsing)
+ */
+export const MIDDLEWARE_DEPENDENCIES: unique symbol = Symbol('bun-router.middlewareDependencies')
+
 export interface MiddlewareContext {
   request: EnhancedRequest
   route?: any
@@ -20,6 +25,8 @@ export interface MiddlewareContext {
 export interface MiddlewareSkipCondition {
   name: string
   condition: (context: MiddlewareContext) => boolean | Promise<boolean>
+  /** Optional middleware name(s) this skip condition applies to; omit for global/route-wide scope */
+  target?: string | string[]
 }
 
 export interface MiddlewareDependency {
@@ -34,7 +41,6 @@ export interface CompiledMiddleware {
   name: string
   skipConditions: MiddlewareSkipCondition[]
   dependencies: string[]
-  canShortCircuit: boolean
   priority: number
 }
 
@@ -49,12 +55,26 @@ export interface MiddlewarePipelineStats {
 }
 
 /**
+ * Attach explicit dependency names to a middleware handler so `MiddlewarePipeline`
+ * resolves only declared dependencies instead of parsing function source text.
+ */
+export function withMiddlewareDependencies<T extends MiddlewareHandler>(
+  handler: T,
+  dependencies: string[],
+): T {
+  Reflect.set(handler, MIDDLEWARE_DEPENDENCIES, [...dependencies])
+  return handler
+}
+
+/**
  * Middleware pipeline with advanced optimization features
  */
 export class MiddlewarePipeline {
   private compiledPipelines = new Map<string, CompiledMiddleware[]>()
   private dependencyRegistry = new Map<string, MiddlewareDependency>()
   private singletonInstances = new Map<string, any>()
+  private pendingSingletons = new Map<string, Promise<any>>()
+  private middlewareSkipConditions = new WeakMap<MiddlewareHandler, MiddlewareSkipCondition[]>()
   private stats: MiddlewarePipelineStats = {
     totalExecutions: 0,
     cacheHits: 0,
@@ -68,8 +88,37 @@ export class MiddlewarePipeline {
   /**
    * Register a dependency for injection into middleware
    */
-  registerDependency(dependency: MiddlewareDependency): void {
-    this.dependencyRegistry.set(dependency.name, dependency)
+  registerDependency(dependency: MiddlewareDependency): void
+  registerDependency(name: string, dependency: MiddlewareDependency | { factory?: (context: MiddlewareContext) => any, [key: string]: any }): void
+  registerDependency(
+    nameOrDep: string | MiddlewareDependency,
+    maybeDep?: MiddlewareDependency | { factory?: (context: MiddlewareContext) => any, [key: string]: any },
+  ): void {
+    if (typeof nameOrDep === 'string') {
+      if (maybeDep && typeof maybeDep.factory === 'function') {
+        this.dependencyRegistry.set(nameOrDep, {
+          ...(maybeDep as MiddlewareDependency),
+          name: nameOrDep,
+        })
+      }
+      else {
+        this.dependencyRegistry.set(nameOrDep, {
+          name: nameOrDep,
+          factory: () => maybeDep,
+          singleton: true,
+        })
+      }
+      return
+    }
+    this.dependencyRegistry.set(nameOrDep.name, nameOrDep)
+  }
+
+  /**
+   * Attach skip conditions scoped strictly to a specific middleware handler
+   */
+  registerSkipConditions(handler: MiddlewareHandler, conditions: MiddlewareSkipCondition[]): void {
+    const existing = this.middlewareSkipConditions.get(handler) ?? []
+    this.middlewareSkipConditions.set(handler, [...existing, ...conditions])
   }
 
   /**
@@ -86,16 +135,22 @@ export class MiddlewarePipeline {
       const handler = middleware[i]
       const name = handler.name || `middleware_${i}`
 
+      // Combine handler-scoped skip conditions with matching route-level conditions
+      const scoped = this.middlewareSkipConditions.get(handler) ?? []
+      const matchingRouteConditions = skipConditions.filter((condition) => {
+        if (condition.target !== undefined) {
+          return Array.isArray(condition.target)
+            ? condition.target.includes(name)
+            : condition.target === name
+        }
+        return condition.name === 'global' || condition.name.startsWith('skip_for_') || condition.name === name
+      })
+
       compiled.push({
         handler,
         name,
-        skipConditions: skipConditions.filter(condition =>
-          condition.name === 'global'
-          || condition.name.startsWith('skip_for_')
-          || condition.name.includes(name),
-        ),
+        skipConditions: [...scoped, ...matchingRouteConditions],
         dependencies: this.extractDependencies(handler),
-        canShortCircuit: this.canShortCircuit(handler),
         priority: i,
       })
     }
@@ -130,37 +185,41 @@ export class MiddlewarePipeline {
 
     // Resolve dependencies and attach to request so middleware can access them
     await this.resolveDependencies(context, pipeline)
-    ;(request as any).dependencies = context.dependencies
+    Reflect.set(request, 'dependencies', context.dependencies)
 
-    // Execute middleware chain
-    let currentIndex = 0
-
-    const next: NextFunction = async (): Promise<Response | null> => {
-      if (currentIndex >= pipeline.length) {
+    const dispatch = async (index: number): Promise<Response | null> => {
+      if (index >= pipeline.length) {
         return await finalHandler()
       }
 
-      const middleware = pipeline[currentIndex++]
+      const middleware = pipeline[index]
 
       // Check skip conditions
       if (await this.shouldSkip(middleware, context)) {
         this.stats.skippedMiddleware++
-        return await next()
+        return await dispatch(index + 1)
       }
 
-      // Execute middleware
-      const result = await middleware.handler(request, next)
+      // Per-frame double-next guard + real short-circuit detection
+      let nextCalled = false
+      const frameNext: NextFunction = async (): Promise<Response | null> => {
+        if (nextCalled) {
+          throw new Error(`Middleware "${middleware.name}" called next() multiple times`)
+        }
+        nextCalled = true
+        return await dispatch(index + 1)
+      }
 
-      // Handle short-circuiting
-      if (result instanceof Response && middleware.canShortCircuit) {
+      const result = await middleware.handler(request, frameNext)
+
+      if (result instanceof Response && !nextCalled) {
         this.stats.shortCircuits++
-        return result
       }
 
       return result
     }
 
-    const result = await next()
+    const result = await dispatch(0)
     const executionTime = performance.now() - startTime
     this.updateAverageExecutionTime(executionTime)
 
@@ -183,6 +242,69 @@ export class MiddlewarePipeline {
   }
 
   /**
+   * Resolve a single dependency with in-flight singleton deduplication and cycle protection
+   */
+  private async resolveSingleDependency(
+    depName: string,
+    context: MiddlewareContext,
+    resolving: Set<string>,
+  ): Promise<void> {
+    if (context.dependencies!.has(depName)) {
+      return
+    }
+
+    const dependency = this.dependencyRegistry.get(depName)
+    if (!dependency) {
+      return
+    }
+
+    if (resolving.has(depName)) {
+      throw new Error(`Circular middleware dependency detected: ${depName}`)
+    }
+    resolving.add(depName)
+
+    try {
+      // Resolve transitive dependencies first
+      if (dependency.dependencies) {
+        for (const subDep of dependency.dependencies) {
+          await this.resolveSingleDependency(subDep, context, resolving)
+        }
+      }
+
+      this.stats.dependencyResolutions++
+
+      if (dependency.singleton) {
+        if (this.singletonInstances.has(depName)) {
+          context.dependencies!.set(depName, this.singletonInstances.get(depName))
+          return
+        }
+        let pending = this.pendingSingletons.get(depName)
+        if (!pending) {
+          pending = Promise.resolve(dependency.factory(context))
+            .then((instance) => {
+              this.singletonInstances.set(depName, instance)
+              this.pendingSingletons.delete(depName)
+              return instance
+            })
+            .catch((err) => {
+              this.pendingSingletons.delete(depName)
+              throw err
+            })
+          this.pendingSingletons.set(depName, pending)
+        }
+        context.dependencies!.set(depName, await pending)
+      }
+      else {
+        const instance = await dependency.factory(context)
+        context.dependencies!.set(depName, instance)
+      }
+    }
+    finally {
+      resolving.delete(depName)
+    }
+  }
+
+  /**
    * Resolve dependencies for middleware
    */
   private async resolveDependencies(
@@ -197,54 +319,25 @@ export class MiddlewarePipeline {
       }
     }
 
+    const resolving = new Set<string>()
     for (const depName of allDependencies) {
-      const dependency = this.dependencyRegistry.get(depName)
-      if (!dependency)
-        continue
-
-      this.stats.dependencyResolutions++
-
-      if (dependency.singleton && this.singletonInstances.has(depName)) {
-        context.dependencies!.set(depName, this.singletonInstances.get(depName))
-      }
-      else {
-        const instance = await dependency.factory(context)
-        context.dependencies!.set(depName, instance)
-
-        if (dependency.singleton) {
-          this.singletonInstances.set(depName, instance)
-        }
-      }
+      await this.resolveSingleDependency(depName, context, resolving)
     }
   }
 
   /**
-   * Extract dependency names from middleware function
+   * Extract explicit dependency names declared via `withMiddlewareDependencies()` or metadata property
    */
   private extractDependencies(handler: MiddlewareHandler): string[] {
-    // Simple dependency extraction based on function parameters
-    const funcStr = handler.toString()
-    const dependencies: string[] = []
-
-    // Look for common dependency patterns
-    if (funcStr.includes('database') || funcStr.includes('db'))
-      dependencies.push('database')
-    if (funcStr.includes('logger') || funcStr.includes('log'))
-      dependencies.push('logger')
-    if (funcStr.includes('cache'))
-      dependencies.push('cache')
-    if (funcStr.includes('httpClient') || funcStr.includes('http'))
-      dependencies.push('httpClient')
-
-    return dependencies
-  }
-
-  /**
-   * Check if middleware can short-circuit the pipeline
-   */
-  private canShortCircuit(handler: MiddlewareHandler): boolean {
-    const funcStr = handler.toString()
-    return funcStr.includes('return') && funcStr.includes('Response')
+    const declared = (handler as unknown as Record<symbol | string, unknown>)[MIDDLEWARE_DEPENDENCIES]
+    if (Array.isArray(declared)) {
+      return declared.filter((d): d is string => typeof d === 'string')
+    }
+    const propDeps = (handler as unknown as { dependencies?: unknown }).dependencies
+    if (Array.isArray(propDeps)) {
+      return propDeps.filter((d): d is string => typeof d === 'string')
+    }
+    return []
   }
 
   /**
@@ -268,6 +361,7 @@ export class MiddlewarePipeline {
   clear(): void {
     this.compiledPipelines.clear()
     this.singletonInstances.clear()
+    this.pendingSingletons.clear()
     this.stats = {
       totalExecutions: 0,
       cacheHits: 0,
@@ -281,23 +375,41 @@ export class MiddlewarePipeline {
 }
 
 /**
- * Skip condition factory functions
+ * Skip condition path matching with iterative percent-decoding and traversal rejection
  */
-function matchesSkipPath(rawPathname: string, skipPaths: string[]): boolean {
-  let decoded: string
-  try {
-    decoded = decodeURIComponent(rawPathname)
+export function matchesSkipPath(rawPathname: string, skipPaths: string[]): boolean {
+  if (skipPaths.length === 0)
+    return false
+
+  // Iteratively decode (up to 3 rounds) to catch double/triple-encoded traversal like `%252e%252e`
+  let decoded = rawPathname
+  for (let pass = 0; pass < 3; pass++) {
+    let nextDecoded: string
+    try {
+      nextDecoded = decodeURIComponent(decoded)
+    }
+    catch {
+      return false
+    }
+    if (nextDecoded.includes('..') || nextDecoded.includes('\\') || nextDecoded.includes('\0')) {
+      return false
+    }
+    if (nextDecoded === decoded)
+      break
+    decoded = nextDecoded
   }
-  catch {
+
+  // Reject residual encoded traversal/separators after 3 passes
+  if (/%2e|%2f|%5c|%00/i.test(decoded)) {
     return false
   }
-  // Never allow path traversal or control bytes to skip auth/middleware
-  if (decoded.includes('..') || decoded.includes('\\') || decoded.includes('\0')) {
-    return false
-  }
+
   const normalized = decoded.replace(/\/+/g, '/')
   return skipPaths.some((rawPrefix) => {
-    const prefix = rawPrefix.length > 1 && rawPrefix.endsWith('/') ? rawPrefix.slice(0, -1) : rawPrefix
+    const trimmed = rawPrefix.trim()
+    if (!trimmed)
+      return false
+    const prefix = trimmed.length > 1 && trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
     return normalized === prefix || normalized.startsWith(prefix === '/' ? '/' : `${prefix}/`)
   })
 }
@@ -371,26 +483,46 @@ export const Dependencies = {
     singleton: true,
   }),
 
-  cache: (maxSize: number = 1000): MiddlewareDependency => ({
-    name: 'cache',
-    factory: () => {
-      const cache = new Map()
-      return {
-        get: (key: string) => cache.get(key),
-        set: (key: string, value: any) => {
-          if (cache.size >= maxSize) {
-            const firstKey = cache.keys().next().value
-            cache.delete(firstKey)
-          }
-          cache.set(key, value)
-        },
-        delete: (key: string) => cache.delete(key),
-        clear: () => cache.clear(),
-        size: () => cache.size,
-      }
-    },
-    singleton: true,
-  }),
+  cache: (maxSize: number = 1000): MiddlewareDependency => {
+    if (!Number.isFinite(maxSize) || maxSize <= 0) {
+      throw new Error(`Invalid cache maxSize: ${maxSize}`)
+    }
+    return {
+      name: 'cache',
+      factory: () => {
+        const cache = new Map<string, any>()
+        return {
+          get: (key: string) => {
+            if (!cache.has(key))
+              return undefined
+            const value = cache.get(key)
+            // Refresh LRU order
+            cache.delete(key)
+            cache.set(key, value)
+            return value
+          },
+          set: (key: string, value: any) => {
+            if (cache.has(key)) {
+              // Update in place without evicting another key
+              cache.delete(key)
+              cache.set(key, value)
+              return
+            }
+            if (cache.size >= maxSize) {
+              const firstKey = cache.keys().next().value
+              if (firstKey !== undefined)
+                cache.delete(firstKey)
+            }
+            cache.set(key, value)
+          },
+          delete: (key: string) => cache.delete(key),
+          clear: () => cache.clear(),
+          size: () => cache.size,
+        }
+      },
+      singleton: true,
+    }
+  },
 
   httpClient: (baseURL?: string): MiddlewareDependency => ({
     name: 'httpClient',
@@ -450,7 +582,7 @@ export const MiddlewareFactory = {
           return new Response('Unauthorized', { status: 401 })
         }
 
-        ;(req as any).user = user
+        Reflect.set(req, 'user', user)
         return await next()
       }
       catch {
@@ -460,6 +592,12 @@ export const MiddlewareFactory = {
   },
 
   rateLimit: (options: { maxRequests: number, windowMs: number, maxTrackedKeys?: number }): MiddlewareHandler => {
+    if (!Number.isFinite(options.maxRequests) || options.maxRequests <= 0) {
+      throw new Error(`Invalid rateLimit maxRequests: ${options.maxRequests}`)
+    }
+    if (!Number.isFinite(options.windowMs) || options.windowMs <= 0) {
+      throw new Error(`Invalid rateLimit windowMs: ${options.windowMs}`)
+    }
     const requests = new Map<string, number[]>()
     const maxTrackedKeys = options.maxTrackedKeys ?? 50_000
 
@@ -468,14 +606,22 @@ export const MiddlewareFactory = {
       const now = Date.now()
       const windowStart = now - options.windowMs
 
-      const recentRequests = (requests.get(ip) || []).filter(time => time > windowStart)
+      const existing = requests.get(ip)
+      const recentRequests = existing ? existing.filter(time => time > windowStart) : []
 
       if (recentRequests.length >= options.maxRequests) {
+        // Refresh LRU recency so active attackers stay tracked instead of being evicted
+        requests.delete(ip)
         requests.set(ip, recentRequests)
-        return new Response('Too Many Requests', { status: 429 })
+        const oldestInWindow = recentRequests[0] ?? now
+        const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + options.windowMs - now) / 1000))
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'Retry-After': retryAfterSec.toString() },
+        })
       }
 
-      if (!requests.has(ip) && requests.size >= maxTrackedKeys) {
+      if (!existing && requests.size >= maxTrackedKeys) {
         for (const [k, times] of requests) {
           if (times.length === 0 || times[times.length - 1] <= windowStart) {
             requests.delete(k)
@@ -491,23 +637,75 @@ export const MiddlewareFactory = {
       }
 
       recentRequests.push(now)
+      // Delete + set maintains true LRU ordering in JS Map
+      requests.delete(ip)
       requests.set(ip, recentRequests)
 
       return await next()
     }
   },
 
-  cors: (options: { origin?: string, methods?: string[] } = {}): MiddlewareHandler => {
-    return async (_req, next) => {
+  cors: (options: {
+    origin?: string | string[]
+    methods?: string[]
+    allowedHeaders?: string[]
+    credentials?: boolean
+  } = {}): MiddlewareHandler => {
+    const allowedMethods = options.methods?.join(', ') || 'GET, POST, PUT, DELETE, PATCH, OPTIONS'
+    const allowedHeaders = options.allowedHeaders?.join(', ') || 'Content-Type, Authorization'
+    const credentials = Boolean(options.credentials)
+
+    const resolveOrigin = (reqOrigin: string | null): string | null => {
+      const configured = options.origin ?? '*'
+      if (Array.isArray(configured)) {
+        return reqOrigin && configured.includes(reqOrigin) ? reqOrigin : null
+      }
+      if (configured === '*') {
+        // CORS spec forbids '*' with credentials: true
+        return credentials ? null : '*'
+      }
+      return reqOrigin === configured ? configured : null
+    }
+
+    return async (req, next) => {
+      const reqOrigin = req.headers.get('Origin')
+      const resolvedOrigin = resolveOrigin(reqOrigin)
+
+      // Handle CORS preflight OPTIONS requests (pass through non-CORS OPTIONS)
+      if (req.method === 'OPTIONS' && reqOrigin && req.headers.get('Access-Control-Request-Method')) {
+        const headers = new Headers()
+        if (resolvedOrigin) {
+          headers.set('Access-Control-Allow-Origin', resolvedOrigin)
+          if (resolvedOrigin !== '*') {
+            headers.append('Vary', 'Origin')
+          }
+          if (credentials) {
+            headers.set('Access-Control-Allow-Credentials', 'true')
+          }
+        }
+        headers.set('Access-Control-Allow-Methods', allowedMethods)
+        headers.set('Access-Control-Allow-Headers', allowedHeaders)
+        return new Response(null, { status: 204, headers })
+      }
+
       const response = await next()
-
-      if (response) {
+      if (response && resolvedOrigin) {
         const headers = new Headers(response.headers)
-        headers.set('Access-Control-Allow-Origin', options.origin || '*')
-        headers.set('Access-Control-Allow-Methods', options.methods?.join(', ') || 'GET, POST, PUT, DELETE')
-        headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+        headers.set('Access-Control-Allow-Origin', resolvedOrigin)
+        if (resolvedOrigin !== '*') {
+          const existingVary = headers.get('Vary')
+          if (!existingVary || !existingVary.toLowerCase().includes('origin')) {
+            headers.append('Vary', 'Origin')
+          }
+        }
+        if (credentials) {
+          headers.set('Access-Control-Allow-Credentials', 'true')
+        }
+        headers.set('Access-Control-Allow-Methods', allowedMethods)
+        headers.set('Access-Control-Allow-Headers', allowedHeaders)
 
-        return new Response(response.body, {
+        const body = response.status === 204 || response.status === 304 ? null : response.body
+        return new Response(body, {
           status: response.status,
           statusText: response.statusText,
           headers,

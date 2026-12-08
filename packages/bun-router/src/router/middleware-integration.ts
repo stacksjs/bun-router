@@ -1,24 +1,31 @@
+import type { MiddlewareSkipCondition } from '../middleware/pipeline'
 import type { EnhancedRequest, MiddlewareHandler, Route } from '../types'
 import type { Router } from './router'
 import { JWT } from '../auth'
+import { LRUCache } from '../cache/lru-cache'
+import { matchesSkipPath, MiddlewarePipeline } from '../middleware/pipeline'
 import { parseBearerToken } from '../request/bearer'
 import { clientAddress } from '../request/client-address'
 
-// Type placeholders for middleware pipeline
+// Type helpers for skip conditions
 export type SkipConditionFn = (_req: EnhancedRequest) => boolean
-export type SkipConditionsList = SkipConditionFn[]
+export type SkipConditionsList = MiddlewareSkipCondition[]
 
 /**
- * Skip condition helpers
+ * Skip condition helpers (segment-boundary & traversal-safe)
  */
 export const SkipConditions = {
-  skipForPaths: (paths: string[]): SkipConditionFn => (req: EnhancedRequest) => {
-    const url = new URL(req.url)
-    return paths.some(path => url.pathname.startsWith(path))
-  },
-  skipForMethods: (methods: string[]): SkipConditionFn => (req: EnhancedRequest) => {
-    return methods.includes(req.method)
-  },
+  skipForPaths: (paths: string[]): MiddlewareSkipCondition => ({
+    name: `skip_for_paths_${paths.join('_').replace(/\//g, '_')}`,
+    condition: (context) => {
+      const url = new URL(context.request.url, 'http://localhost')
+      return matchesSkipPath(url.pathname, paths)
+    },
+  }),
+  skipForMethods: (methods: string[]): MiddlewareSkipCondition => ({
+    name: `skip_for_methods_${methods.join('_')}`,
+    condition: context => methods.includes(context.request.method),
+  }),
 }
 
 /**
@@ -35,42 +42,54 @@ export const Dependencies = {
   }),
 }
 
-class MiddlewarePipeline {
-  registerDependency(_key: string, _dependency: any): this { return this }
-  registerSkipConditions(_middleware: MiddlewareHandler, _conditions: SkipConditionsList): void {}
-  getStats(): any { return {} }
-  getCacheInfo(): any { return {} }
-  clearCache(): this { return this }
-  compilePipeline(_key: string, _middleware: MiddlewareHandler[], _options?: any): void {}
-  execute(_key: string, _req: EnhancedRequest, _handler: () => Promise<Response>): Promise<Response> { return _handler() }
+const routerPipelines = new WeakMap<object, MiddlewarePipeline>()
+
+function getRouterPipeline(router: object): MiddlewarePipeline {
+  let pipeline = routerPipelines.get(router)
+  if (!pipeline) {
+    pipeline = new MiddlewarePipeline()
+    routerPipelines.set(router, pipeline)
+  }
+  return pipeline
 }
 
 /**
- * Integration layer for middleware pipeline with the router
+ * Integration layer for middleware pipeline with the router.
+ * Uses a lazy per-instance `MiddlewarePipeline` and preserves all `addRoute` overloads.
  */
 export function registerMiddlewarePipeline(RouterClass: typeof Router): void {
-  // Add pipeline instance to router prototype
   Object.defineProperty(RouterClass.prototype, '_middlewarePipeline', {
-    value: new MiddlewarePipeline(),
-    writable: false,
+    get() {
+      return getRouterPipeline(this)
+    },
     enumerable: false,
-    configurable: false,
+    configurable: true,
   })
 
-  // Override the addRoute method to compile middleware pipelines
-  const originalAddRoute = RouterClass.prototype.addRoute
-  RouterClass.prototype.addRoute = function (route: Route) {
-    // Call original addRoute
-    const result = originalAddRoute.call(this, route)
+  // Preserve both the 6-arg `addRoute(method, path, handler, type, name, middleware)`
+  // and 1-arg `addRoute(route)` calling conventions.
+  const originalAddRoute = RouterClass.prototype.addRoute as (...args: any[]) => any
+  RouterClass.prototype.addRoute = function (this: Router, ...args: any[]): any {
+    const result = originalAddRoute.apply(this, args)
+    const pipeline = getRouterPipeline(this)
 
-    // Compile middleware pipeline for this route
-    const routeKey = `${route.method}:${route.path}`
-    if (route.middleware && route.middleware.length > 0 && this._middlewarePipeline) {
-      this._middlewarePipeline.compileMiddleware(routeKey, route.middleware)
+    if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+      const route = args[0] as Route
+      if (route.middleware && route.middleware.length > 0) {
+        pipeline.compileMiddleware(`${route.method}:${route.path}`, route.middleware)
+      }
+    }
+    else if (typeof args[0] === 'string' && typeof args[1] === 'string') {
+      const method = args[0]
+      const path = args[1]
+      const middleware = args[5]
+      if (Array.isArray(middleware) && middleware.length > 0) {
+        pipeline.compileMiddleware(`${method}:${path}`, middleware)
+      }
     }
 
     return result
-  }
+  } as typeof RouterClass.prototype.addRoute
 }
 
 /**
@@ -79,12 +98,12 @@ export function registerMiddlewarePipeline(RouterClass: typeof Router): void {
 export class MiddlewareFactory {
   private pipeline: MiddlewarePipeline
 
-  constructor(pipeline: MiddlewarePipeline) {
+  constructor(pipeline: MiddlewarePipeline = new MiddlewarePipeline()) {
     this.pipeline = pipeline
   }
 
   /**
-   * Create authentication middleware with conditional execution
+   * Create authentication middleware with segment-boundary safe `skipPaths`
    */
   createAuthMiddleware(options: {
     skipPaths?: string[]
@@ -96,10 +115,10 @@ export class MiddlewareFactory {
     const jwt = options.jwtSecret ? new JWT(options.jwtSecret) : null
 
     const middleware: MiddlewareHandler = async (req, next) => {
-      // Skip authentication for public paths
-      if (options.skipPaths) {
-        const url = new URL(req.url)
-        if (options.skipPaths.some(path => url.pathname.startsWith(path))) {
+      // Skip authentication only for segment-boundary matching public paths
+      if (options.skipPaths && options.skipPaths.length > 0) {
+        const url = new URL(req.url, 'http://localhost')
+        if (matchesSkipPath(url.pathname, options.skipPaths)) {
           return next()
         }
       }
@@ -148,15 +167,13 @@ export class MiddlewareFactory {
 
     Object.defineProperty(middleware, 'name', { value: 'auth' })
 
-    // Register skip conditions
-    const skipConditions = []
+    const skipConditions: MiddlewareSkipCondition[] = []
     if (options.skipPaths) {
       skipConditions.push(SkipConditions.skipForPaths(options.skipPaths))
     }
     if (options.skipMethods) {
       skipConditions.push(SkipConditions.skipForMethods(options.skipMethods))
     }
-
     if (skipConditions.length > 0) {
       this.pipeline.registerSkipConditions(middleware, skipConditions)
     }
@@ -165,59 +182,86 @@ export class MiddlewareFactory {
   }
 
   /**
-   * Create rate limiting middleware with dependency injection
+   * Create rate limiting middleware backed by a real bounded `LRUCache` (never fails open)
    */
   createRateLimitMiddleware(options: {
     maxRequests: number
     windowMs: number
     skipPaths?: string[]
+    maxTrackedKeys?: number
   }): MiddlewareHandler {
-    // Register cache dependency for rate limiting
-    this.pipeline.registerDependency('cache', Dependencies.cache({
-      type: 'memory',
-      ttl: Math.ceil(options.windowMs / 1000),
-    }))
+    if (!Number.isFinite(options.maxRequests) || options.maxRequests <= 0) {
+      throw new Error(`Invalid rate limit maxRequests: ${options.maxRequests}`)
+    }
+    if (!Number.isFinite(options.windowMs) || options.windowMs <= 0) {
+      throw new Error(`Invalid rate limit windowMs: ${options.windowMs}`)
+    }
 
     interface RateLimitEntry {
       count: number
       resetTime: number
     }
 
+    const fallbackStore = new LRUCache<RateLimitEntry>({
+      maxSize: options.maxTrackedKeys ?? 10_000,
+      ttl: options.windowMs * 2,
+    })
+
+    this.pipeline.registerDependency('cache', Dependencies.cache({
+      type: 'memory',
+      ttl: Math.ceil(options.windowMs / 1000),
+    }))
+
     const middleware: MiddlewareHandler = async (req, next) => {
-      const cache = req.context?.cache
-      if (!cache) {
-        // Fallback if cache not available
-        return next()
+      if (options.skipPaths && options.skipPaths.length > 0) {
+        const url = new URL(req.url, 'http://localhost')
+        if (matchesSkipPath(url.pathname, options.skipPaths)) {
+          return next()
+        }
       }
 
+      const externalCache = req.context?.cache
       const clientId = clientAddress(req) ?? 'unknown'
       const key = `rate_limit:${clientId}`
+      const now = Date.now()
 
-      const current: RateLimitEntry = cache.get<RateLimitEntry>(key) || { count: 0, resetTime: Date.now() + options.windowMs }
+      const existing = externalCache
+        ? externalCache.get<RateLimitEntry>(key)
+        : fallbackStore.get(key)
 
-      if (Date.now() > current.resetTime) {
-        current.count = 0
-        current.resetTime = Date.now() + options.windowMs
+      let entry: RateLimitEntry
+      let isNewOrReset = false
+      if (!existing || now >= existing.resetTime) {
+        entry = { count: 0, resetTime: now + options.windowMs }
+        isNewOrReset = true
+      }
+      else {
+        entry = existing
       }
 
-      if (current.count >= options.maxRequests) {
+      if (entry.count >= options.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((entry.resetTime - now) / 1000))
         return new Response('Too Many Requests', {
           status: 429,
           headers: {
-            'Retry-After': Math.ceil((current.resetTime - Date.now()) / 1000).toString(),
+            'Retry-After': retryAfterSec.toString(),
           },
         })
       }
 
-      current.count++
-      cache.set(key, current)
+      entry.count++
+      if (externalCache) {
+        externalCache.set(key, entry)
+      }
+      else if (isNewOrReset) {
+        fallbackStore.set(key, entry, options.windowMs * 2)
+      }
 
       return next()
     }
 
     Object.defineProperty(middleware, 'name', { value: 'rateLimit' })
 
-    // Register skip conditions
     if (options.skipPaths) {
       this.pipeline.registerSkipConditions(middleware, [
         SkipConditions.skipForPaths(options.skipPaths),
@@ -235,34 +279,40 @@ export class MiddlewareFactory {
     skipPaths?: string[]
     includeBody?: boolean
   } = {}): MiddlewareHandler {
-    // Register logger dependency
     this.pipeline.registerDependency('logger', Dependencies.logger(options.level || 'info'))
 
     const middleware: MiddlewareHandler = async (req, next) => {
-      const logger = req.context?.logger
-      const startTime = Date.now()
+      if (options.skipPaths && options.skipPaths.length > 0) {
+        const url = new URL(req.url, 'http://localhost')
+        if (matchesSkipPath(url.pathname, options.skipPaths)) {
+          return next()
+        }
+      }
 
-      // Generate request ID
-      const requestId = Math.random().toString(36).substr(2, 9)
+      const logger = req.context?.logger as { log?: (m: string) => void, info?: (m: string) => void, error?: (m: string) => void } | undefined
+      const logFn = logger?.log?.bind(logger) ?? logger?.info?.bind(logger)
+      const startTime = performance.now()
+
+      const requestId = req.requestId || crypto.randomUUID()
       req.requestId = requestId
 
-      if (logger) {
-        logger.log(`[${requestId}] ${req.method} ${req.url} - Started`)
+      if (logFn) {
+        logFn(`[${requestId}] ${req.method} ${req.url} - Started`)
       }
 
       try {
         const response = await next()
-        const duration = Date.now() - startTime
+        const duration = (performance.now() - startTime).toFixed(2)
 
-        if (logger && response) {
-          logger.log(`[${requestId}] ${req.method} ${req.url} - ${response.status} (${duration}ms)`)
+        if (logFn && response) {
+          logFn(`[${requestId}] ${req.method} ${req.url} - ${response.status} (${duration}ms)`)
         }
 
         return response
       }
       catch (error) {
-        const duration = Date.now() - startTime
-        if (logger) {
+        const duration = (performance.now() - startTime).toFixed(2)
+        if (logger?.error) {
           logger.error(`[${requestId}] ${req.method} ${req.url} - Error: ${error} (${duration}ms)`)
         }
         throw error
@@ -271,7 +321,6 @@ export class MiddlewareFactory {
 
     Object.defineProperty(middleware, 'name', { value: 'logging' })
 
-    // Register skip conditions
     if (options.skipPaths) {
       this.pipeline.registerSkipConditions(middleware, [
         SkipConditions.skipForPaths(options.skipPaths),
@@ -282,7 +331,7 @@ export class MiddlewareFactory {
   }
 
   /**
-   * Create CORS middleware with conditional execution
+   * Create CORS middleware enforcing Fetch/CORS spec rules
    */
   createCorsMiddleware(options: {
     origin?: string | string[]
@@ -290,22 +339,37 @@ export class MiddlewareFactory {
     allowedHeaders?: string[]
     credentials?: boolean
   } = {}): MiddlewareHandler {
+    const credentials = Boolean(options.credentials)
+
+    const resolveAllowedOrigin = (reqOrigin: string | null): string | null => {
+      if (!options.origin)
+        return null
+      if (Array.isArray(options.origin)) {
+        return reqOrigin && options.origin.includes(reqOrigin) ? reqOrigin : null
+      }
+      if (options.origin === '*') {
+        // Fetch spec forbids '*' combined with Access-Control-Allow-Credentials: true
+        return credentials ? null : '*'
+      }
+      return reqOrigin && options.origin === reqOrigin ? options.origin : null
+    }
+
     const middleware: MiddlewareHandler = async (req, next) => {
       const origin = req.headers.get('Origin')
       const method = req.method
+      const allowedOrigin = resolveAllowedOrigin(origin)
 
-      // Handle preflight requests
-      if (method === 'OPTIONS') {
+      // Only intercept actual CORS preflight requests (Origin + Access-Control-Request-Method)
+      if (method === 'OPTIONS' && origin && req.headers.get('Access-Control-Request-Method')) {
         const headers = new Headers()
 
-        if (options.origin) {
-          if (Array.isArray(options.origin)) {
-            if (origin && options.origin.includes(origin)) {
-              headers.set('Access-Control-Allow-Origin', origin)
-            }
+        if (allowedOrigin) {
+          headers.set('Access-Control-Allow-Origin', allowedOrigin)
+          if (allowedOrigin !== '*') {
+            headers.append('Vary', 'Origin')
           }
-          else if (options.origin === '*' || options.origin === origin) {
-            headers.set('Access-Control-Allow-Origin', options.origin)
+          if (credentials) {
+            headers.set('Access-Control-Allow-Credentials', 'true')
           }
         }
 
@@ -317,32 +381,28 @@ export class MiddlewareFactory {
           headers.set('Access-Control-Allow-Headers', options.allowedHeaders.join(', '))
         }
 
-        if (options.credentials) {
-          headers.set('Access-Control-Allow-Credentials', 'true')
-        }
-
         return new Response(null, { status: 204, headers })
       }
 
       // Handle actual requests
       const response = await next()
-      if (response && options.origin && origin) {
+      if (response && allowedOrigin) {
         const newHeaders = new Headers(response.headers)
+        newHeaders.set('Access-Control-Allow-Origin', allowedOrigin)
 
-        if (Array.isArray(options.origin)) {
-          if (options.origin.includes(origin)) {
-            newHeaders.set('Access-Control-Allow-Origin', origin)
+        if (allowedOrigin !== '*') {
+          const existingVary = newHeaders.get('Vary')
+          if (!existingVary || !existingVary.toLowerCase().includes('origin')) {
+            newHeaders.append('Vary', 'Origin')
           }
         }
-        else if (options.origin === '*' || options.origin === origin) {
-          newHeaders.set('Access-Control-Allow-Origin', options.origin)
-        }
 
-        if (options.credentials) {
+        if (credentials) {
           newHeaders.set('Access-Control-Allow-Credentials', 'true')
         }
 
-        return new Response(response.body, {
+        const body = response.status === 204 || response.status === 304 ? null : response.body
+        return new Response(body, {
           status: response.status,
           statusText: response.statusText,
           headers: newHeaders,
@@ -382,7 +442,7 @@ export function setupMiddlewareStack(router: any, options: {
     skipPaths?: string[]
   }
 } = {}): MiddlewareHandler[] {
-  const factory = new MiddlewareFactory(router._middlewarePipeline)
+  const factory = new MiddlewareFactory(router?._middlewarePipeline)
   const middleware: MiddlewareHandler[] = []
 
   // Add CORS middleware first

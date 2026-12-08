@@ -1,4 +1,6 @@
 import type { AuthOptions } from './auth'
+import type { CsrfOptions } from './csrf'
+import type { JsonBodyOptions } from './json_body'
 import process from 'node:process'
 import Auth, {
   apiKeyAuth,
@@ -44,10 +46,12 @@ export { InMemoryNonceStore, default as RequestSigning, requestSigning, signRequ
 export type { NonceStore, RequestSigningOptions, SignatureAlgorithm, SignedPart } from './request_signing'
 export { SignatureError } from './request_signing'
 export { default as RequestTracer, requestTracer } from './request_tracer'
+export { fileCache, hybridCache, memoryCache, ResponseCache, responseCache } from './response_cache'
+export type { CacheEntry, ResponseCacheOptions } from './response_cache'
 export { default as Security } from './security'
 export { security } from './security'
-export { default as SecuritySuite } from './security_suite'
-export { securitySuite } from './security_suite'
+export { default as SecuritySuite, securityPresets, securitySuite } from './security_suite'
+export type { SecuritySuiteOptions } from './security_suite'
 
 export { default as Session } from './session'
 
@@ -63,12 +67,12 @@ export {
   oauth2Auth,
 }
 
-// Factory functions for easier middleware creation
+// Factory functions for easier middleware creation (forwarding optional configs)
 export const cors = (): Cors => new Cors()
-export const jsonBody = (): JsonBody => new JsonBody()
+export const jsonBody = (options?: JsonBodyOptions): JsonBody => new JsonBody(options)
 export const requestId = (): RequestId => new RequestId()
-export const session = (): Session => new Session()
-export const csrf = (): Csrf => new Csrf()
+export const session = (options?: ConstructorParameters<typeof Session>[0]): Session => new Session(options)
+export const csrf = (options?: CsrfOptions): Csrf => new Csrf(options)
 export function auth(options?: Partial<AuthOptions>): Auth {
   return new Auth({
     type: 'bearer',
@@ -78,44 +82,93 @@ export function auth(options?: Partial<AuthOptions>): Auth {
   })
 }
 
-// Named middleware mapping for string-based middleware references (lazy-loaded)
-let _middleware: Record<string, any> | null = null
+// Per-entry lazy factories so touching one key never instantiates all 8 middlewares
+// (avoids unnecessary RateLimit / Session background timers on unused entries)
+const BUILTIN_MIDDLEWARE_FACTORIES: Record<string, () => any> = {
+  'Middleware/Cors': () => new Cors(),
+  'Middleware/JsonBody': () => new JsonBody(),
+  'Middleware/RequestId': () => new RequestId(),
+  'Middleware/Session': () => new Session(),
+  'Middleware/Csrf': () => new Csrf(),
+  'Middleware/Auth': () => new Auth({
+    type: 'bearer',
+    // Fail closed until configured with a real validator
+    validator: () => false,
+  }),
+  'Middleware/RateLimit': () => createRateLimit(),
+  'Middleware/RequestSigning': () => new RequestSigning({
+    secret: process.env.REQUEST_SIGNING_SECRET || '',
+  }),
+}
 
-function getMiddleware(): Record<string, any> {
-  if (!_middleware) {
-    _middleware = {
-      'Middleware/Cors': new Cors(),
-      'Middleware/JsonBody': new JsonBody(),
-      'Middleware/RequestId': new RequestId(),
-      'Middleware/Session': new Session(),
-      'Middleware/Csrf': new Csrf(),
-      'Middleware/Auth': new Auth({
-        type: 'bearer',
-        // Fail closed until configured with a real validator
-        validator: () => false,
-      }),
-      'Middleware/RateLimit': createRateLimit(),
-      'Middleware/RequestSigning': new RequestSigning({
-        secret: process.env.REQUEST_SIGNING_SECRET || '',
-      }),
-    }
+const instantiatedMiddleware: Record<string, any> = Object.create(null)
+const deletedKeys = new Set<string>()
+
+function hasMiddlewareKey(prop: string): boolean {
+  if (deletedKeys.has(prop))
+    return false
+  return Object.hasOwn(instantiatedMiddleware, prop) || Object.hasOwn(BUILTIN_MIDDLEWARE_FACTORIES, prop)
+}
+
+function resolveMiddlewareEntry(prop: string): any {
+  if (deletedKeys.has(prop))
+    return undefined
+  if (Object.hasOwn(instantiatedMiddleware, prop)) {
+    return instantiatedMiddleware[prop]
   }
-  return _middleware
+  if (Object.hasOwn(BUILTIN_MIDDLEWARE_FACTORIES, prop)) {
+    const instance = BUILTIN_MIDDLEWARE_FACTORIES[prop]!()
+    instantiatedMiddleware[prop] = instance
+    return instance
+  }
+  return undefined
 }
 
 export const middleware: Record<string, any> = new Proxy({} as Record<string, any>, {
   get(_target, prop) {
-    return getMiddleware()[prop as string]
+    if (typeof prop !== 'string')
+      return undefined
+    return resolveMiddlewareEntry(prop)
+  },
+  has(_target, prop) {
+    return typeof prop === 'string' && hasMiddlewareKey(prop)
+  },
+  set(_target, prop, value) {
+    if (typeof prop !== 'string')
+      return false
+    deletedKeys.delete(prop)
+    instantiatedMiddleware[prop] = value
+    return true
+  },
+  deleteProperty(_target, prop) {
+    if (typeof prop !== 'string')
+      return false
+    delete instantiatedMiddleware[prop]
+    deletedKeys.add(prop)
+    return true
   },
   ownKeys() {
-    return Object.keys(getMiddleware())
+    const keys = new Set<string>()
+    for (const k of Object.keys(BUILTIN_MIDDLEWARE_FACTORIES)) {
+      if (!deletedKeys.has(k))
+        keys.add(k)
+    }
+    for (const k of Object.keys(instantiatedMiddleware)) {
+      if (!deletedKeys.has(k))
+        keys.add(k)
+    }
+    return Array.from(keys)
   },
   getOwnPropertyDescriptor(_target, prop) {
-    const value = getMiddleware()[prop as string]
-    if (value !== undefined) {
-      return { configurable: true, enumerable: true, value }
+    if (typeof prop !== 'string' || !hasMiddlewareKey(prop)) {
+      return undefined
     }
-    return undefined
+    return {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: resolveMiddlewareEntry(prop),
+    }
   },
 })
 

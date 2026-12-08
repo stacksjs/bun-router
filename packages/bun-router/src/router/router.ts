@@ -109,7 +109,7 @@ export class Router {
   private conditionalMiddleware: Array<{ condition: MiddlewareCondition, middleware: MiddlewareHandler[] }> = []
 
   // Middleware pipeline for advanced features
-  _middlewarePipeline?: MiddlewarePipeline
+  declare _middlewarePipeline?: MiddlewarePipeline
 
   // Bumped whenever global middleware changes; per-route compiled chains
   // cache against this epoch and rebuild when it moves
@@ -966,7 +966,7 @@ export class Router {
     // and {tenant}.example.com) PLUS global routes (matching `matchRoute` fallback semantics).
     const potentialRoutes: Route[] = []
     if (domain && this._hasDomainRoutes) {
-      const matchDomainFn = (this as any).matchDomain as ((p: string, h: string) => boolean) | undefined
+      const matchDomainFn = (this as any).matchDomain as ((_p: string, _h: string) => boolean) | undefined
       for (const [pattern, domainRoutes] of Object.entries(this.domains)) {
         const matches = matchDomainFn
           ? matchDomainFn.call(this, pattern, domain)

@@ -205,15 +205,39 @@ export default class FileSecurity {
     // Strip any directory components across POSIX and Windows separators first
     const leaf = filename.replace(/\\/g, '/').split('/').pop() ?? ''
 
+    // Strip Unicode bidirectional control characters (prevents RTLO extension spoofing)
+    const noBidi = leaf.replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/gu, '')
+
     // Remove or replace ALL dangerous characters globally
-    return leaf
+    let cleaned = noBidi
       // eslint-disable-next-line no-control-regex
       .replace(/[<>:"/\\|?*\u0000-\u001F\u007F]/gu, '_')
       .replace(/\.\.+/g, '.') // Collapse consecutive dots
       .replace(/^\.+/, '') // Remove leading dots
       .replace(/\.+$/, '') // Remove trailing dots
       .replace(/\s+/g, '_') // Replace spaces with underscores
-      .substring(0, this.config.maxFilenameLength) // Truncate if too long
+
+    // Neutralize Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    const firstDot = cleaned.indexOf('.')
+    const basePart = firstDot === -1 ? cleaned : cleaned.slice(0, firstDot)
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(basePart)) {
+      cleaned = `_${cleaned}`
+    }
+
+    // Truncate while preserving the extension (so `.html` is never chopped into `.htm`/`.sh`)
+    const maxLen = this.config.maxFilenameLength
+    if (cleaned.length > maxLen) {
+      const ext = this.getFileExtension(cleaned)
+      if (ext && ext.length < maxLen) {
+        const stemBudget = maxLen - ext.length
+        cleaned = `${cleaned.slice(0, stemBudget)}${ext}`
+      }
+      else {
+        cleaned = cleaned.slice(0, maxLen)
+      }
+    }
+
+    return cleaned
   }
 
   private getFileExtension(filename: string): string {
@@ -246,11 +270,22 @@ export default class FileSecurity {
     return this.sanitizeFilename(originalName)
   }
 
-  // Check if file type is allowed based on whitelist
+  // Check if file type is allowed based on whitelist (handles MIME parameters & type/* wildcards)
   isAllowedFileType(mimetype: string, allowedTypes: string[]): boolean {
     if (allowedTypes.length === 0)
       return true
-    return allowedTypes.includes(mimetype)
+    const essence = mimetype.split(';')[0]!.trim().toLowerCase()
+    if (!essence)
+      return false
+    return allowedTypes.some((raw) => {
+      const allowed = raw.split(';')[0]!.trim().toLowerCase()
+      if (allowed === '*/*' || allowed === essence)
+        return true
+      if (allowed.endsWith('/*')) {
+        return essence.startsWith(allowed.slice(0, -1))
+      }
+      return false
+    })
   }
 
   // Check file size limits

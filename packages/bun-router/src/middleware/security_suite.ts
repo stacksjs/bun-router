@@ -20,6 +20,7 @@ export interface SecuritySuiteOptions {
  */
 export default class SecuritySuite {
   private middlewares: MiddlewareHandler[] = []
+  private disposableInstances: Array<{ destroy?: () => void }> = []
 
   constructor(options: SecuritySuiteOptions = {}) {
     const securityConfig = (config.server?.security || {}) as any
@@ -34,22 +35,39 @@ export default class SecuritySuite {
     ]
 
     const order = options.order || defaultOrder
-    const hasDedicatedCsp = options.contentSecurityPolicy !== false
-      && securityConfig.helmet?.contentSecurityPolicy !== false
-      && order.includes('contentSecurityPolicy')
-    const hasHelmet = options.helmet !== false
-      && securityConfig.helmet?.enabled !== false
-      && order.includes('helmet')
+
+    // Explicit per-route options take precedence over global config;
+    // `{ enabled: false }` also disables instantiation (no leaked background timers)
+    const isLayerEnabled = (opt: boolean | object | undefined, globalDefault: boolean): boolean => {
+      if (opt === false)
+        return false
+      if (opt === true)
+        return true
+      if (opt && typeof opt === 'object') {
+        return (opt as { enabled?: boolean }).enabled !== false
+      }
+      return globalDefault
+    }
+
+    const ddosEnabled = isLayerEnabled(options.ddosProtection, securityConfig.ddos?.enabled !== false)
+    const securityEnabled = isLayerEnabled(options.security, true)
+    const helmetEnabled = isLayerEnabled(options.helmet, securityConfig.helmet?.enabled !== false)
+    const cspEnabled = isLayerEnabled(options.contentSecurityPolicy, securityConfig.helmet?.contentSecurityPolicy !== false)
+    const inputValEnabled = isLayerEnabled(options.inputValidation, securityConfig.inputValidation?.enabled !== false)
+
+    const hasDedicatedCsp = cspEnabled && order.includes('contentSecurityPolicy')
+    const hasHelmet = helmetEnabled && order.includes('helmet')
 
     // Initialize middleware based on configuration and order
     for (const middlewareName of order) {
       switch (middlewareName) {
         case 'ddosProtection':
-          if (options.ddosProtection !== false && securityConfig.ddos?.enabled !== false) {
+          if (ddosEnabled) {
             const ddosOptions = typeof options.ddosProtection === 'object'
               ? options.ddosProtection
               : {}
             const ddosInstance = new DDoSProtection(ddosOptions)
+            this.disposableInstances.push(ddosInstance)
             this.middlewares.push((req: EnhancedRequest, next: NextFunction) =>
               ddosInstance.handle(req, next),
             )
@@ -57,7 +75,7 @@ export default class SecuritySuite {
           break
 
         case 'security':
-          if (options.security !== false) {
+          if (securityEnabled) {
             const rawSecOptions = typeof options.security === 'object'
               ? (options.security as any)
               : {}
@@ -79,7 +97,7 @@ export default class SecuritySuite {
           break
 
         case 'helmet':
-          if (options.helmet !== false && securityConfig.helmet?.enabled !== false) {
+          if (helmetEnabled) {
             const rawHelmetOptions = typeof options.helmet === 'object'
               ? (options.helmet as any)
               : {}
@@ -95,8 +113,7 @@ export default class SecuritySuite {
           break
 
         case 'contentSecurityPolicy':
-          if (options.contentSecurityPolicy !== false
-            && securityConfig.helmet?.contentSecurityPolicy !== false) {
+          if (cspEnabled) {
             const cspOptions = typeof options.contentSecurityPolicy === 'object'
               ? options.contentSecurityPolicy
               : {}
@@ -108,8 +125,7 @@ export default class SecuritySuite {
           break
 
         case 'inputValidation':
-          if (options.inputValidation !== false
-            && securityConfig.inputValidation?.enabled !== false) {
+          if (inputValEnabled) {
             const validationOptions = typeof options.inputValidation === 'object'
               ? options.inputValidation
               : {}
@@ -121,6 +137,16 @@ export default class SecuritySuite {
           break
       }
     }
+  }
+
+  /**
+   * Release any background timers held by child security middleware (e.g. DDoSProtection)
+   */
+  destroy(): void {
+    for (const inst of this.disposableInstances) {
+      inst.destroy?.()
+    }
+    this.disposableInstances = []
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response | null> {
@@ -143,9 +169,11 @@ export default class SecuritySuite {
 /**
  * Factory function to create a security suite middleware
  */
-export function securitySuite(options: SecuritySuiteOptions = {}): MiddlewareHandler {
+export function securitySuite(options: SecuritySuiteOptions = {}): MiddlewareHandler & { destroy: () => void } {
   const instance = new SecuritySuite(options)
-  return async (req: EnhancedRequest, next: NextFunction) => instance.handle(req, next)
+  const handler = (async (req: EnhancedRequest, next: NextFunction) => instance.handle(req, next)) as MiddlewareHandler & { destroy: () => void }
+  handler.destroy = () => instance.destroy()
+  return handler
 }
 
 /**
@@ -234,7 +262,7 @@ export const securityPresets = {
       attackPrevention: { enabled: true },
       requestFiltering: {
         enabled: true,
-        allowedMethods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
+        allowedMethods: ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'DELETE', 'PATCH'],
       },
       responseSecurity: { enabled: true },
     },
