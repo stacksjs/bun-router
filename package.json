@@ -19,25 +19,10 @@
     "bun",
     "typescript"
   ],
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./*": {
-      "import": "./dist/*"
-    }
-  },
-  "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "files": [
-    "README.md",
-    "dist"
-  ],
   "scripts": {
     "build": "cd ./packages/bun-router && bun run build",
     "bench:runtime-import": "bun bench/runtime-import/run.ts",
-    "compile": "bun build ./bin/cli.ts --compile --minify --outfile bin/router",
+    "compile": "bun build ./packages/bun-router/bin/cli.ts --compile --minify --outfile ./packages/bun-router/bin/router",
     "compile:all": "bun run compile:linux-x64 && bun run compile:linux-arm64 && bun run compile:windows-x64 && bun run compile:darwin-x64 && bun run compile:darwin-arm64",
     "compile:linux-x64": "bun build ./packages/bun-router/bin/cli.ts --compile --minify --target=bun-linux-x64 --outfile ./packages/bun-router/dist/bin/router-linux-x64",
     "compile:linux-arm64": "bun build ./packages/bun-router/bin/cli.ts --compile --minify --target=bun-linux-arm64 --outfile ./packages/bun-router/dist/bin/router-linux-arm64",
@@ -54,7 +39,7 @@
     "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
     "prepublishOnly": "bun --bun run build",
     "package:bin": "bun run compile:all && bun run zip",
-    "test": "bun test packages/bun-router/test",
+    "test": "bun test",
     "lint": "bunx --bun pickier .",
     "lint:fix": "bunx --bun pickier . --fix",
     "format": "bunx --bun pickier . --format",
@@ -63,7 +48,7 @@
     "changelog:generate": "bunx @stacksjs/logsmith --output CHANGELOG.md",
     "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
     "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --yes",
-    "publish:patch": "bunx --bun @stacksjs/bumpx patch --recursive --yes",
+    "publish:patch": "bunx --bun @stacksjs/bumpx patch --recursive --yes && cd packages/bun-router && bun publish --access public",
     "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --yes && cd packages/bun-router && bun publish --access public",
     "release:major": "bunx --bun @stacksjs/bumpx major --recursive --yes && cd packages/bun-router && bun publish --access public",
     "dev:docs": "bun --bun bunpress dev docs",

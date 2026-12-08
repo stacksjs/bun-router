@@ -9,6 +9,9 @@
     "moduleResolution": "bundler",
     "paths": {
       "bun-router": [
+        "./packages/bun-router/src/index.ts"
+      ],
+      "bun-router/*": [
         "./packages/bun-router/src/*"
       ]
     },

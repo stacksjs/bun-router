@@ -38,9 +38,25 @@
       "bun": "./dist/container/index.js",
       "import": "./dist/container/index.js"
     },
-    "./*": {
-      "bun": "./dist/*",
-      "import": "./dist/*"
+    "./container/decorators": {
+      "types": "./dist/container/decorators.d.ts",
+      "bun": "./dist/container/decorators.js",
+      "import": "./dist/container/decorators.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "bun": "./dist/testing/index.js",
+      "import": "./dist/testing/index.js"
+    },
+    "./development": {
+      "types": "./dist/development/index.d.ts",
+      "bun": "./dist/development/index.js",
+      "import": "./dist/development/index.js"
+    },
+    "./docs": {
+      "types": "./dist/docs.d.ts",
+      "bun": "./dist/docs.js",
+      "import": "./dist/docs.js"
     }
   },
   "publishConfig": {
@@ -60,9 +76,25 @@
         "bun": "./dist/container/index.js",
         "import": "./dist/container/index.js"
       },
-      "./*": {
-        "bun": "./dist/*",
-        "import": "./dist/*"
+      "./container/decorators": {
+        "types": "./dist/container/decorators.d.ts",
+        "bun": "./dist/container/decorators.js",
+        "import": "./dist/container/decorators.js"
+      },
+      "./testing": {
+        "types": "./dist/testing/index.d.ts",
+        "bun": "./dist/testing/index.js",
+        "import": "./dist/testing/index.js"
+      },
+      "./development": {
+        "types": "./dist/development/index.d.ts",
+        "bun": "./dist/development/index.js",
+        "import": "./dist/development/index.js"
+      },
+      "./docs": {
+        "types": "./dist/docs.d.ts",
+        "bun": "./dist/docs.js",
+        "import": "./dist/docs.js"
       }
     }
   },
@@ -77,7 +109,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "bun --bun build.ts && bun run compile",
+    "build": "bun --bun build.ts",
     "compile": "bun build ./bin/cli.ts --compile --minify --outfile bin/router",
     "compile:all": "bun run compile:linux-x64 && bun run compile:linux-arm64 && bun run compile:windows-x64 && bun run compile:darwin-x64 && bun run compile:darwin-arm64",
     "compile:linux-x64": "bun build ./bin/cli.ts --compile --minify --target=bun-linux-x64 --outfile bin/router-linux-x64",
@@ -107,10 +139,14 @@
     "ts-rate-limiter": "^0.4.2"
   },
   "peerDependencies": {
-    "@stacksjs/stx": ">=0.2.227"
+    "@stacksjs/stx": ">=0.2.227",
+    "bunfig": "*"
   },
   "peerDependenciesMeta": {
     "@stacksjs/stx": {
+      "optional": true
+    },
+    "bunfig": {
       "optional": true
     }
   }

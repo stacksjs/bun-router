@@ -1,5 +1,9 @@
 import { createCLI } from './cli/index'
 
-// Create and run the CLI
-const cli = createCLI()
-cli.parse()
+export { createCLI }
+
+// Only parse argv when invoked directly as a CLI entrypoint
+if (import.meta.main) {
+  const cli = createCLI()
+  cli.parse()
+}

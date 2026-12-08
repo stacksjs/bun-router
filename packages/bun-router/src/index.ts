@@ -75,8 +75,8 @@ export { ENRICHED_NOT_FOUND_RESPONSE } from './response/markers'
 export * from './router'
 export { MiddlewareGroupRegistry, middlewareGroups } from './router/middleware-groups'
 
-// Testing utilities
-export * from './testing'
+// Testing utilities are exported from `@stacksjs/bun-router/testing` so
+// production bundles do not pull `bun:test` into runtime code.
 
 /*
  * Typed routes, and the client that reads them.

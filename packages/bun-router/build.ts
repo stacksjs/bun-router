@@ -10,9 +10,17 @@ await rm('./dist', { recursive: true, force: true })
 
 const [build] = await Promise.all([
   Bun.build({
-    // container/index is its own entrypoint so the documented
-    // `@stacksjs/bun-router/container` subpath import resolves at runtime
-    entrypoints: ['src/index.ts', 'src/runtime.ts', 'src/cli.ts', 'src/container/index.ts'],
+    // Explicit entrypoints matching every documented subpath export in package.json
+    entrypoints: [
+      'src/index.ts',
+      'src/runtime.ts',
+      'src/cli.ts',
+      'src/container/index.ts',
+      'src/container/decorators.ts',
+      'src/testing/index.ts',
+      'src/development/index.ts',
+      'src/docs.ts',
+    ],
     outdir: './dist',
     splitting: true,
     target: 'bun',
@@ -30,7 +38,7 @@ const [build] = await Promise.all([
     //
     // The two declared dependencies are external for the ordinary reason —
     // consumers install them, so bundling only pins a stale version.
-    external: ['@stacksjs/stx', '@stacksjs/clapp', 'ts-rate-limiter'],
+    external: ['@stacksjs/stx', '@stacksjs/clapp', 'ts-rate-limiter', 'bunfig', 'bun:test'],
   }),
   $`bunx --bun tsc -p tsconfig.build.json`,
 ])
@@ -52,7 +60,15 @@ if (!cli.startsWith('#!'))
 // Adding "sideEffects": false to this package.json is what triggered it: the
 // bundler applies the field to our own sources and drops module bodies while
 // keeping their re-exported names. Do not re-add it without checking this passes.
-for (const entry of ['./dist/index.js', './dist/runtime.js', './dist/cli.js', './dist/container/index.js']) {
+for (const entry of [
+  './dist/index.js',
+  './dist/runtime.js',
+  './dist/cli.js',
+  './dist/container/index.js',
+  './dist/container/decorators.js',
+  './dist/development/index.js',
+  './dist/docs.js',
+]) {
   try {
     await import(entry)
   }
@@ -61,4 +77,10 @@ for (const entry of ['./dist/index.js', './dist/runtime.js', './dist/cli.js', '.
     console.error(error instanceof Error ? error.message : error)
     process.exit(1)
   }
+}
+
+// Verify testing subpath emitted (importing bun:test requires the bun test runner)
+if (!(await Bun.file('./dist/testing/index.js').exists())) {
+  console.error('\nBuild did not emit ./dist/testing/index.js')
+  process.exit(1)
 }

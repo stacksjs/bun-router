@@ -790,6 +790,8 @@ export interface CookieOptions {
   path?: string
   domain?: string
   sameSite?: 'strict' | 'lax' | 'none'
+  priority?: 'low' | 'medium' | 'high'
+  partitioned?: boolean
 }
 
 /**
@@ -1184,6 +1186,12 @@ export type Compressor =
   | '256KB'
 
 export interface ServerOptions<T extends WebSocketData = WebSocketData> extends Partial<Omit<Server<T>, 'websocket' | 'development'>> {
+  port?: number
+  hostname?: string
+  idleTimeout?: number
+  maxRequestBodySize?: number
+  reusePort?: boolean
+  tls?: any
   websocket?: WebSocketConfig<T>
   /**
    * Pre-computed static responses served by Bun's native static dispatch.

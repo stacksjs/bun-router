@@ -12,7 +12,7 @@ temp
 docs/.vitepress/cache
 /docs/.bunpress
 .env
-packages/bun-router/bin/router
+packages/bun-router/bin/router*
 pantry
 # Generated CLI artifacts (bun-router middleware-map output)
 packages/bun-router/middleware-map.ts
