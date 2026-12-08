@@ -153,5 +153,9 @@ declare module './router' {
     permanentRedirect(url: string): Response
     fallback(handler: ActionHandler): Router
     route(name: string, params?: Record<string, string>): string
+    name(prefix: string, callback: () => void): Router
+    controller(controller: string, callback: () => void): Router
+    buildBunServeRoutes(): Record<string, any>
+    stop(closeActiveConnections?: boolean): Promise<void>
   }
 }

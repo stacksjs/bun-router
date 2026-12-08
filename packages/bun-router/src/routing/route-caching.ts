@@ -39,15 +39,14 @@ export class RouteCacheKeyGenerator {
     const method = req.method
     const path = url.pathname
 
-    // Base key components
-    const keyParts = [method, path]
+    // Base key components (include hostname so multi-tenant hosts never collide)
+    const keyParts = [method, url.hostname, path]
 
     // Add query parameters (excluding specified ones)
-    const queryParams = new URLSearchParams(url.search)
     const excludeQuery = config.excludeQuery || []
 
     const relevantQuery: string[] = []
-    for (const [key, value] of queryParams.entries()) {
+    for (const [key, value] of url.searchParams.entries()) {
       if (!excludeQuery.includes(key)) {
         relevantQuery.push(`${key}=${value}`)
       }
@@ -57,13 +56,17 @@ export class RouteCacheKeyGenerator {
       keyParts.push(relevantQuery.sort().join('&'))
     }
 
-    // Add vary headers
+    // Add vary headers (hash sensitive headers like Authorization/Cookie so raw tokens are never stored/leaked)
     if (config.varyBy) {
       const varyValues: string[] = []
       for (const header of config.varyBy) {
         const value = req.headers.get(header)
         if (value) {
-          varyValues.push(`${header}:${value}`)
+          const lower = header.toLowerCase()
+          const safeVal = (lower === 'authorization' || lower === 'cookie' || lower === 'x-api-key')
+            ? Bun.hash(value).toString(16)
+            : value
+          varyValues.push(`${header}:${safeVal}`)
         }
       }
       if (varyValues.length > 0) {
@@ -84,7 +87,27 @@ export class RouteCacheManager {
   private keyTags: Map<string, Set<string>> = new Map() // cache key -> tags
 
   constructor(maxSize: number = 1000) {
-    this.cache = new LRUCache<CachedResponse>({ maxSize })
+    this.cache = new LRUCache<CachedResponse>({
+      maxSize,
+      onEvict: (evictedKey) => {
+        this.removeKeyTags(evictedKey)
+      },
+    })
+  }
+
+  private removeKeyTags(key: string): void {
+    const tags = this.keyTags.get(key)
+    if (tags) {
+      for (const tag of tags) {
+        const keys = this.tagIndex.get(tag)
+        if (keys) {
+          keys.delete(key)
+          if (keys.size === 0)
+            this.tagIndex.delete(tag)
+        }
+      }
+      this.keyTags.delete(key)
+    }
   }
 
   /**
@@ -217,17 +240,21 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
       // Return cached response
       const headers = new Headers(cached.headers)
 
-      // Add cache headers
+      // Add opaque cache headers (NEVER emit raw cacheKey which could expose vary headers)
       headers.set('X-Cache', 'HIT')
-      headers.set('X-Cache-Key', cacheKey)
 
       if (cached.etag) {
         headers.set('ETag', cached.etag)
 
-        // Check if client has matching ETag
+        // Check if client has matching ETag (supports weak comparison, comma-lists, and '*')
         const clientETag = req.headers.get('If-None-Match')
-        if (clientETag === cached.etag) {
-          return new Response(null, { status: 304, headers })
+        if (clientETag) {
+          const stripWeak = (t: string) => t.trim().replace(/^W\//i, '')
+          const target = stripWeak(cached.etag)
+          const tags = clientETag.split(',').map(t => t.trim())
+          if (tags.includes('*') || tags.some(t => stripWeak(t) === target)) {
+            return new Response(null, { status: 304, headers })
+          }
         }
       }
 
@@ -240,15 +267,20 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
     // Execute route handler
     const response = await next()
 
-    // Only cache successful responses
-    if (response.status >= 200 && response.status < 300) {
+    // Respect Cache-Control: private|no-store|no-cache and Set-Cookie
+    const resCC = response.headers.get('Cache-Control')?.toLowerCase() ?? ''
+    const isPrivateOrNoStore = resCC.includes('private') || resCC.includes('no-store') || resCC.includes('no-cache')
+    const hasSetCookie = Boolean(response.headers.get('Set-Cookie'))
+
+    // Only cache safe successful responses
+    if (response.status >= 200 && response.status < 300 && !isPrivateOrNoStore && !hasSetCookie) {
       try {
         // Clone response to cache it
         const responseClone = response.clone()
         const body = await responseClone.arrayBuffer()
 
-        // Generate ETag
-        const etag = await generateETag(body)
+        // Generate ETag using fast native Bun.hash
+        const etag = `"${Bun.hash(new Uint8Array(body)).toString(16)}"`
 
         // Prepare headers for caching
         const headers: Record<string, string> = {}
@@ -271,10 +303,9 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
         // Store in cache
         await routeCacheManager.set(cacheKey, cachedResponse)
 
-        // Add cache headers to original response
+        // Add cache headers to original response (never leak raw cacheKey)
         const originalHeaders = new Headers(response.headers)
         originalHeaders.set('X-Cache', 'MISS')
-        originalHeaders.set('X-Cache-Key', cacheKey)
         originalHeaders.set('ETag', etag)
 
         return new Response(response.body, {
@@ -291,16 +322,6 @@ export function createRouteCacheMiddleware(config: RouteCacheConfig) {
 
     return response
   }
-}
-
-/**
- * Generate ETag from response body
- */
-async function generateETag(body: ArrayBuffer): Promise<string> {
-  const hash = await crypto.subtle.digest('SHA-256', body)
-  const hashArray = Array.from(new Uint8Array(hash))
-  const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('')
-  return `"${hashHex.substring(0, 16)}"` // Use first 16 chars for ETag
 }
 
 /**

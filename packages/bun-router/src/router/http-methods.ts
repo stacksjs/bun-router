@@ -22,8 +22,10 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
       ): Router {
         // Apply current group settings if in a group
         let routePath = path
-        let routeMiddleware: MiddlewareHandler[] = []
+        const routeMiddleware: MiddlewareHandler[] = []
         const routeType = type || 'web'
+        let routeName = name
+        let resolvedHandler = handler
 
         if (this.currentGroup) {
           // Apply prefix if it exists
@@ -31,9 +33,37 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
             routePath = joinPaths(this.currentGroup.prefix, path)
           }
 
-          // Apply middleware if it exists
+          // Apply name prefix if in router.name() group
+          if ((this.currentGroup as any).namePrefix && routeName) {
+            routeName = `${(this.currentGroup as any).namePrefix}.${routeName}`
+          }
+
+          // Apply group controller when handler is a method name string (e.g. 'index')
+          const groupController = (this.currentGroup as any).controller
+          if (groupController && typeof resolvedHandler === 'string' && !resolvedHandler.includes('@') && !resolvedHandler.includes('/')) {
+            if (typeof groupController === 'string') {
+              resolvedHandler = `${groupController}@${resolvedHandler}` as ActionHandler
+            }
+            else if (typeof groupController === 'function') {
+              const methodName = resolvedHandler
+              resolvedHandler = (req: EnhancedRequest) => {
+                const instance = new groupController()
+                if (typeof instance[methodName] !== 'function') {
+                  throw new Error(`Controller method "${methodName}" not found`)
+                }
+                return instance[methodName](req)
+              }
+            }
+          }
+
+          // Resolve every group middleware item (supports string aliases like 'auth', 'throttle:60,1')
           if (this.currentGroup.middleware && this.currentGroup.middleware.length > 0) {
-            routeMiddleware = [...this.currentGroup.middleware] as MiddlewareHandler[]
+            for (const middlewareItem of this.currentGroup.middleware) {
+              const resolved = this.resolveMiddleware(middlewareItem)
+              if (resolved) {
+                routeMiddleware.push(resolved)
+              }
+            }
           }
         }
 
@@ -65,7 +95,7 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
         const route: Route = {
           method: method.toUpperCase(),
           path: routePath,
-          handler,
+          handler: resolvedHandler,
           domain,
           params: {},
           middleware: routeMiddleware,
@@ -110,18 +140,18 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
           },
         }
 
-        // If the first handler for this method/path is a Response object,
-        // retain the HTTP method for Bun's native zero-allocation dispatch.
-        // A path-only map makes a POST response answer GET (and every other
-        // method), while overwriting another response registered at the same
-        // path. Domain routes stay on the domain-aware fetch matcher.
-        const alreadyRegistered = domain
-          ? this.domains[domain]?.some((registered: Route) => registered.method === route.method && registered.path === routePath) === true
-          : this.routes.some((registered: Route) => registered.method === route.method && registered.path === routePath)
-        if (handler instanceof Response && !domain && !alreadyRegistered) {
+        // O(1) duplicate registration check using Set<string> instead of O(N) .some() scan
+        const regKey = `${domain || ''}:${route.method}:${routePath}`
+        if (!this._registeredRouteKeys) {
+          this._registeredRouteKeys = new Set<string>()
+        }
+        const alreadyRegistered = this._registeredRouteKeys.has(regKey)
+        this._registeredRouteKeys.add(regKey)
+
+        if (resolvedHandler instanceof Response && !domain && !alreadyRegistered) {
           const methodResponses = this.staticResponses.get(routePath) ?? new Map<string, Response>()
           if (!methodResponses.has(route.method)) {
-            methodResponses.set(route.method, handler)
+            methodResponses.set(route.method, resolvedHandler)
             this.staticResponses.set(routePath, methodResponses)
           }
         }
@@ -138,10 +168,16 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
           this.routes.push(route)
         }
 
-        // Add to static routes map for fast lookup if it's a static route.
-        // First registration wins — if a route is already registered (e.g., by user code),
-        // the framework default is skipped so users can override any route.
-        if (!routePath.includes('{') && !routePath.includes('*')) {
+        // Track last registered route(s) for chained .where() / .middleware() / .withoutNativeDispatch()
+        if (this._collectingMultiRoutes) {
+          this._lastRegisteredRoutes.push(route)
+        }
+        else {
+          this._lastRegisteredRoutes = [route]
+        }
+
+        // Add to global static routes map ONLY for non-domain static routes
+        if (!domain && !routePath.includes('{') && !routePath.includes('*')) {
           if (!this.staticRoutes.has(method.toUpperCase())) {
             this.staticRoutes.set(method.toUpperCase(), new Map())
           }
@@ -151,11 +187,11 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
           }
         }
 
-        // Add to named routes if name is provided
-        if (name) {
-          route.name = name
-          this.namedRoutes.set(name, route)
-          registerNamedRoute(name, route.path)
+        // Add to named routes if name is provided (with group namePrefix already applied)
+        if (routeName) {
+          route.name = routeName
+          this.namedRoutes.set(routeName, route)
+          registerNamedRoute(routeName, route.path)
         }
 
         // Add to optimized route compiler if available. Domain-scoped routes
@@ -293,8 +329,15 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
         name?: string,
         middleware?: (MiddlewareReference | MiddlewareHandler)[],
       ): Router {
-        for (const method of methods) {
-          this.addRoute(method, path, handler, type, name, middleware)
+        this._collectingMultiRoutes = true
+        this._lastRegisteredRoutes = []
+        try {
+          for (const method of methods) {
+            this.addRoute(method, path, handler, type, name, middleware)
+          }
+        }
+        finally {
+          this._collectingMultiRoutes = false
         }
         return this
       },
@@ -337,14 +380,14 @@ export function registerHttpMethods(RouterClass: typeof Router): void {
         }
 
         let url = route.path
-        // Replace path parameters
+        // Replace all occurrences of path parameters (including inline constraints `{id:\d+}` and optionals `{id?}`)
         for (const [param, value] of Object.entries(params)) {
-          url = url.replace(`{${param}}`, encodeURIComponent(value))
-          url = url.replace(`{${param}?}`, encodeURIComponent(value))
+          const escapedParam = param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const encoded = encodeURIComponent(String(value))
+          url = url.replace(new RegExp(`\\{${escapedParam}(?::[^}]+)?\\??\\}`, 'g'), encoded)
         }
 
-        // Drop unfilled optional placeholders and tidy up the slashes
-        // they leave behind (`/posts/{page?}` → `/posts`)
+        // Drop unfilled optional placeholders and tidy up slashes (`/posts/{page?}` → `/posts`)
         if (url.includes('{')) {
           url = url.replace(/\{[^}]+\?\}/g, '').replace(/\/{2,}/g, '/')
           if (url.length > 1 && url.endsWith('/')) {

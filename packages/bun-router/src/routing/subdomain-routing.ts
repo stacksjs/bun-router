@@ -47,10 +47,12 @@ export class DomainMatcher {
       parameters.push(paramName)
     }
 
-    // Convert pattern to regex
+    // Convert pattern to regex safely: escape regex chars except {} and *, then
+    // replace {param} with ([^.]+) and * with ([^.]+) so `*.example.com` compiles cleanly
     let regexPattern = pattern
-      .replace(/\./g, '\\.') // Escape dots
-      .replace(/\{([^}]+)\}/g, '([^.]+)') // Replace {param} with capture group
+      .replace(/[.+?^$()|[\]\\]/g, '\\$&')
+      .replace(/\{([^}]+)\}/g, '([^.]+)')
+      .replace(/\*/g, '[^.]+')
 
     // Ensure full domain match
     regexPattern = `^${regexPattern}$`
@@ -192,8 +194,9 @@ export class SubdomainRouter {
    * Add domain group to router
    */
   addDomainGroup(group: DomainGroup): void {
-    // Check if this is a wildcard pattern (no parameters, contains *)
-    if (group.pattern.pattern.includes('*') && group.pattern.parameters.length === 0) {
+    // Store all domain groups (including wildcards like *.example.com) in order
+    // so multiple wildcard patterns don't clobber each other
+    if (group.pattern.pattern === '*') {
       this.wildcardGroup = group
     }
     else {
@@ -205,7 +208,7 @@ export class SubdomainRouter {
    * Find matching domain group and extract parameters
    */
   findDomainGroup(domain: string): { group: DomainGroup, parameters: Record<string, string> } | null {
-    // Try specific domain patterns first
+    // Try specific & patterned domain groups first
     for (const group of this.domainGroups) {
       const parameters = group.matchesDomain(domain)
       if (parameters !== null) {
@@ -213,8 +216,8 @@ export class SubdomainRouter {
       }
     }
 
-    // Fall back to wildcard group if available
-    if (this.wildcardGroup) {
+    // Fall back to catch-all '*' wildcard group only when its pattern matches
+    if (this.wildcardGroup && this.wildcardGroup.matchesDomain(domain) !== null) {
       return {
         group: this.wildcardGroup,
         parameters: DomainMatcher.extractSubdomainInfo(domain).parameters,

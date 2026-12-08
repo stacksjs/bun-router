@@ -1,14 +1,16 @@
 import type { Server } from 'bun'
+import type { CompressionOptions } from '../response/compression'
 import type { EnhancedRequest, HTTPMethod, Route, ServerOptions } from '../types'
 import type { Router } from './router'
-import { getParsedCookies, getParsedQuery, getParsedURL, RequestWithMacros } from '../request/macros'
+import process from 'node:process'
+import { corsPreflightResponse } from '../middleware/cors'
 import { registerPeerSource } from '../request/client-address'
 import { runWithRequest, runWithRequestArguments, setCurrentRequest } from '../request/context'
-import type { CompressionOptions } from '../response/compression'
+import { getParsedCookies, getParsedQuery, getParsedURL, RequestWithMacros } from '../request/macros'
 import { applyResponseCompression } from '../response/compression'
-import { corsPreflightResponse } from '../middleware/cors'
 import { markEnrichedNotFoundResponse } from '../response/markers'
 import { methodNotAllowedResponse } from '../response/method-not-allowed'
+import { decodeParam } from '../utils/decode-param'
 import { createHandlerInvoker } from './handler-resolver'
 import { resolveMiddlewareChain } from './middleware-chain'
 
@@ -23,16 +25,20 @@ function getRequestPathname(url: string): string {
     authorityStart = schemeEnd === -1 ? 0 : schemeEnd + 3
   }
 
+  // Stop authority scan before any '?' or '#' so `http://host?r=/admin` resolves to '/'
+  const firstQuery = url.indexOf('?', authorityStart)
+  const firstHash = url.indexOf('#', authorityStart)
+  let authorityEnd = url.length
+  if (firstQuery !== -1 && firstQuery < authorityEnd)
+    authorityEnd = firstQuery
+  if (firstHash !== -1 && firstHash < authorityEnd)
+    authorityEnd = firstHash
+
   const pathStart = url.indexOf('/', authorityStart)
-  if (pathStart === -1)
+  if (pathStart === -1 || pathStart >= authorityEnd)
     return '/'
 
-  const queryStart = url.indexOf('?', pathStart)
-  if (queryStart !== -1)
-    return url.slice(pathStart, queryStart)
-
-  const hashStart = url.indexOf('#', pathStart)
-  return hashStart === -1 ? url.slice(pathStart) : url.slice(pathStart, hashStart)
+  return url.slice(pathStart, authorityEnd)
 }
 
 async function finishAsyncMatchedResponse(
@@ -56,19 +62,17 @@ async function finishAsyncMatchedResponse(
 
 function finishNativeRouteError(router: Router, req: Request, error: unknown): Response | Promise<Response> {
   console.error('Error handling request:', error)
+  const isProd = process.env.NODE_ENV === 'production'
   const handled = router.errorHandler
     ? router.errorHandler(error as Error)
     : new Response(JSON.stringify({
         success: false,
         message: 'Internal Server Error',
-        error: error instanceof Error ? error.message : String(error),
+        ...(isProd ? {} : { error: error instanceof Error ? error.message : String(error) }),
       }), {
         status: 500,
         headers: {
           'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Accept, Origin',
         },
       })
 
@@ -131,11 +135,15 @@ function dispatchNativeRoute(
   const { router, route, isWildcard } = context
   let params: Record<string, string> = req.params ?? {}
   if (isWildcard) {
-    // Bun doesn't expose the wildcard remainder as a param; mirror the
-    // fetch matcher's `wildcard` key.
+    // Bun doesn't expose the wildcard remainder as a param; decode each
+    // segment identically to RouteTrie.paramsFor.
     const pathname = new URL(req.url).pathname
     const basePath = route.path === '*' ? '/' : route.path.slice(0, -1)
-    params = { ...params, wildcard: pathname.slice(basePath.length) }
+    const rawRest = pathname.slice(basePath.length)
+    const decodedRest = rawRest
+      ? rawRest.split('/').map(decodeParam).join('/')
+      : ''
+    params = { ...params, wildcard: decodedRest }
   }
 
   let response: Response | Promise<Response>
@@ -208,10 +216,12 @@ RequestWithMacros.macroAccessor('cookies', function (this: EnhancedRequest) {
   const req = this
   const cookies = (): Record<string, string> => ({ ...getParsedCookies(req) })
 
-  // Direct map access (req.cookies.session). defineProperty instead of
-  // Object.assign — a cookie literally named `name` or `length` would
-  // collide with the function's own non-writable properties.
+  // Direct map access (req.cookies.session). Skip reserved Function.prototype /
+  // Object.prototype keys so a client cookie cannot clobber `call`/`apply`/`bind`/`get`/`set`.
+  const RESERVED_COOKIE_PROPS = new Set(['get', 'set', 'delete', 'getAll', 'call', 'apply', 'bind', 'prototype', '__proto__', 'constructor', 'toString', 'valueOf'])
   for (const [key, value] of Object.entries(getParsedCookies(req))) {
+    if (RESERVED_COOKIE_PROPS.has(key))
+      continue
     Object.defineProperty(cookies, key, {
       value,
       writable: true,
@@ -220,7 +230,12 @@ RequestWithMacros.macroAccessor('cookies', function (this: EnhancedRequest) {
     })
   }
 
-  cookies.get = (name: string) => getParsedCookies(req)[name]
+  cookies.get = (name: string) => {
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype')
+      return undefined
+    const parsed = getParsedCookies(req)
+    return Object.hasOwn(parsed, name) ? parsed[name] : undefined
+  }
   cookies.set = (name: string, value: string, options: any = {}) => {
     if (!req._cookiesToSet) {
       req._cookiesToSet = []
@@ -268,6 +283,9 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         // Invalidate route cache before starting server
         this.invalidateCache()
 
+        // Save serve options for faithful reload()
+        this._lastServeOptions = { ...options }
+
         // Create server options
         const serverOptions: any = {
           idleTimeout: 255, // Max allowed timeout (255 seconds)
@@ -282,10 +300,12 @@ export function registerServerHandling(RouterClass: typeof Router): void {
 
         // Opt-in: hand compatible routes to Bun's native router so they
         // skip the fetch handler's URL parsing and matching entirely.
-        // Incompatible routes and 404/405/HEAD/preflight semantics keep
-        // flowing through the fetch fallback unchanged.
+        // Domain-scoped routers bypass native dispatch because Bun's native
+        // route table is path-only and cannot isolate hostnames.
         this._nativeRoutesEnabled = options.nativeRoutes === true
-        const serveRoutes = buildServeRoutes(this as ServeRouteRouter, this._nativeRoutesEnabled, options.static)
+        const serveRoutes = this._hasDomainRoutes
+          ? null
+          : buildServeRoutes(this as ServeRouteRouter, this._nativeRoutesEnabled, options.static)
         if (serveRoutes) {
           serverOptions.routes = serveRoutes
         }
@@ -313,7 +333,21 @@ export function registerServerHandling(RouterClass: typeof Router): void {
     },
 
     /**
-     * Reload the HTTP server
+     * Gracefully stop the running HTTP server
+     */
+    stop: {
+      async value(closeActiveConnections = false): Promise<void> {
+        if (this.serverInstance) {
+          await this.serverInstance.stop(closeActiveConnections)
+          this.serverInstance = null
+        }
+      },
+      writable: true,
+      configurable: true,
+    },
+
+    /**
+     * Reload the HTTP server preserving all original serve() options
      */
     reload: {
       async value(): Promise<void> {
@@ -328,21 +362,27 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         const port = this.serverInstance.port
         const hostname = this.serverInstance.hostname
 
-        // Close the current server
-        this.serverInstance.stop()
+        // Close the current server cleanly before rebinding
+        await this.serverInstance.stop()
 
-        // Start a new server with the same configuration. The native
-        // route table is rebuilt so routes registered since serve()
-        // join it.
+        // Start a new server preserving TLS, idleTimeout, development, static, etc.
+        const savedOptions = this._lastServeOptions || {}
         const reloadOptions: any = {
+          idleTimeout: 255,
+          ...savedOptions,
           port,
           hostname,
           fetch: this.handleRequest.bind(this),
-          websocket: this.wsConfig || undefined,
+          websocket: this.wsConfig || savedOptions.websocket || undefined,
         }
-        const serveRoutes = buildServeRoutes(this as ServeRouteRouter, this._nativeRoutesEnabled)
+        const serveRoutes = this._hasDomainRoutes
+          ? null
+          : buildServeRoutes(this as ServeRouteRouter, this._nativeRoutesEnabled, savedOptions.static)
         if (serveRoutes) {
           reloadOptions.routes = serveRoutes
+        }
+        else {
+          delete reloadOptions.routes
         }
         this.serverInstance = Bun.serve(reloadOptions)
         // Middleware holding only a request asks this server for its socket peer.
@@ -552,11 +592,16 @@ export function registerServerHandling(RouterClass: typeof Router): void {
           entry[route.method] = wrapRoute(route, route.path.endsWith('*'))
         }
 
-        // GET routes answer HEAD automatically (mirrors the fetch
-        // matcher's HEAD→GET fallback, but stays on the native fast path)
+        // GET routes answer HEAD automatically, and every native route entry
+        // answers OPTIONS preflight via the configured preflight policy so
+        // Bun's native router doesn't intercept CORS preflights with a bare 405!
+        const preflightHandler = this.config.preflight ?? corsPreflightResponse
         for (const entry of Object.values(natives)) {
           if (entry.GET && !entry.HEAD) {
             entry.HEAD = entry.GET
+          }
+          if (!entry.OPTIONS) {
+            entry.OPTIONS = (req: Request) => preflightHandler(req)
           }
         }
 
@@ -600,34 +645,33 @@ export function registerServerHandling(RouterClass: typeof Router): void {
 
           if (match) {
             const response = this._dispatchMatchedRoute(match.route, req, match.params)
-            // Avoid suspending this async function for synchronous handlers.
-            // Promise results still need `await` so the surrounding catch
-            // handles rejected async handlers exactly as before.
-            return response instanceof Promise ? await response : response
+            const resolved = response instanceof Promise ? await response : response
+            // RFC 9110 §9.3.2: HEAD responses must not carry a message body
+            if (req.method === 'HEAD' && resolved.body !== null) {
+              void resolved.body.cancel?.().catch(() => {})
+              return new Response(null, {
+                status: resolved.status,
+                statusText: resolved.statusText,
+                headers: resolved.headers,
+              })
+            }
+            return resolved
           }
 
-          // Enhance the request with params and other utilities (the
-          // matched-route path enhances inside _dispatchMatchedRoute)
+          // Enhance the request with params and other utilities
           const enhancedReq = this.enhanceRequest(req, {})
           setCurrentRequest(enhancedReq)
 
           // No route found - check if the path exists with a different method (405 vs 404).
-          // The 404/405 responses below now (a) include path + method in the body so client
-          // debugging is one grep away, and (b) flow through globalMiddleware so cross-cutting
-          // concerns (X-Request-ID, Server-Timing, audit logging, custom CORS) can observe
-          // them. Previously these paths short-circuited entirely.
           const allowedScan = this.scanAllowedMethods(pathname, hostname, true)
           const allowedMethods = allowedScan.methods
-          const corsHeaders = {
+          const defaultJsonHeaders = {
             'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Accept, Origin',
           }
 
           if (this.shouldAnswerMethodNotAllowed(allowedScan)) {
             const methodNotAllowedHandler = (_req: EnhancedRequest, _next: any) => {
-              return methodNotAllowedResponse(pathname, req.method, allowedMethods, corsHeaders)
+              return methodNotAllowedResponse(pathname, req.method, allowedMethods, defaultJsonHeaders)
             }
             if (this.globalMiddleware.length > 0) {
               const stack = [...this.globalMiddleware, methodNotAllowedHandler]
@@ -637,8 +681,16 @@ export function registerServerHandling(RouterClass: typeof Router): void {
             return methodNotAllowedHandler(enhancedReq, async () => null as any)
           }
 
-          // No route found, try the fallback handler
+          // No route found, try the fallback handler (flowing through globalMiddleware!)
           if (this.fallbackHandler) {
+            const fallbackMw = async (req2: EnhancedRequest, _next: any) => {
+              return await this.resolveHandler(this.fallbackHandler, req2)
+            }
+            if (this.globalMiddleware.length > 0) {
+              const stack = [...this.globalMiddleware, fallbackMw]
+              const response = await this.runMiddleware(enhancedReq, stack)
+              if (response) return this.applyModifiedCookies(response, enhancedReq)
+            }
             const response = await this.resolveHandler(this.fallbackHandler, enhancedReq)
             return this.applyModifiedCookies(response, enhancedReq)
           }
@@ -651,7 +703,7 @@ export function registerServerHandling(RouterClass: typeof Router): void {
               message: 'Not Found',
               path: pathname,
               method: req.method,
-            }), { status: 404, headers: corsHeaders }))
+            }), { status: 404, headers: defaultJsonHeaders }))
           }
           if (this.globalMiddleware.length > 0) {
             const stack = [...this.globalMiddleware, notFoundHandler]
@@ -668,18 +720,15 @@ export function registerServerHandling(RouterClass: typeof Router): void {
             return this.errorHandler(error as Error)
           }
 
-          // Default error response with CORS headers
+          const isProd = process.env.NODE_ENV === 'production'
           return new Response(JSON.stringify({
             success: false,
             message: 'Internal Server Error',
-            error: error instanceof Error ? error.message : String(error),
+            ...(isProd ? {} : { error: error instanceof Error ? error.message : String(error) }),
           }), {
             status: 500,
             headers: {
               'Content-Type': 'application/json',
-              'Access-Control-Allow-Origin': '*',
-              'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS',
-              'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, Accept, Origin',
             },
           })
         }
@@ -762,51 +811,6 @@ export function registerServerHandling(RouterClass: typeof Router): void {
         }
 
         return newResponse
-      },
-      writable: true,
-      configurable: true,
-    },
-
-    /**
-     * Serialize a cookie for the Set-Cookie header
-     */
-    serializeCookie: {
-      value(name: string, value: string, options: any = {}): string {
-        let cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}`
-
-        if (options.maxAge !== undefined) {
-          cookie += `; Max-Age=${options.maxAge}`
-        }
-
-        if (options.expires && options.expires instanceof Date) {
-          cookie += `; Expires=${options.expires.toUTCString()}`
-        }
-
-        if (options.path) {
-          cookie += `; Path=${options.path}`
-        }
-        else {
-          cookie += '; Path=/'
-        }
-
-        if (options.domain) {
-          cookie += `; Domain=${options.domain}`
-        }
-
-        if (options.secure) {
-          cookie += '; Secure'
-        }
-
-        if (options.httpOnly) {
-          cookie += '; HttpOnly'
-        }
-
-        if (options.sameSite) {
-          const sameSite = options.sameSite.toLowerCase()
-          cookie += `; SameSite=${sameSite.charAt(0).toUpperCase() + sameSite.slice(1)}`
-        }
-
-        return cookie
       },
       writable: true,
       configurable: true,

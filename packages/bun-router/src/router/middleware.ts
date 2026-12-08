@@ -55,28 +55,37 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
             return factory(params)
           }
 
-          // Create a lazy wrapper that imports on first request, then caches
+          // Validate middleware name strictly to prevent path traversal in dynamic import()
+          if (!/^[a-zA-Z0-9_-]+$/.test(middleware)) {
+            throw new Error(`Invalid middleware name: "${middleware}"`)
+          }
+
+          // Create a lazy wrapper that imports on first request, then caches.
+          // Fails CLOSED on load error so a missing security middleware never silently bypasses protection.
           let cached: MiddlewareHandler | null = null
           const middlewareName = middleware
           return async (req: EnhancedRequest, next: NextFunction) => {
             if (!cached) {
-              try {
-                const importedMiddleware = await import(`../middleware/${middlewareName}.ts`)
-                if (importedMiddleware.default && typeof importedMiddleware.default === 'function') {
-                  cached = importedMiddleware.default
+              const importedMiddleware = await import(`../middleware/${middlewareName}.ts`)
+              if (importedMiddleware.default && typeof importedMiddleware.default === 'function') {
+                const Exported = importedMiddleware.default
+                // Handle both class constructors with .handle() and plain middleware functions
+                if (Exported.prototype && typeof Exported.prototype.handle === 'function') {
+                  const instance = new Exported()
+                  cached = (r: EnhancedRequest, n: NextFunction) => instance.handle(r, n)
                 }
-                else if (importedMiddleware.default && typeof importedMiddleware.default.handle === 'function') {
-                  cached = (r: EnhancedRequest, n: NextFunction) => importedMiddleware.default.handle(r, n)
+                else {
+                  cached = Exported
                 }
               }
-              catch (error) {
-                console.error(`Failed to load middleware "${middlewareName}":`, error)
+              else if (importedMiddleware.default && typeof importedMiddleware.default.handle === 'function') {
+                cached = (r: EnhancedRequest, n: NextFunction) => importedMiddleware.default.handle(r, n)
+              }
+              else {
+                throw new Error(`Middleware "${middlewareName}" does not export a valid handler`)
               }
             }
-            if (cached) {
-              return cached(req, next)
-            }
-            return next()
+            return cached!(req, next)
           }
         }
 
@@ -142,10 +151,12 @@ export function registerMiddlewareHandling(RouterClass: typeof Router): void {
           this.currentGroup.middleware.push(...middleware)
         }
         else {
-          // Apply to the most recently added route
-          const lastRoute = this.routes[this.routes.length - 1]
-          if (lastRoute) {
-            this.applyMiddlewareToRoute(lastRoute, middleware)
+          // Apply to all routes from the most recent registration call
+          const targets: Route[] = (this._lastRegisteredRoutes && this._lastRegisteredRoutes.length > 0)
+            ? this._lastRegisteredRoutes
+            : (this.routes.length > 0 ? [this.routes[this.routes.length - 1]] : [])
+          for (const target of targets) {
+            this.applyMiddlewareToRoute(target, middleware)
           }
         }
 

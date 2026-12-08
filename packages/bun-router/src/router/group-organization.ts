@@ -37,8 +37,15 @@ export function registerGroupOrganization(RouterClass: typeof Router): void {
         // Set the new group
         this.currentGroup = newGroup
 
-        // Execute the callback to register routes in this group
-        const result = callback() as unknown
+        let result: unknown
+        try {
+          // Execute the callback to register routes in this group
+          result = callback() as unknown
+        }
+        catch (error) {
+          this.currentGroup = previousGroup
+          throw error
+        }
 
         // Async callbacks (e.g. `register()`'s dynamic import) register
         // their routes after this call returns — the group must stay
@@ -70,29 +77,22 @@ export function registerGroupOrganization(RouterClass: typeof Router): void {
      */
     name: {
       value(prefix: string, callback: () => void): Router {
-        // Save previous group
-        const previousGroup = this.currentGroup || {}
+        const previousGroup = this.currentGroup
+        const prevPrefix = (previousGroup as any)?.namePrefix as string | undefined
+        const combinedPrefix = prevPrefix ? `${prevPrefix}.${prefix}` : prefix
 
-        // Create a new group with the name prefix
-        const newGroup: RouteGroup = { ...previousGroup }
+        const newGroup: RouteGroup & { namePrefix?: string } = {
+          ...(previousGroup || {}),
+          namePrefix: combinedPrefix,
+        }
         this.currentGroup = newGroup
 
-        // Keep track of routes before the callback
-        const routeCountBefore = this.routes.length
-
-        // Execute the callback to register routes
-        callback()
-
-        // Apply name prefix to newly added routes
-        for (let i = routeCountBefore; i < this.routes.length; i++) {
-          const route = this.routes[i]
-          if (route.name) {
-            route.name = `${prefix}.${route.name}`
-          }
+        try {
+          callback()
         }
-
-        // Restore previous group
-        this.currentGroup = previousGroup
+        finally {
+          this.currentGroup = previousGroup
+        }
 
         return this
       },
@@ -105,18 +105,16 @@ export function registerGroupOrganization(RouterClass: typeof Router): void {
      */
     controller: {
       value(controller: string | (new () => any), callback: () => void): Router {
-        // Save previous group
-        const previousGroup = this.currentGroup || {}
-
-        // Create a new group with the controller
-        const newGroup: RouteGroup = { ...previousGroup, controller }
+        const previousGroup = this.currentGroup
+        const newGroup: RouteGroup = { ...(previousGroup || {}), controller }
         this.currentGroup = newGroup
 
-        // Execute the callback to register routes
-        callback()
-
-        // Restore previous group
-        this.currentGroup = previousGroup
+        try {
+          callback()
+        }
+        finally {
+          this.currentGroup = previousGroup
+        }
 
         return this
       },
@@ -129,17 +127,15 @@ export function registerGroupOrganization(RouterClass: typeof Router): void {
      */
     domain: {
       value(domain: string, callback: () => void): Router {
-        // Save previous domain
         const previousDomain = this.currentDomain
-
-        // Set the new domain
         this.currentDomain = domain
 
-        // Execute the callback to register routes
-        callback()
-
-        // Restore previous domain
-        this.currentDomain = previousDomain
+        try {
+          callback()
+        }
+        finally {
+          this.currentDomain = previousDomain
+        }
 
         return this
       },

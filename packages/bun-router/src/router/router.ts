@@ -263,6 +263,9 @@ export class Router {
   invalidateCache(): void {
     this.routeCache.clear()
     this._allowedMethodsCache.clear()
+    if ((this as any).routeCompiler?.clearCache) {
+      ;(this as any).routeCompiler.clearCache()
+    }
   }
 
   /**
@@ -1040,15 +1043,22 @@ export class Router {
 
     const getCookies = () => {
       if (parsedCookies === null) {
-        parsedCookies = {}
+        parsedCookies = Object.create(null) as Record<string, string>
         const cookieHeader = req.headers.get('cookie') || ''
 
         cookieHeader.split(';').forEach((cookie) => {
-          const parts = cookie.trim().split('=')
-          if (parts.length >= 2) {
-            const name = parts[0].trim()
-            const value = parts.slice(1).join('=').trim()
-            parsedCookies![name] = decodeURIComponent(value)
+          const eqIdx = cookie.indexOf('=')
+          if (eqIdx === -1)
+            return
+          const name = cookie.slice(0, eqIdx).trim()
+          if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype')
+            return
+          const rawValue = cookie.slice(eqIdx + 1).trim()
+          try {
+            parsedCookies![name] = decodeURIComponent(rawValue)
+          }
+          catch {
+            parsedCookies![name] = rawValue
           }
         })
       }
@@ -1097,31 +1107,36 @@ export class Router {
     } as EnhancedRequest
 
     // Helper to get all input data - needs to be defined before adding to object
+    const isUnsafeKey = (k: string): boolean => k === '__proto__' || k === 'constructor' || k === 'prototype'
     const getAllInput = (): Record<string, any> => {
-      const input: Record<string, any> = {}
+      const input = Object.create(null) as Record<string, any>
 
       // Query parameters
       for (const [key, value] of Object.entries(query)) {
-        input[key] = value
+        if (!isUnsafeKey(key))
+          input[key] = value
       }
 
-      // JSON body
-      if (enhancedReq.jsonBody && typeof enhancedReq.jsonBody === 'object') {
+      // JSON body (plain object only)
+      if (enhancedReq.jsonBody && typeof enhancedReq.jsonBody === 'object' && !Array.isArray(enhancedReq.jsonBody)) {
         for (const [key, value] of Object.entries(enhancedReq.jsonBody)) {
-          input[key] = value
+          if (!isUnsafeKey(key))
+            input[key] = value
         }
       }
 
       // Form body
       if (enhancedReq.formBody && typeof enhancedReq.formBody === 'object') {
         for (const [key, value] of Object.entries(enhancedReq.formBody)) {
-          input[key] = value
+          if (!isUnsafeKey(key))
+            input[key] = value
         }
       }
 
       // Route params
       for (const [key, value] of Object.entries(params)) {
-        input[key] = value
+        if (!isUnsafeKey(key))
+          input[key] = value
       }
 
       return input
@@ -1143,13 +1158,13 @@ export class Router {
     // These are the methods that provide Laravel-like request handling
     ;(enhancedReq as any).get = <T = any>(key: string, defaultValue?: T): T => {
       const input = getAllInput()
-      const value = input[key]
+      const value = Object.hasOwn(input, key) ? input[key] : undefined
       return (value !== undefined ? value : defaultValue) as T
     }
 
     ;(enhancedReq as any).input = <T = any>(key: string, defaultValue?: T): T => {
       const input = getAllInput()
-      const value = input[key]
+      const value = Object.hasOwn(input, key) ? input[key] : undefined
       return (value !== undefined ? value : defaultValue) as T
     }
 
@@ -1157,9 +1172,9 @@ export class Router {
 
     ;(enhancedReq as any).only = <T extends Record<string, unknown>>(keys: string[]): T => {
       const input = getAllInput()
-      const result = {} as T
+      const result = Object.create(null) as T
       for (const key of keys) {
-        if (key in input) {
+        if (!isUnsafeKey(key) && Object.hasOwn(input, key)) {
           (result as any)[key] = input[key]
         }
       }
@@ -1168,7 +1183,7 @@ export class Router {
 
     ;(enhancedReq as any).except = <T extends Record<string, unknown>>(keys: string[]): T => {
       const input = getAllInput()
-      const result = { ...input } as T
+      const result = Object.assign(Object.create(null), input) as T
       for (const key of keys) {
         delete (result as any)[key]
       }
@@ -1178,20 +1193,20 @@ export class Router {
     ;(enhancedReq as any).has = (key: string | string[]): boolean => {
       const input = getAllInput()
       if (Array.isArray(key)) {
-        return key.every(k => k in input && input[k] !== undefined)
+        return key.every(k => Object.hasOwn(input, k) && input[k] !== undefined)
       }
-      return key in input && input[key] !== undefined
+      return Object.hasOwn(input, key) && input[key] !== undefined
     }
 
     ;(enhancedReq as any).hasAny = (keys: string[]): boolean => {
       const input = getAllInput()
-      return keys.some(k => k in input && input[k] !== undefined)
+      return keys.some(k => Object.hasOwn(input, k) && input[k] !== undefined)
     }
 
     ;(enhancedReq as any).filled = (key: string | string[]): boolean => {
       const input = getAllInput()
       const isFilled = (k: string): boolean => {
-        const value = input[k]
+        const value = Object.hasOwn(input, k) ? input[k] : undefined
         return value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)
       }
       if (Array.isArray(key)) {
@@ -1203,9 +1218,9 @@ export class Router {
     ;(enhancedReq as any).missing = (key: string | string[]): boolean => {
       const input = getAllInput()
       if (Array.isArray(key)) {
-        return key.every(k => !(k in input) || input[k] === undefined)
+        return key.every(k => !Object.hasOwn(input, k) || input[k] === undefined)
       }
-      return !(key in input) || input[key] === undefined
+      return !Object.hasOwn(input, key) || input[key] === undefined
     }
 
     ;(enhancedReq as any).string = (key: string, defaultValue: string = ''): string => {
@@ -1323,10 +1338,11 @@ export class Router {
    * Serialize a cookie for the Set-Cookie header
    */
   serializeCookie(name: string, value: string, options: CookieOptions = {}): string {
+    const sanitizeAttr = (v: string): string => v.replace(/[;\r\n\0]/g, '')
     let cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}`
 
-    if (options.maxAge !== undefined) {
-      cookie += `; Max-Age=${options.maxAge}`
+    if (options.maxAge !== undefined && Number.isFinite(options.maxAge)) {
+      cookie += `; Max-Age=${Math.trunc(options.maxAge)}`
     }
 
     if (options.expires && options.expires instanceof Date) {
@@ -1334,17 +1350,18 @@ export class Router {
     }
 
     if (options.path) {
-      cookie += `; Path=${options.path}`
+      cookie += `; Path=${sanitizeAttr(options.path)}`
     }
     else {
       cookie += '; Path=/'
     }
 
     if (options.domain) {
-      cookie += `; Domain=${options.domain}`
+      cookie += `; Domain=${sanitizeAttr(options.domain)}`
     }
 
-    if (options.secure) {
+    const sameSiteLower = options.sameSite?.toLowerCase()
+    if (options.secure || sameSiteLower === 'none') {
       cookie += '; Secure'
     }
 
@@ -1352,9 +1369,8 @@ export class Router {
       cookie += '; HttpOnly'
     }
 
-    if (options.sameSite) {
-      const sameSite = options.sameSite.toLowerCase()
-      cookie += `; SameSite=${sameSite.charAt(0).toUpperCase() + sameSite.slice(1)}`
+    if (sameSiteLower === 'strict' || sameSiteLower === 'lax' || sameSiteLower === 'none') {
+      cookie += `; SameSite=${sameSiteLower.charAt(0).toUpperCase() + sameSiteLower.slice(1)}`
     }
 
     return cookie

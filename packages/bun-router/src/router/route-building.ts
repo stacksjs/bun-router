@@ -24,58 +24,30 @@ export function registerRouteBuilding(RouterClass: typeof Router): void {
           routesByPath.get(route.path)!.push(route)
         }
 
-        // Build route handlers
+        // Build method-scoped route handlers (never execute dynamic handlers at build time!)
         for (const [path, routes] of routesByPath.entries()) {
-          if (routes.length === 1) {
-            // Single route handler
-            const route = routes[0]
+          const methodHandlers: Record<string, any> = {}
 
-            // For static responses like health checks, use direct Response objects
-            if (
-              typeof route.handler === 'function'
-              && route.handler.toString().includes('new Response')
-              && !route.handler.toString().includes('await')
-              && route.middleware.length === 0
-            ) {
-              try {
-                // Create an enhanced request with empty params and cookie support
-                const mockReq = this.enhanceRequest(new Request('https://example.com'), {})
-                const testResult = (route.handler as any)(mockReq)
+          for (const route of routes) {
+            const method = route.method
 
-                // If it returns a Response directly, use it as a static route
-                if (testResult instanceof Response) {
-                  bunRoutes[path] = testResult
-                  continue
-                }
-              }
-              catch {
-                // If there's an error, fall back to the dynamic handler
-              }
+            // Only explicit prebuilt Response objects with no middleware are static
+            if (route.handler instanceof Response && route.middleware.length === 0 && this.globalMiddleware.length === 0) {
+              methodHandlers[method] = route.handler
+              continue
             }
 
-            // Dynamic route handler
-            bunRoutes[path] = async (req: Request) => {
-              // Create enhanced request with params
+            methodHandlers[method] = async (req: Request) => {
               const url = new URL(req.url)
               const params: Record<string, string> = {}
               const constraintsRecord = route.constraints && !Array.isArray(route.constraints)
                 ? route.constraints as Record<string, string>
                 : undefined
-              matchPath(path, url.pathname, params, constraintsRecord)
+              if (!matchPath(path, url.pathname, params, constraintsRecord)) {
+                return new Response('Not Found', { status: 404 })
+              }
               const enhancedReq = this.enhanceRequest(req, params)
 
-              // Treat the route handler as the terminal middleware so the
-              // chain reaches it. Previously this code called
-              // `runMiddleware(stack)` without the handler and then only
-              // called `resolveHandler()` if middlewareResult was falsy.
-              // The chain in `buildMiddlewareChain` bottoms out in
-              // `return result || new Response(null, { status: 200 })` —
-              // so any user middleware that does `await next()` (cors,
-              // request-id, auth gates, etc.) gets a truthy empty Response
-              // back from the bottom of the chain, returns it, and the
-              // outer `if (middlewareResult)` short-circuits before the
-              // handler runs. Visible symptom: every route returns
-              // `200 OK` with `Content-Length: 0`.
               const routeHandlerMiddleware = async (req2: any, _next: any) =>
                 await this.resolveHandler(route.handler, req2)
               const middlewareStack = [...this.globalMiddleware, ...route.middleware, routeHandlerMiddleware]
@@ -86,41 +58,9 @@ export function registerRouteBuilding(RouterClass: typeof Router): void {
               )
             }
           }
-          else {
-            // Multiple routes for same path (method-specific)
-            const methodHandlers: Record<string, any> = {}
 
-            for (const route of routes) {
-              const method = route.method
-
-              methodHandlers[method] = async (req: Request) => {
-                // Create enhanced request with params
-                const url = new URL(req.url)
-                const params: Record<string, string> = {}
-                const constraintsRecord = route.constraints && !Array.isArray(route.constraints)
-                  ? route.constraints as Record<string, string>
-                  : undefined
-                matchPath(path, url.pathname, params, constraintsRecord)
-                const enhancedReq = this.enhanceRequest(req, params)
-
-                // See the long comment above the single-method branch:
-                // include the route handler as the terminal middleware so
-                // the chain reaches it. Without this, any user middleware
-                // (cors, request-id) short-circuits to a 200-empty default
-                // and the handler never runs.
-                const routeHandlerMiddleware = async (req2: any, _next: any) =>
-                  await this.resolveHandler(route.handler, req2)
-                const middlewareStack = [...this.globalMiddleware, ...route.middleware, routeHandlerMiddleware]
-                const response = await this.runMiddleware(enhancedReq, middlewareStack)
-                return this.applyModifiedCookies(
-                  response ?? new Response('No response from middleware chain', { status: 500 }),
-                  enhancedReq,
-                )
-              }
-            }
-
-            bunRoutes[path] = methodHandlers
-          }
+          const bunPath = path.replace(/\{([^}:?]+)(?::[^}]+)?\}/g, ':$1')
+          bunRoutes[bunPath] = methodHandlers
         }
 
         return bunRoutes

@@ -115,6 +115,33 @@ export class RateLimiter {
   }
 
   /**
+   * Read current rate limit status for a request without incrementing counters
+   */
+  peekLimit(req: EnhancedRequest): RateLimitInfo {
+    const key = this.generateKey(req)
+    const now = Date.now()
+    const entry = this.cache.get(key)
+
+    if (!entry || now >= entry.resetTime) {
+      return {
+        totalHits: 0,
+        resetTime: new Date(now + this.config.windowMs),
+        remaining: this.config.maxAttempts,
+        limit: this.config.maxAttempts,
+        windowMs: this.config.windowMs,
+      }
+    }
+
+    return {
+      totalHits: entry.count,
+      resetTime: new Date(entry.resetTime),
+      remaining: Math.max(0, this.config.maxAttempts - entry.count),
+      limit: this.config.maxAttempts,
+      windowMs: this.config.windowMs,
+    }
+  }
+
+  /**
    * Generate cache key for rate limiting
    */
   private generateKey(req: EnhancedRequest): string {
@@ -212,10 +239,11 @@ export function createRateLimitMiddleware(config: ThrottleConfig, name?: string)
         return config.onLimitReached(req, info)
       }
 
-      // Default rate limit response
+      // Default rate limit response (clamp Retry-After to >= 1)
+      const retryAfterSec = Math.max(1, Math.ceil((info.resetTime.getTime() - Date.now()) / 1000))
       const headers = new Headers({
         'Content-Type': 'application/json',
-        'Retry-After': Math.ceil((info.resetTime.getTime() - Date.now()) / 1000).toString(),
+        'Retry-After': retryAfterSec.toString(),
       })
 
       if (config.headers !== false) {
@@ -227,8 +255,8 @@ export function createRateLimitMiddleware(config: ThrottleConfig, name?: string)
       return new Response(
         JSON.stringify({
           error: 'Too Many Requests',
-          message: `Rate limit exceeded. Try again in ${Math.ceil((info.resetTime.getTime() - Date.now()) / 1000)} seconds.`,
-          retryAfter: Math.ceil((info.resetTime.getTime() - Date.now()) / 1000),
+          message: `Rate limit exceeded. Try again in ${retryAfterSec} seconds.`,
+          retryAfter: retryAfterSec,
         }),
         {
           status: 429,
@@ -294,8 +322,9 @@ export function parseThrottleString(throttleStr: ThrottlePattern): ThrottleConfi
  * Parse time string with units into milliseconds
  */
 function parseTimeString(timeStr: string): number {
+  const trimmed = timeStr.trim()
   const timePattern = /^(\d+)([smh]|sec|min|hour)?$/
-  const match = timeStr.match(timePattern)
+  const match = trimmed.match(timePattern)
 
   if (!match) {
     throw new Error(`Invalid time format: ${timeStr}`)
@@ -441,10 +470,10 @@ export const RateLimitUtils = {
   /**
    * Get rate limit info for a request without incrementing
    */
-  getInfo: async (req: EnhancedRequest, config: ThrottleConfig): Promise<RateLimitInfo> => {
-    const limiter: RateLimiter = new RateLimiter(config)
-    const { info } = await limiter.checkLimit(req)
-    return info
+  getInfo: async (req: EnhancedRequest, config: ThrottleConfig, limiterName?: string): Promise<RateLimitInfo> => {
+    const existing = limiterName ? rateLimitRegistry.get(limiterName) : undefined
+    const limiter = existing ?? new RateLimiter(config)
+    return limiter.peekLimit(req)
   },
 
   /**

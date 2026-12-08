@@ -513,6 +513,11 @@ export class FluentRouter {
     const groupRouter = new FluentRouter()
     callback(groupRouter)
 
+    // Create ONE DomainGroup per group() call so every route in the group is reachable
+    const domainGroup = config.domain
+      ? new DomainGroup(DomainMatcher.parseDomainPattern(config.domain), { domain: config.domain })
+      : null
+
     for (const route of groupRouter.routes) {
       const groupedRoute = {
         ...route,
@@ -524,9 +529,7 @@ export class FluentRouter {
         name: config.name && route.name ? `${config.name}.${route.name}` : route.name,
       }
 
-      if (config.domain) {
-        const domainPattern = DomainMatcher.parseDomainPattern(config.domain)
-        const domainGroup = new DomainGroup(domainPattern, { domain: config.domain })
+      if (domainGroup) {
         domainGroup.addRoute(
           groupedRoute.method,
           groupedRoute.path,
@@ -534,13 +537,16 @@ export class FluentRouter {
           groupedRoute.middleware,
           groupedRoute.name,
         )
-        this.subdomainRouter.addDomainGroup(domainGroup)
       }
       else {
         this.routes.push(groupedRoute)
         if (groupedRoute.name)
           registerNamedRoute(groupedRoute.name, groupedRoute.path)
       }
+    }
+
+    if (domainGroup) {
+      this.subdomainRouter.addDomainGroup(domainGroup)
     }
 
     return this
