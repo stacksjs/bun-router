@@ -227,7 +227,9 @@ export default class PerformanceAlerting {
       }
 
       if (shouldAlert) {
-        this.triggerAlert(rule, alertValue, relevantMetrics)
+        void this.triggerAlert(rule, alertValue, relevantMetrics).catch((err) => {
+          console.warn('[PerformanceAlerting] Alert trigger failed:', err)
+        })
         this.lastAlertTimes.set(rule.id, now)
       }
     }
@@ -469,10 +471,15 @@ export default class PerformanceAlerting {
   addMetrics(metrics: PerformanceMetrics): void {
     this.metricsBuffer.push(metrics)
 
-    // Keep only recent metrics (last hour)
-    const maxAge = 60 * 60 * 1000 // 1 hour
-    const cutoff = Date.now() - maxAge
-    this.metricsBuffer = this.metricsBuffer.filter(m => m.timestamp > cutoff)
+    // Cap buffer size and amortize expiry pruning to avoid O(N) scan on every single request
+    const maxBufferSize = 10_000
+    if (this.metricsBuffer.length > maxBufferSize) {
+      const cutoff = Date.now() - 60 * 60 * 1000
+      const recent = this.metricsBuffer.filter(m => m.timestamp > cutoff)
+      this.metricsBuffer = recent.length > maxBufferSize
+        ? recent.slice(-maxBufferSize)
+        : recent
+    }
   }
 
   addRule(rule: AlertRule): void {

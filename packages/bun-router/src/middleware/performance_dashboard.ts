@@ -1,6 +1,26 @@
 import type { EnhancedRequest, NextFunction } from '../types'
+import type PerformanceMonitor from './performance_monitor'
+import type RequestTracer from './request_tracer'
 import type { TraceSpan } from './request_tracer'
 import process from 'node:process'
+import { getNodeCrypto } from '../crypto'
+
+function escapeHtml(input: unknown): string {
+  return String(input ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;')
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length)
+    return false
+  return getNodeCrypto().timingSafeEqual(bufA, bufB)
+}
 
 export interface DashboardOptions {
   enabled?: boolean
@@ -14,6 +34,8 @@ export interface DashboardOptions {
     password?: string
     apiKey?: string
   }
+  performanceMonitor?: PerformanceMonitor
+  requestTracer?: RequestTracer
   features?: {
     realTimeMetrics?: boolean
     historicalCharts?: boolean
@@ -105,6 +127,8 @@ export default class PerformanceDashboard {
         systemMetrics: true,
         ...options.features,
       },
+      performanceMonitor: options.performanceMonitor,
+      requestTracer: options.requestTracer,
     }
   }
 
@@ -115,17 +139,26 @@ export default class PerformanceDashboard {
     const auth = req.headers.get('authorization')
     const apiKey = req.headers.get('x-api-key')
 
-    if (this.options.authentication.apiKey && apiKey === this.options.authentication.apiKey) {
+    if (this.options.authentication.apiKey && apiKey && constantTimeEquals(apiKey, this.options.authentication.apiKey)) {
       return true
     }
 
     if (auth && this.options.authentication.username && this.options.authentication.password) {
-      const [type, credentials] = auth.split(' ')
-      if (type === 'Basic') {
-        const decoded = atob(credentials)
-        const [username, password] = decoded.split(':')
-        return username === this.options.authentication.username
-          && password === this.options.authentication.password
+      const match = auth.match(/^basic\s+(\S+)$/i)
+      if (match) {
+        try {
+          const decoded = Buffer.from(match[1], 'base64').toString('utf8')
+          const colonIdx = decoded.indexOf(':')
+          if (colonIdx !== -1) {
+            const username = decoded.slice(0, colonIdx)
+            const password = decoded.slice(colonIdx + 1)
+            return constantTimeEquals(username, this.options.authentication.username)
+              && constantTimeEquals(password, this.options.authentication.password)
+          }
+        }
+        catch {
+          return false
+        }
       }
     }
 
@@ -139,7 +172,7 @@ export default class PerformanceDashboard {
 <head>
     <meta charset="UTF-8">
     <meta name='viewport' content='width=device-width, initial-scale=1.0'>
-    <title>${this.options.title}</title>
+    <title>${escapeHtml(this.options.title)}</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { 
@@ -306,7 +339,7 @@ export default class PerformanceDashboard {
 </head>
 <body>
     <div class='header'>
-        <h1>${this.options.title}</h1>
+        <h1>${escapeHtml(this.options.title)}</h1>
         <div class='status'>
             <div class='status-item'>
                 <div class='status-value'>${data.metrics.current.totalRequests}</div>
@@ -386,8 +419,8 @@ export default class PerformanceDashboard {
               .slice(0, 10)
               .map(([path, count]) => `
                     <div class='metric'>
-                        <span class='metric-label'>${path}</span>
-                        <span class='metric-value'>${count}</span>
+                        <span class='metric-label'>${escapeHtml(path)}</span>
+                        <span class='metric-value'>${Number(count)}</span>
                     </div>
                 `)
               .join('')}
@@ -399,9 +432,9 @@ export default class PerformanceDashboard {
             <h2>Active Alerts</h2>
             ${data.alerts.length === 0 ? '<p>No active alerts</p>' : ''}
             ${data.alerts.filter(alert => !alert.resolved).map(alert => `
-                <div class='${alert.type} alert'>
-                    <strong>${alert.type.toUpperCase()}:</strong> ${alert.message}
-                    <br><small>${new Date(alert.timestamp).toLocaleString()}</small>
+                <div class='${escapeHtml(alert.type)} alert'>
+                    <strong>${escapeHtml(alert.type.toUpperCase())}:</strong> ${escapeHtml(alert.message)}
+                    <br><small>${escapeHtml(new Date(alert.timestamp).toLocaleString())}</small>
                 </div>
             `).join('')}
         </div>
@@ -415,12 +448,12 @@ export default class PerformanceDashboard {
             ${data.traces.slice(0, 10).map(trace => `
                 <div class='trace'>
                     <div class='trace-header'>
-                        <span class='trace-operation'>${trace.operationName}</span>
+                        <span class='trace-operation'>${escapeHtml(trace.operationName)}</span>
                         <span class='trace-duration'>${Math.round((trace.duration || 0) * 100) / 100}ms</span>
                     </div>
                     <div class='trace-details'>
-                        Trace ID: ${trace.traceId} | Status: ${trace.status}
-                        ${trace.error ? ` | Error: ${trace.error}` : ''}
+                        Trace ID: ${escapeHtml(trace.traceId)} | Status: ${escapeHtml(trace.status)}
+                        ${trace.error ? ` | Error: ${escapeHtml(trace.error)}` : ''}
                     </div>
                 </div>
             `).join('')}
@@ -465,7 +498,7 @@ export default class PerformanceDashboard {
         function startAutoRefresh() {
             refreshInterval = setInterval(async () => {
                 try {
-                    const response = await fetch('${this.options.path}/api/data');
+                    const response = await fetch(${JSON.stringify(`${this.options.path}/api/data`)});
                     if (response.ok) {
                         const indicator = document.getElementById('refreshIndicator');
                         indicator.classList.add('active');
@@ -583,7 +616,7 @@ else {
         })
       }
 
-      const data = await this.getDashboardData()
+      const data = await this.getDashboardData(this.options.performanceMonitor, this.options.requestTracer)
       const html = this.generateDashboardHTML(data)
 
       return new Response(html, {
@@ -600,7 +633,7 @@ else {
         return new Response('Unauthorized', { status: 401 })
       }
 
-      const data = await this.getDashboardData()
+      const data = await this.getDashboardData(this.options.performanceMonitor, this.options.requestTracer)
 
       return new Response(JSON.stringify(data), {
         headers: {

@@ -90,11 +90,7 @@ export class ResponseCache implements Middleware {
       ttl: {
         default: options.ttl?.default ?? 300000, // 5 minutes
         routes: options.ttl?.routes ?? {},
-        methods: options.ttl?.methods ?? {
-          GET: 300000,
-          HEAD: 300000,
-          OPTIONS: 60000,
-        },
+        methods: options.ttl?.methods ?? {},
         ...options.ttl,
       },
       keyGenerator: options.keyGenerator ?? this.defaultKeyGenerator.bind(this),
@@ -247,18 +243,47 @@ export class ResponseCache implements Middleware {
     return getNodeCrypto().createHash('sha256').update(keyData).digest('hex')
   }
 
+  private safeFileKey(key: string): string {
+    return /^[a-f0-9]{64}$/i.test(key)
+      ? key
+      : getNodeCrypto().createHash('sha256').update(key).digest('hex')
+  }
+
+  private withHeader(res: Response, name: string, value: string): Response {
+    const headers = new Headers(res.headers)
+    headers.set(name, value)
+    const body = res.status === 204 || res.status === 304 ? null : res.body
+    return new Response(body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    })
+  }
+
   private defaultShouldCache(req: EnhancedRequest, res: Response): boolean {
     // Don't cache if disabled
     if (!this.options.enabled)
       return false
 
     // Don't cache non-GET/HEAD requests by default
-    if (!['GET', 'HEAD'].includes(req.method))
+    if (!['GET', 'HEAD'].includes(req.method.toUpperCase()))
       return false
 
-    // Don't cache responses with Cache-Control: no-cache or no-store
-    const cacheControl = res.headers.get('Cache-Control')
-    if (cacheControl?.includes('no-cache') || cacheControl?.includes('no-store')) {
+    // Respect request Cache-Control: no-store
+    const reqCacheControl = req.headers.get('Cache-Control')?.toLowerCase() ?? ''
+    if (reqCacheControl.includes('no-store')) {
+      return false
+    }
+
+    // Respect response Cache-Control: private, no-cache, no-store (case-insensitive)
+    const resCacheControl = res.headers.get('Cache-Control')?.toLowerCase() ?? ''
+    if (resCacheControl.includes('private') || resCacheControl.includes('no-cache') || resCacheControl.includes('no-store')) {
+      return false
+    }
+
+    // RFC 9111: responses with Vary: * are never cacheable
+    const vary = res.headers.get('Vary')
+    if (vary && vary.split(',').some(v => v.trim() === '*')) {
       return false
     }
 
@@ -266,15 +291,21 @@ export class ResponseCache implements Middleware {
     if (res.status >= 400)
       return false
 
-    // Don't cache responses with Set-Cookie header
+    // Don't cache responses setting cookies
     if (res.headers.get('Set-Cookie'))
       return false
+
+    // Don't cache cookie-authenticated responses in a shared cache unless explicitly marked public
+    if (req.headers.get('Cookie') && !resCacheControl.includes('public')) {
+      return false
+    }
 
     return true
   }
 
   private getTTL(req: EnhancedRequest): number {
-    const method = req.method.toLowerCase()
+    const upper = req.method.toUpperCase()
+    const lower = req.method.toLowerCase()
     const url = new URL(req.url)
     const pathname = url.pathname
 
@@ -287,13 +318,14 @@ export class ResponseCache implements Middleware {
       }
     }
 
-    // Check for method-specific TTL
-    if (this.options.ttl?.methods?.[method]) {
-      return this.options.ttl.methods[method]
+    // Check for method-specific TTL (case-insensitive)
+    const methodTtl = this.options.ttl?.methods?.[upper] ?? this.options.ttl?.methods?.[lower]
+    if (methodTtl !== undefined) {
+      return methodTtl
     }
 
     // Return default TTL
-    return this.options.ttl?.default || 300000 // 5 minutes default
+    return this.options.ttl?.default ?? 300000 // 5 minutes default
   }
 
   private generateETag(content: string | Uint8Array): string {
@@ -330,7 +362,7 @@ export class ResponseCache implements Middleware {
       return null
 
     try {
-      const filePath = join(this.options.storage.directory, `${key}.cache`)
+      const filePath = join(this.options.storage.directory, `${this.safeFileKey(key)}.cache`)
       const file = Bun.file(filePath)
 
       if (!(await file.exists())) {
@@ -362,14 +394,28 @@ export class ResponseCache implements Middleware {
   }
 
   private async setMemoryCache(key: string, entry: CacheEntry): Promise<void> {
-    // If key already exists, don't add as new entry
+    // Replace existing key if present (preserve LRU ordering)
     if (this.memoryCache.has(key)) {
-      return
+      this.memoryCache.delete(key)
     }
 
-    // Check memory limits and evict if necessary before adding new entry
-    while (this.memoryCache.size >= (this.options.storage.maxEntries || 100)) {
-      this.evictLRU()
+    const maxEntries = this.options.storage.maxEntries || 100
+    const maxSize = this.options.storage.maxSize || 100 * 1024 * 1024
+
+    // Evict until entry count AND byte size fit within configured limits
+    let currentBytes = 0
+    for (const existing of this.memoryCache.values()) {
+      currentBytes += existing.size
+    }
+    while ((this.memoryCache.size >= maxEntries || currentBytes + entry.size > maxSize) && this.memoryCache.size > 0) {
+      const oldestKey = this.memoryCache.keys().next().value
+      if (oldestKey === undefined)
+        break
+      const oldest = this.memoryCache.get(oldestKey)
+      if (oldest)
+        currentBytes -= oldest.size
+      this.memoryCache.delete(oldestKey)
+      this.cacheStats.deletes++
     }
 
     const now = Date.now()
@@ -388,7 +434,7 @@ export class ResponseCache implements Middleware {
       return
 
     try {
-      const filePath = join(this.options.storage.directory, `${key}.cache`)
+      const filePath = join(this.options.storage.directory, `${this.safeFileKey(key)}.cache`)
       // Uint8Array doesn't JSON-serialize as an array — convert at the
       // file boundary only (memory entries keep the compact byte view)
       const serializable = entry.response.body instanceof Uint8Array
@@ -481,10 +527,19 @@ export class ResponseCache implements Middleware {
     const ifNoneMatch = req.headers.get('If-None-Match')
     const ifModifiedSince = req.headers.get('If-Modified-Since')
 
-    // Check ETag
+    const condHeaders = new Headers()
+    if (entry.etag)
+      condHeaders.set('ETag', entry.etag)
+    if (entry.lastModified)
+      condHeaders.set('Last-Modified', entry.lastModified)
+
+    // Check ETag (supports comma-separated lists, '*', and weak comparison)
     if (ifNoneMatch && entry.etag) {
-      if (ifNoneMatch === entry.etag || ifNoneMatch === '*') {
-        return new Response(null, { status: 304 })
+      const stripWeak = (t: string) => t.trim().replace(/^W\//i, '')
+      const target = stripWeak(entry.etag)
+      const tags = ifNoneMatch.split(',').map(t => t.trim())
+      if (tags.includes('*') || tags.some(t => stripWeak(t) === target)) {
+        return new Response(null, { status: 304, headers: condHeaders })
       }
     }
 
@@ -493,8 +548,8 @@ export class ResponseCache implements Middleware {
       const modifiedSince = new Date(ifModifiedSince)
       const lastModified = new Date(entry.lastModified)
 
-      if (lastModified <= modifiedSince) {
-        return new Response(null, { status: 304 })
+      if (!Number.isNaN(modifiedSince.getTime()) && lastModified <= modifiedSince) {
+        return new Response(null, { status: 304, headers: condHeaders })
       }
     }
 
@@ -502,6 +557,11 @@ export class ResponseCache implements Middleware {
   }
 
   async handle(req: EnhancedRequest, next: NextFunction): Promise<Response> {
+    if (!this.options.enabled) {
+      const response = await next()
+      return response || new Response('Not Found', { status: 404 })
+    }
+
     const cacheKey = this.generateCacheKey(req)
 
     // Check if this is an invalidating request
@@ -509,8 +569,7 @@ export class ResponseCache implements Middleware {
       const response = await next()
       if (response) {
         await this.invalidateCache(req)
-        response.headers.set('X-Cache', 'MISS')
-        return response
+        return this.withHeader(response, 'X-Cache', 'MISS')
       }
       return new Response('Internal Server Error', { status: 500 })
     }
@@ -532,15 +591,13 @@ export class ResponseCache implements Middleware {
       // Handle conditional requests
       const conditionalResponse = this.handleConditionalRequest(req, cachedEntry)
       if (conditionalResponse) {
-        conditionalResponse.headers.set('X-Cache', 'HIT')
-        return conditionalResponse
+        return this.withHeader(conditionalResponse, 'X-Cache', 'HIT')
       }
 
       // Return cached response
       const response = this.createResponseFromEntry(cachedEntry)
       if (response) {
-        response.headers.set('X-Cache', 'HIT')
-        return response
+        return this.withHeader(response, 'X-Cache', 'HIT')
       }
     }
 
@@ -554,13 +611,13 @@ export class ResponseCache implements Middleware {
       return new Response('Internal Server Error', { status: 500 })
     }
 
-    // Set X-Cache header for miss
-    response.headers.set('X-Cache', 'MISS')
+    // Clone headers safely instead of mutating potentially immutable Response.headers
+    const missResponse = this.withHeader(response, 'X-Cache', 'MISS')
 
     // Check if response should be cached
-    if (this.options.shouldCache(req, response)) {
+    if (this.options.shouldCache(req, missResponse)) {
       try {
-        const { entry, response: updatedResponse } = await this.createCacheEntry(req, response)
+        const { entry, response: updatedResponse } = await this.createCacheEntry(req, missResponse)
         await this.setCachedResponse(cacheKey, entry)
         return updatedResponse
       }
@@ -569,7 +626,7 @@ export class ResponseCache implements Middleware {
       }
     }
 
-    return response
+    return missResponse
   }
 
   private async deleteCachedResponse(key: string): Promise<void> {
@@ -582,7 +639,7 @@ export class ResponseCache implements Middleware {
     // Remove from file cache
     if (this.options.storage.type === 'file' || this.options.storage.type === 'hybrid') {
       try {
-        const filePath = join(this.options.storage.directory || '.cache/responses', `${key}.cache`)
+        const filePath = join(this.options.storage.directory || '.cache/responses', `${this.safeFileKey(key)}.cache`)
         const bunFile = Bun.file(filePath)
         if (await bunFile.exists()) {
           await bunFile.delete()
@@ -654,10 +711,11 @@ export class ResponseCache implements Middleware {
     // Add cache headers
     headers.set('Age', Math.floor((Date.now() - entry.createdAt) / 1000).toString())
 
-    // Convert body back to Uint8Array if it's an array
-    const body = Array.isArray(entry.response.body)
+    // Convert body back to Uint8Array if it's an array (null for 204/304)
+    const rawBody = Array.isArray(entry.response.body)
       ? new Uint8Array(entry.response.body)
       : entry.response.body
+    const body = entry.response.status === 204 || entry.response.status === 304 ? null : rawBody
 
     return new Response(body, {
       status: entry.response.status,

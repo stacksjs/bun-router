@@ -1,4 +1,6 @@
 import type { EnhancedRequest as BaseEnhancedRequest, Middleware, NextFunction } from '../types'
+import { appendFile, mkdir } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import process from 'node:process'
 import { config } from '../config'
 import { getNodeCrypto } from '../crypto'
@@ -211,6 +213,7 @@ export default class PerformanceMonitor implements Middleware {
     const monitoringConfig = (config.server?.performance?.monitoring || {}) as Partial<PerformanceMonitorOptions>
 
     this.options = {
+      ...(options as PerformanceMonitorOptions),
       enabled: options.enabled ?? monitoringConfig.enabled ?? true,
       sampleRate: options.sampleRate ?? options.sampling?.rate ?? 1.0,
       collectMetrics: {
@@ -231,14 +234,17 @@ export default class PerformanceMonitor implements Middleware {
         responseTime: {
           warning: 1000, // 1 second
           critical: 5000, // 5 seconds
+          ...options.thresholds?.responseTime,
         },
         memoryUsage: {
           warning: 512 * 1024 * 1024, // 512MB
           critical: 1024 * 1024 * 1024, // 1GB
+          ...options.thresholds?.memoryUsage,
         },
         errorRate: {
           warning: 0.05, // 5%
           critical: 0.1, // 10%
+          ...options.thresholds?.errorRate,
         },
       },
       profiling: {
@@ -247,6 +253,7 @@ export default class PerformanceMonitor implements Middleware {
         maxSamples: 10,
         includeStackTrace: false,
         maxStackDepth: 10,
+        ...options.profiling,
       },
       alerts: {
         enabled: false,
@@ -254,16 +261,15 @@ export default class PerformanceMonitor implements Middleware {
           responseTime: 1000,
           memoryUsage: 100 * 1024 * 1024, // 100MB
           errorRate: 0.05, // 5%
+          ...options.alerts?.thresholds,
         },
         cooldown: 60000, // 1 minute
+        ...options.alerts,
       },
-      ...(options as PerformanceMonitorOptions),
     }
 
-    // Start cleanup interval for memory storage
-    if (this.options.storage?.type === 'memory') {
-      this.startCleanupInterval()
-    }
+    // Always start periodic cleanup so in-memory metrics never grow unbounded
+    this.startCleanupInterval()
   }
 
   private startCleanupInterval(): void {
@@ -364,13 +370,12 @@ export default class PerformanceMonitor implements Middleware {
   }
 
   private async storeMetrics(metrics: PerformanceMetrics): Promise<void> {
-    // Always store in memory regardless of storage type
-    // This ensures tests can access metrics via getMetrics()
+    // Store in bounded in-memory buffer
     this.metrics.push(metrics)
-
-    // For debugging
-    console.warn(`[PerformanceMonitor] Stored metric: ${metrics.path} ${metrics.method} ${metrics.responseTime}ms`)
-    console.warn(`[PerformanceMonitor] Added metric to internal array: ${metrics.path} ${metrics.method} ${metrics.responseTime}ms`)
+    const maxEntries = this.options.storage?.maxEntries ?? 10_000
+    if (this.metrics.length > maxEntries) {
+      this.metrics.splice(0, this.metrics.length - maxEntries)
+    }
 
     // Then handle additional storage options if configured
     if (this.options.storage?.type) {
@@ -378,7 +383,8 @@ export default class PerformanceMonitor implements Middleware {
         case 'file':
           if (this.options.storage.filePath) {
             const logEntry = `${JSON.stringify(metrics)}\n`
-            await Bun.write(this.options.storage.filePath, logEntry, { createPath: true })
+            await mkdir(dirname(this.options.storage.filePath), { recursive: true })
+            await appendFile(this.options.storage.filePath, logEntry, 'utf-8')
           }
           break
 
@@ -700,14 +706,12 @@ export default class PerformanceMonitor implements Middleware {
       this.requestsThisSecond = 0
     }
 
-    if (this.options.maxRequestsPerSecond && this.requestsThisSecond >= this.options.maxRequestsPerSecond) {
+    const maxRps = this.options.sampling?.maxRequestsPerSecond ?? this.options.maxRequestsPerSecond
+    if (maxRps && this.requestsThisSecond >= maxRps) {
       return next()
     }
 
     this.requestsThisSecond++
-
-    // For debugging
-    console.warn(`[PerformanceMonitor] Handling request: ${req.method} ${new URL(req.url).pathname}`)
 
     // Start timing and resource usage tracking
     const startTime = performance.now()
@@ -739,6 +743,7 @@ export default class PerformanceMonitor implements Middleware {
             this.takeSample(req.profiling)
           }
         }, this.options.profiling.sampleInterval)
+        profilingInterval.unref?.()
       }
     }
 

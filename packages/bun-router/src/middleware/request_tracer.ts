@@ -1,4 +1,9 @@
 import type { EnhancedRequest, NextFunction } from '../types'
+import { getNodeCrypto } from '../crypto'
+
+const SAFE_TRACE_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/
+const REDACTED_HEADERS = new Set(['authorization', 'cookie', 'set-cookie', 'x-api-key', 'proxy-authorization'])
+const REDACTED_QUERY_KEYS = new Set(['token', 'key', 'api_key', 'apikey', 'secret', 'password', 'code', 'access_token'])
 import { config } from '../config'
 
 export interface TraceSpan {
@@ -95,12 +100,16 @@ export default class RequestTracer {
   }
 
   private shouldSample(): boolean {
-    return Math.random() < (this.options.sampleRate || 1.0)
+    const rate = this.options.sampleRate ?? 1.0
+    if (rate <= 0)
+      return false
+    if (rate >= 1)
+      return true
+    return Math.random() < rate
   }
 
   private generateId(): string {
-    return Math.random().toString(36).substring(2, 15)
-      + Math.random().toString(36).substring(2, 15)
+    return getNodeCrypto().randomBytes(16).toString('hex')
   }
 
   private extractPropagationHeaders(req: EnhancedRequest): {
@@ -114,17 +123,20 @@ export default class RequestTracer {
     const headers = this.options.propagation.headers || []
     let traceId: string | undefined
 
-    // Try to find trace ID from configured headers
+    // Try to find a safe trace ID from configured trace headers (never read x-span-id as traceId)
     for (const header of headers) {
+      if (header.toLowerCase().includes('span-id'))
+        continue
       const value = req.headers.get(header)
-      if (value) {
+      if (value && SAFE_TRACE_ID_REGEX.test(value)) {
         traceId = value
         break
       }
     }
 
-    // Look for parent span ID
-    const parentSpanId = req.headers.get('x-parent-span-id') || undefined
+    // Look for validated parent span ID
+    const rawParent = req.headers.get('x-parent-span-id')
+    const parentSpanId = rawParent && SAFE_TRACE_ID_REGEX.test(rawParent) ? rawParent : undefined
 
     return { traceId, parentSpanId }
   }
@@ -427,9 +439,6 @@ export default class RequestTracer {
     const spanId = this.generateId()
     const url = new URL(req.url)
 
-    // For debugging
-    console.warn(`[RequestTracer] Creating span for ${req.method} ${url.pathname}, traceId=${traceId}, spanId=${spanId}`)
-
     // Create main request span
     const span = this.createSpan(
       traceId,
@@ -461,16 +470,16 @@ export default class RequestTracer {
       },
     })
 
-    // Add basic tags
+    // Add basic tags (strip raw query string secrets from http.url)
     this.addSpanTag(spanId, 'http.method', req.method)
-    this.addSpanTag(spanId, 'http.url', req.url)
+    this.addSpanTag(spanId, 'http.url', `${url.origin}${url.pathname}`)
     this.addSpanTag(spanId, 'http.path', url.pathname)
     this.addSpanTag(spanId, 'user_agent', req.headers.get('user-agent'))
 
     if (this.options.includeHeaders) {
       const headers: Record<string, string> = {}
       for (const [key, value] of req.headers.entries()) {
-        headers[key] = value
+        headers[key] = REDACTED_HEADERS.has(key.toLowerCase()) ? '[REDACTED]' : value
       }
       this.addSpanTag(spanId, 'http.headers', headers)
     }
@@ -478,7 +487,7 @@ export default class RequestTracer {
     if (this.options.includeQueryParams && url.searchParams.size > 0) {
       const params: Record<string, string> = {}
       for (const [key, value] of url.searchParams.entries()) {
-        params[key] = value
+        params[key] = REDACTED_QUERY_KEYS.has(key.toLowerCase()) ? '[REDACTED]' : value
       }
       this.addSpanTag(spanId, 'http.query_params', params)
     }
@@ -542,26 +551,11 @@ export default class RequestTracer {
       this.addSpanTag(spanId, 'error.type', err instanceof Error ? err.constructor.name : 'Unknown')
       this.addSpanLog(spanId, 'error', 'Request failed', { error })
 
-      // Ensure the span is properly finished with error status
-      this.finishSpan(spanId, 'error', error)
-
-      // Force immediate export of this error span
+      // Capture error span before finishSpan removes it, then export immediately
       const errorSpan = this.spans.get(spanId)
+      this.finishSpan(spanId, 'error', error)
       if (errorSpan) {
-        // Make sure it's finished
-        if (errorSpan.endTime === undefined) {
-          errorSpan.endTime = performance.now()
-          errorSpan.duration = errorSpan.endTime - errorSpan.startTime
-          errorSpan.status = 'error'
-          errorSpan.error = error
-        }
-
-        // Add to export queue and remove from spans
-        this.exportQueue.push(errorSpan)
-        this.spans.delete(spanId)
-
-        // Force immediate export
-        this.exportSpans().catch((exportErr) => {
+        void this.exportSpans().catch((exportErr) => {
           console.warn('Failed to export error span:', exportErr)
         })
       }
@@ -572,10 +566,16 @@ export default class RequestTracer {
     // Cleanup
     this.activeSpans.delete(requestId)
 
-    // Add trace headers to response for propagation
+    // Add trace headers to response safely (clone headers in case response is immutable)
     if (this.options.propagation?.enabled) {
-      response.headers.set('x-trace-id', traceId)
-      response.headers.set('x-span-id', spanId)
+      const newHeaders = new Headers(response.headers)
+      newHeaders.set('x-trace-id', traceId)
+      newHeaders.set('x-span-id', spanId)
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: newHeaders,
+      })
     }
 
     return response
