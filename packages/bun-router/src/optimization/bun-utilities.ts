@@ -70,15 +70,18 @@ export class BunOptimizer {
     }
 
     this.metrics = this.initializeMetrics()
+    if (this.config.enableJIT) {
+      this.enableJITOptimizations()
+    }
     if (this.config.autoStartMonitoring) {
       this.startMonitoring()
     }
   }
 
   /**
-   * Explicitly start background monitoring timers and JIT warmup (idempotent).
-   * Keeping constructor side-effect free prevents leaked timers and startup stalls
-   * when callers only want helper utilities like optimizeFunction/createBufferOptimizer.
+   * Explicitly start background monitoring timers and GC/memory monitors (idempotent).
+   * Keeping constructor free of background intervals prevents leaked timers when
+   * callers only want helper utilities like optimizeFunction/createBufferOptimizer.
    */
   startMonitoring(): void {
     if (this.monitoringStarted)
@@ -128,11 +131,6 @@ export class BunOptimizer {
    * Setup Bun-specific optimizations
    */
   private setupOptimizations(): void {
-    // Enable JIT compilation hints
-    if (this.config.enableJIT) {
-      this.enableJITOptimizations()
-    }
-
     // Configure garbage collection
     if (this.config.enableGC) {
       this.configureGarbageCollection()
@@ -174,17 +172,14 @@ export class BunOptimizer {
       () => new TextDecoder().decode(new Uint8Array([116, 101, 115, 116])),
     ]
 
-    // Run warmup operations multiple times
-    for (let i = 0; i < 100; i++) {
-      warmupOperations.forEach((op) => {
-        try {
-          op()
-        }
-        catch (error) {
-          console.error(error)
-          // Ignore warmup errors
-        }
-      })
+    // Run lightweight single-pass warmup (avoids constructor stalls)
+    for (const op of warmupOperations) {
+      try {
+        op()
+      }
+      catch {
+        // Ignore warmup errors
+      }
     }
 
     this.metrics.bunSpecific.jitCompilations += warmupOperations.length
@@ -404,7 +399,6 @@ export class BunOptimizer {
 
         if (buffer) {
           inPool.delete(buffer)
-          buffer.fill(0)
           return buffer
         }
 

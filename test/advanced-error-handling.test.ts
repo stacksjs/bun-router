@@ -37,7 +37,7 @@ describe('Advanced Error Handling', () => {
       const fields = { email: ['Invalid email format'], age: ['Must be positive'] }
       const error = new ValidationException('Validation failed', fields)
 
-      expect(error.statusCode).toBe(400)
+      expect(error.statusCode).toBe(422)
       expect(error.fields).toEqual(fields)
       expect(error.retryable).toBe(false)
     })
@@ -199,7 +199,7 @@ describe('Advanced Error Handling', () => {
       }
 
       const response = await handler.middleware(mockReq, mockNext)
-      expect(response.status).toBe(400)
+      expect(response.status).toBe(422)
     })
   })
 

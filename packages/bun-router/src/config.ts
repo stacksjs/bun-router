@@ -396,9 +396,11 @@ export function validateConfig(cfg: RouterConfig): string[] {
 // and automatically reflects `setConfig()` / `getConfig()` / `resetConfig()` across
 // all middleware and consumers.
 export const config: RouterConfig = new Proxy(defaultConfig, {
-  get(_target, prop, receiver) {
-    const active = _config ?? defaultConfig
-    return Reflect.get(active, prop, receiver)
+  get(_target, prop) {
+    if (!_config) {
+      _config = cloneDefaultConfig()
+    }
+    return Reflect.get(_config, prop)
   },
   set(_target, prop, value) {
     if (!_config) {
