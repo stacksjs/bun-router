@@ -466,7 +466,7 @@ export const SSEUtils = {
    */
   createHandler<TPath extends string>(
     handler: SSERouteHandler<TPath>,
-  ): (req: EnhancedRequest & { params: ExtractRouteParams<TPath> }) => Promise<Response> {
+  ): (req: import('../types').RequestFor<TPath>) => Promise<Response> {
     return async (req) => {
       const sse = new SSEHandler()
       const response = sse.createStream(req.signal)

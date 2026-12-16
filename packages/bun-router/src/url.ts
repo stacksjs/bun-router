@@ -63,7 +63,7 @@ type RequiredKeys<T> = { [K in keyof T]-?: object extends Pick<T, K> ? never : K
 /**
  * `url()` takes no second argument when the route needs no parameters.
  */
-type RequiresParams<TName extends string>
+export type RequiresParams<TName extends string>
   = [RequiredKeys<ExtractRouteParams<PathForRouteName<TName>>>] extends [never] ? false : true
 
 export interface UrlOptions {
@@ -263,8 +263,13 @@ function canonicalizeForSigning(
  * })
  * ```
  */
+export function signedUrl<TName extends KnownRouteName>(
+  name: TName,
+  params: UrlParams<TName>,
+  options: SignedUrlOptions,
+): string
 export function signedUrl(
-  name: string,
+  name: KnownRouteName,
   params: Record<string, string | number | boolean | undefined> = {},
   options: SignedUrlOptions,
 ): string {
@@ -313,8 +318,14 @@ export function signedUrl(
  * @param params Route and query parameters
  * @param options Signing and URL formatting options
  */
+export function temporarySignedUrl<TName extends KnownRouteName>(
+  name: TName,
+  expiration: number | Date,
+  params: UrlParams<TName>,
+  options: Omit<SignedUrlOptions, 'expiresAt'>,
+): string
 export function temporarySignedUrl(
-  name: string,
+  name: KnownRouteName,
   expiration: number | Date,
   params: Record<string, string | number | boolean | undefined> = {},
   options: Omit<SignedUrlOptions, 'expiresAt'>,

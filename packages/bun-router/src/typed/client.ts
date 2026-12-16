@@ -10,7 +10,7 @@
  * that stops it being bundled for a browser.
  */
 
-import type { PathsForMethod, RouteMapOf, TypedRouteMap } from './contract'
+import type { PathsForMethod, RouteMapOf, TypedMethod, TypedRouteMap } from './contract'
 
 /** A response the server refused. Carries the parsed body when there was one. */
 export class TypedClientError extends Error {
@@ -131,11 +131,11 @@ export interface TypedClient<T> {
    * a redirect to follow by hand, a header to read, a body to stream.
    */
   raw: (
-    method: string,
+    method: TypedMethod | (string & {}),
     path: string,
     init?: RequestInit & {
       params?: Record<string, string | undefined>
-      query?: Record<string, unknown>
+      query?: Record<string, TypedQueryValue>
       timeout?: number
     },
   ) => Promise<Response>

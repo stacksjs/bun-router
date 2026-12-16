@@ -38,10 +38,10 @@ export type MiddlewareChain<T extends readonly any[]> = T extends readonly [
 ]
   ? First extends TypedMiddleware<infer Input, infer Output, infer Context, any>
     ? Rest extends readonly []
-      ? TypedMiddleware<Input, Output, Context, any>
+      ? TypedMiddleware<Input, Output, Context, () => Promise<Output>>
       : Rest extends readonly TypedMiddleware<any, any, any, any>[]
         ? MiddlewareChain<Rest> extends TypedMiddleware<any, infer FinalOutput, infer RestContext, any>
-          ? TypedMiddleware<Input, FinalOutput, Context & RestContext, any>
+          ? TypedMiddleware<Input, FinalOutput, Context & RestContext, () => Promise<FinalOutput>>
           : never
         : never
     : never
@@ -53,12 +53,12 @@ export type ComposeMiddleware<
   TSecond extends TypedMiddleware<any, any, any, any>,
 > = TFirst extends TypedMiddleware<infer Input1, any, infer Context1, any>
   ? TSecond extends TypedMiddleware<any, infer Output2, infer Context2, any>
-    ? TypedMiddleware<Input1, Output2, Context1 & Context2, any>
+    ? TypedMiddleware<Input1, Output2, Context1 & Context2, () => Promise<Output2>>
     : never
   : never
 
 // Authentication middleware types
-export interface AuthenticatedRequest<TUser = any> {
+export interface AuthenticatedRequest<TUser = unknown> {
   user: TUser
   isAuthenticated: true
 }
@@ -68,11 +68,11 @@ export interface UnauthenticatedRequest {
   isAuthenticated: false
 }
 
-export type AuthMiddleware<TUser = any> = TypedMiddleware<
+export type AuthMiddleware<TUser = unknown> = TypedMiddleware<
   Request,
   Response,
   { auth: { user: TUser } },
-  any
+  () => Promise<Response>
 >
 
 // Authorization middleware types
@@ -85,21 +85,21 @@ export type AuthzMiddleware<TPermissions extends string = string> = TypedMiddlew
   Request & AuthenticatedRequest,
   Response,
   { authz: { permissions: TPermissions[] } },
-  any
+  () => Promise<Response>
 >
 
 // Validation middleware types
-export interface ValidatedRequest<TParams = any, TQuery = any, TBody = any> {
+export interface ValidatedRequest<TParams = Record<string, never>, TQuery = Record<string, never>, TBody = unknown> {
   validatedParams: TParams
   validatedQuery: TQuery
   validatedBody: TBody
 }
 
-export type ValidationMiddleware<TParams = any, TQuery = any, TBody = any> = TypedMiddleware<
+export type ValidationMiddleware<TParams = Record<string, never>, TQuery = Record<string, never>, TBody = unknown> = TypedMiddleware<
   Request,
   Response,
   { validation: { params: TParams, query: TQuery, body: TBody } },
-  any
+  () => Promise<Response>
 >
 
 // Rate limiting middleware types
@@ -115,7 +115,7 @@ export type RateLimitMiddleware = TypedMiddleware<
   Request,
   Response,
   { rateLimit: RateLimitedRequest['rateLimit'] },
-  any
+  () => Promise<Response>
 >
 
 // Caching middleware types

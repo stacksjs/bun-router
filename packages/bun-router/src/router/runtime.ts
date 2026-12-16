@@ -1,4 +1,6 @@
-import type { ActionHandler, Route } from '../types'
+import type { ActionHandler, EnhancedRequest, HTTPMethod, MiddlewareHandler, MiddlewareReference, ResponseStatus, Route, TypedRouteHandler, WebSocketConfig } from '../types'
+import type { KnownRouteName } from '../types/registry'
+import type { RequiresParams, UrlParams } from '../url'
 import { registerApiRoutes } from './api-routes'
 import { registerFileBasedRouting } from './file-based-routing'
 import { registerFileStreaming } from './file-streaming'
@@ -50,8 +52,8 @@ declare module './router' {
       headers?: Record<string, string>
     ) => Response
 
-    eventStream: <_T = any>(
-      callback: () => Generator<{ data: any, event?: string, id?: string, retry?: number }, void, unknown> | AsyncGenerator<{ data: any, event?: string, id?: string, retry?: number }, void, unknown>,
+    eventStream: (
+      callback: () => Generator<{ data: unknown, event?: string, id?: string, retry?: number }, void, unknown> | AsyncGenerator<{ data: unknown, event?: string, id?: string, retry?: number }, void, unknown>,
       headers?: Record<string, string>
     ) => Response
 
@@ -63,7 +65,7 @@ declare module './router' {
 
     streamFile: (
       filePath: string,
-      request: any,
+      request: Request | EnhancedRequest,
       options?: {
         contentType?: string
         enableRanges?: boolean
@@ -74,7 +76,7 @@ declare module './router' {
 
     streamFileWithRanges: (
       filePath: string,
-      req: any,
+      req: Request | EnhancedRequest,
       options?: {
         contentType?: string
         chunkSize?: number
@@ -98,9 +100,9 @@ declare module './router' {
       callback?: (model: T | null) => Response | null
     ) => Router
 
-    implicitBinding: () => any
-    missing: (callback: (req: any) => Response) => any
-    scopedBindings: (bindings: Record<string, string>) => any
+    implicitBinding: () => MiddlewareHandler
+    missing: (callback: (req: EnhancedRequest) => Response | Promise<Response>) => MiddlewareHandler
+    scopedBindings: (bindings: Record<string, string>) => MiddlewareHandler
     clearModelCache: (modelName?: string) => Router
 
     getModelStats: () => {
@@ -134,8 +136,8 @@ declare module './router' {
     initializeRouteCompiler: () => void
 
     health: () => Router
-    renderView: (view: string, data?: Record<string, any>, options?: { layout?: string }) => Promise<string>
-    view: (path: string, view: string, data?: Record<string, any>, options?: { layout?: string, status?: number, headers?: Record<string, string> }) => Router
+    renderView: (view: string, data?: Record<string, unknown>, options?: { layout?: string }) => Promise<string>
+    view: (path: string, view: string, data?: Record<string, unknown>, options?: { layout?: string, status?: ResponseStatus, headers?: Record<string, string> }) => Router
     withoutNativeDispatch: () => Router
 
     where: ((_param: string, _pattern: string | RegExp) => Router) & ((constraints: Record<string, string | RegExp>) => Router)
@@ -144,9 +146,12 @@ declare module './router' {
     whereAlphaNumeric: (param: string) => Router
     whereUuid: (param: string) => Router
     whereIn: (param: string, values: string[]) => Router
-    domain: (domain: string, callback: () => void) => Router
+    domain: {
+      (domain: string, callback: () => Promise<void>): Promise<Router>
+      (domain: string, callback: () => void): Router
+    }
 
-    resource: (name: string, handlers: {
+    resource: (name: string, handlers: string | {
       index?: ActionHandler
       show?: ActionHandler
       store?: ActionHandler
@@ -154,27 +159,42 @@ declare module './router' {
       destroy?: ActionHandler
       create?: ActionHandler
       edit?: ActionHandler
-    }) => Router
+    }, type?: 'api' | 'web') => Router
 
-    head: (path: string, handler: ActionHandler, type?: 'api' | 'web', name?: string, middleware?: any[]) => Router
-    onError(handler: (error: Error, req?: any) => Response | Promise<Response>): Router
-    onNotFound(handler: (req: any) => Response | Promise<Response>): Router
-    onMethodNotAllowed(handler: (req: any, allowed: string[]) => Response | Promise<Response>): Router
+    head: {
+      <TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router
+      <TPath extends string>(path: TPath, handler: ActionHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router
+    }
+    onError(handler: (error: Error, req?: EnhancedRequest) => Response | Promise<Response>): Router
+    onNotFound(handler: (req: EnhancedRequest) => Response | Promise<Response>): Router
+    onMethodNotAllowed(handler: (req: EnhancedRequest, allowed: string[]) => Response | Promise<Response>): Router
     mount(prefix: string, subRouter: Router): Router
     redirect(url: string, status?: 301 | 302 | 303 | 307 | 308): Response
     permanentRedirect(url: string): Response
     redirectRoute(from: string, to: string, status?: 301 | 302 | 303 | 307 | 308): Router
     permanentRedirectRoute(from: string, to: string): Router
     fallback(handler: ActionHandler): Router
-    route(name: string, params?: Record<string, string>): string
-    name(prefix: string, callback: () => void): Router
-    prefix(prefix: string, callback: () => void): Router
+    route<TName extends KnownRouteName>(
+      name: TName,
+      ...rest: RequiresParams<TName> extends true ? [params: UrlParams<TName>] : [params?: UrlParams<TName>]
+    ): string
+    name: {
+      (prefix: string, callback: () => Promise<void>): Promise<Router>
+      (prefix: string, callback: () => void): Router
+    }
+    prefix: {
+      (prefix: string, callback: () => Promise<void>): Promise<Router>
+      (prefix: string, callback: () => void): Router
+    }
     pattern(name: string, pattern: string): Router
-    controller(controller: string, callback: () => void): Router
-    websocket(config: any): Router
+    controller: {
+      (controller: string | (new (...args: never[]) => object), callback: () => Promise<void>): Promise<Router>
+      (controller: string | (new (...args: never[]) => object), callback: () => void): Router
+    }
+    websocket(config: WebSocketConfig): Router
     publish(topic: string, data: string | ArrayBuffer | Uint8Array, compress?: boolean): number
     subscriberCount(topic: string): number
-    upgrade(request: Request, options?: { headers?: Record<string, string>, data?: any }): boolean
+    upgrade<T = Record<string, unknown>>(request: Request, options?: { headers?: Record<string, string>, data?: T }): boolean
     reload(): Promise<void>
     routesFrom(dir: string): Router
     disableApiRoutes(): Router

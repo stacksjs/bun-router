@@ -1251,7 +1251,7 @@ export interface ServerOptions<T extends WebSocketData = WebSocketData> {
 export interface RouteDefinition<
   TPath extends string = string,
   TMethod extends HTTPMethod = HTTPMethod,
-  THandler extends ActionHandler = ActionHandler,
+  THandler extends ActionHandler<TPath> = ActionHandler<TPath>,
 > {
   /**
    * The path pattern for the route
@@ -1452,19 +1452,29 @@ type ParseBraceParam<Param extends string> =
  * //   ^? { userId: string } & { slug?: string }
  */
 export type ExtractRouteParams<T extends string> =
-  T extends `${string}{${infer Param}}${infer Rest}`
-    ? ParseBraceParam<Param> & ExtractRouteParams<Rest>
-    : T extends `${string}/:${infer ColonSeg}/${infer Rest}`
-      ? (ColonSeg extends `${infer Inner}?`
-          ? { [K in Inner]?: string }
-          : { [K in ColonSeg]: string }) & ExtractRouteParams<`/${Rest}`>
-      : T extends `${string}/:${infer ColonSeg}`
+  T extends `${infer Before}{${infer Param}}*${infer Rest}`
+    ? ExtractRouteParams<Before> & ParseBraceParam<Param> & ExtractRouteParams<Rest>
+    : T extends `${infer Before}{${infer Param}}${infer Rest}`
+      ? ExtractRouteParams<Before> & ParseBraceParam<Param> & ExtractRouteParams<Rest>
+      : T extends `${string}/:${infer ColonSeg}/${infer Rest}`
         ? (ColonSeg extends `${infer Inner}?`
             ? { [K in Inner]?: string }
-            : { [K in ColonSeg]: string })
-        : T extends `${string}*${string}`
-          ? { wildcard: string }
-          : object
+            : { [K in ColonSeg]: string }) & ExtractRouteParams<`/${Rest}`>
+        : T extends `${string}/:${infer ColonSeg}`
+          ? (ColonSeg extends `${infer Inner}?`
+              ? { [K in Inner]?: string }
+              : { [K in ColonSeg]: string })
+          : T extends `:${infer ColonSeg}/${infer Rest}`
+            ? (ColonSeg extends `${infer Inner}?`
+                ? { [K in Inner]?: string }
+                : { [K in ColonSeg]: string }) & ExtractRouteParams<`/${Rest}`>
+            : T extends `:${infer ColonSeg}`
+              ? (ColonSeg extends `${infer Inner}?`
+                  ? { [K in Inner]?: string }
+                  : { [K in ColonSeg]: string })
+              : T extends `${string}*${string}`
+                ? { wildcard: string }
+                : object
 
 /**
  * Route method constraints
@@ -1534,8 +1544,23 @@ export type ContentType =
  * `req.params.slugTypo` type-checked happily and returned `undefined` at
  * runtime, which is the failure a typed router exists to prevent.
  */
+type RouteParamKey<TPath extends string> =
+  keyof ExtractRouteParams<TPath> & string extends never
+    ? string
+    : keyof ExtractRouteParams<TPath> & string
+
 export type RequestFor<TPath extends string>
-  = Omit<EnhancedRequest, 'params'> & { params: ExtractRouteParams<TPath> }
+  = Omit<EnhancedRequest, 'params' | 'getParam' | 'getParamAsInt'> & {
+    params: ExtractRouteParams<TPath>
+    getParam: {
+      <K extends RouteParamKey<TPath>>(key: K): K extends keyof ExtractRouteParams<TPath> ? ExtractRouteParams<TPath>[K] : string | undefined
+      <K extends RouteParamKey<TPath>>(key: K, defaultValue: string): string
+    }
+    getParamAsInt: {
+      (key: RouteParamKey<TPath>): number | undefined
+      (key: RouteParamKey<TPath>, defaultValue: number): number
+    }
+  }
 
 export interface TypedRouteHandler<TPath extends string> {
   (req: RequestFor<TPath>): RouteResult | Promise<RouteResult>
@@ -1544,29 +1569,29 @@ export interface TypedRouteHandler<TPath extends string> {
 /**
  * Strongly typed route definition for specific HTTP methods
  */
-export interface GetRoute<TPath extends string> extends RouteDefinition<TPath, 'GET'> {
+export interface GetRoute<TPath extends string> extends RouteDefinition<TPath, 'GET', TypedRouteHandler<TPath> | ActionHandler<TPath>> {
   method: 'GET'
-  handler: TypedRouteHandler<TPath> | ActionHandler
+  handler: TypedRouteHandler<TPath> | ActionHandler<TPath>
 }
 
-export interface PostRoute<TPath extends string> extends RouteDefinition<TPath, 'POST'> {
+export interface PostRoute<TPath extends string> extends RouteDefinition<TPath, 'POST', TypedRouteHandler<TPath> | ActionHandler<TPath>> {
   method: 'POST'
-  handler: TypedRouteHandler<TPath> | ActionHandler
+  handler: TypedRouteHandler<TPath> | ActionHandler<TPath>
 }
 
-export interface PutRoute<TPath extends string> extends RouteDefinition<TPath, 'PUT'> {
+export interface PutRoute<TPath extends string> extends RouteDefinition<TPath, 'PUT', TypedRouteHandler<TPath> | ActionHandler<TPath>> {
   method: 'PUT'
-  handler: TypedRouteHandler<TPath> | ActionHandler
+  handler: TypedRouteHandler<TPath> | ActionHandler<TPath>
 }
 
-export interface DeleteRoute<TPath extends string> extends RouteDefinition<TPath, 'DELETE'> {
+export interface DeleteRoute<TPath extends string> extends RouteDefinition<TPath, 'DELETE', TypedRouteHandler<TPath> | ActionHandler<TPath>> {
   method: 'DELETE'
-  handler: TypedRouteHandler<TPath> | ActionHandler
+  handler: TypedRouteHandler<TPath> | ActionHandler<TPath>
 }
 
-export interface PatchRoute<TPath extends string> extends RouteDefinition<TPath, 'PATCH'> {
+export interface PatchRoute<TPath extends string> extends RouteDefinition<TPath, 'PATCH', TypedRouteHandler<TPath> | ActionHandler<TPath>> {
   method: 'PATCH'
-  handler: TypedRouteHandler<TPath> | ActionHandler
+  handler: TypedRouteHandler<TPath> | ActionHandler<TPath>
 }
 
 /**
@@ -2149,27 +2174,33 @@ export interface RequestMacroMethods {
 
   // Headers
   hasHeader: (name: string) => boolean
-  header: (name: string, defaultValue?: string) => string | null
+  header: {
+    (name: string): string | null
+    (name: string, defaultValue: string): string
+  }
   allHeaders: () => Record<string, string>
 
   // Input handling
   input: <T = InputValue>(key: string, defaultValue?: T) => T
   all: () => RequestInput
-  only: (keys: string[]) => RequestInput
-  except: (keys: string[]) => RequestInput
+  only: <K extends string>(keys: readonly K[]) => Partial<Record<K, InputValue>>
+  except: (keys: readonly string[]) => RequestInput
 
   // Validation checks
-  has: (key: string) => boolean
-  hasAny: (keys: string[]) => boolean
-  missing: (key: string) => boolean
-  filled: (key: string) => boolean
+  has: (key: string | readonly string[]) => boolean
+  hasAny: (keys: readonly string[]) => boolean
+  missing: (key: string | readonly string[]) => boolean
+  filled: (key: string | readonly string[]) => boolean
 
   // Query and params
   getQuery: <T = InputValue>(key?: string, defaultValue?: T) => T
   param: <T = InputValue>(key: string, defaultValue?: T) => T
 
   // Cookies
-  cookie: (name: string, defaultValue?: string) => string | null
+  cookie: {
+    (name: string): string | null
+    (name: string, defaultValue: string): string
+  }
   cookies: () => Record<string, string>
 
   // Files

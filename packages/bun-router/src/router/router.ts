@@ -5,6 +5,7 @@ import type {
   CookieOptions,
   CookieToSet,
   EnhancedRequest,
+  HTTPMethod,
   MiddlewareHandler,
   MiddlewareReference,
   NextFunction,
@@ -385,16 +386,16 @@ export class Router {
    * Internal method to add a route with full HTTP method support
    * This is the core route registration method used by get/post/put/patch/delete
    */
-  registerRoute(
+  registerRoute<TPath extends string = string>(
     method: string,
-    path: string,
-    handler: ActionHandler,
+    path: TPath,
+    handler: ActionHandler<TPath>,
     type?: 'api' | 'web',
     name?: string,
     middleware?: (MiddlewareReference | MiddlewareHandler)[],
   ): Router {
     // Apply current group settings if in a group
-    let routePath = path
+    let routePath: string = path
     let routeMiddleware: MiddlewareHandler[] = []
     const routeType = type || 'web'
 
@@ -438,7 +439,7 @@ export class Router {
     const route: Route = {
       method: method.toUpperCase(),
       path: routePath,
-      handler,
+      handler: handler as ActionHandler,
       domain,
       params: {},
       middleware: routeMiddleware,
@@ -613,9 +614,9 @@ export class Router {
    * handler is type-narrowed via {@link ActionHandler}'s `TPath`
    * generic, same as the single-method overloads.
    */
-  match<TPath extends string>(methods: string[], path: TPath, handler: TypedRouteHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router
-  match<TPath extends string>(methods: string[], path: TPath, handler: ActionHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router
-  match<TPath extends string>(methods: string[], path: TPath, handler: ActionHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router {
+  match<TPath extends string>(methods: readonly HTTPMethod[], path: TPath, handler: TypedRouteHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router
+  match<TPath extends string>(methods: readonly HTTPMethod[], path: TPath, handler: ActionHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router
+  match<TPath extends string>(methods: readonly HTTPMethod[], path: TPath, handler: ActionHandler<TPath>, type?: 'api' | 'web', name?: string, middleware?: (MiddlewareReference | MiddlewareHandler)[]): Router {
     for (const method of methods) {
       this.registerRoute(method, path, handler, type, name, middleware)
     }
@@ -1753,37 +1754,51 @@ export class MiddlewareBuilder {
     private middleware: MiddlewareHandler[],
   ) {}
 
-  private register(method: string, path: string, handler: RouteHandler): this {
+  private register(method: string, path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     const r = this.router as any
     r.addRoute(method, path, handler, undefined, undefined, this.middleware)
     return this
   }
 
-  get(path: string, handler: RouteHandler): this {
+  get<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  get(path: string, handler: RouteHandler): this
+  get(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('GET', path, handler)
   }
 
-  post(path: string, handler: RouteHandler): this {
+  post<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  post(path: string, handler: RouteHandler): this
+  post(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('POST', path, handler)
   }
 
-  put(path: string, handler: RouteHandler): this {
+  put<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  put(path: string, handler: RouteHandler): this
+  put(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('PUT', path, handler)
   }
 
-  patch(path: string, handler: RouteHandler): this {
+  patch<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  patch(path: string, handler: RouteHandler): this
+  patch(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('PATCH', path, handler)
   }
 
-  delete(path: string, handler: RouteHandler): this {
+  delete<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  delete(path: string, handler: RouteHandler): this
+  delete(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('DELETE', path, handler)
   }
 
-  options(path: string, handler: RouteHandler): this {
+  options<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  options(path: string, handler: RouteHandler): this
+  options(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('OPTIONS', path, handler)
   }
 
-  head(path: string, handler: RouteHandler): this {
+  head<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  head(path: string, handler: RouteHandler): this
+  head(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('HEAD', path, handler)
   }
 }
@@ -1797,37 +1812,51 @@ export class RouteGroupBuilder {
     private middleware: MiddlewareHandler[],
   ) {}
 
-  private register(method: string, path: string, handler: RouteHandler): this {
+  private register(method: string, path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     const r = this.router as any
     r.addRoute(method, path, handler, undefined, undefined, this.middleware)
     return this
   }
 
-  get(path: string, handler: RouteHandler): this {
+  get<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  get(path: string, handler: RouteHandler): this
+  get(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('GET', path, handler)
   }
 
-  post(path: string, handler: RouteHandler): this {
+  post<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  post(path: string, handler: RouteHandler): this
+  post(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('POST', path, handler)
   }
 
-  put(path: string, handler: RouteHandler): this {
+  put<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  put(path: string, handler: RouteHandler): this
+  put(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('PUT', path, handler)
   }
 
-  patch(path: string, handler: RouteHandler): this {
+  patch<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  patch(path: string, handler: RouteHandler): this
+  patch(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('PATCH', path, handler)
   }
 
-  delete(path: string, handler: RouteHandler): this {
+  delete<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  delete(path: string, handler: RouteHandler): this
+  delete(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('DELETE', path, handler)
   }
 
-  options(path: string, handler: RouteHandler): this {
+  options<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  options(path: string, handler: RouteHandler): this
+  options(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('OPTIONS', path, handler)
   }
 
-  head(path: string, handler: RouteHandler): this {
+  head<TPath extends string>(path: TPath, handler: TypedRouteHandler<TPath>): this
+  head(path: string, handler: RouteHandler): this
+  head(path: string, handler: RouteHandler | TypedRouteHandler<any>): this {
     return this.register('HEAD', path, handler)
   }
 }

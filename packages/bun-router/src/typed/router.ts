@@ -7,7 +7,7 @@
  * with no CLI step.
  */
 
-import type { EnhancedRequest, ExtractRouteParams, MiddlewareHandler, Route } from '../types'
+import type { EnhancedRequest, ExtractRouteParams, MiddlewareHandler, MiddlewareReference, Route } from '../types'
 import type { RouteMapOf, TypedRouteMap } from './contract'
 import type { InputOf, OutputOf } from './endpoint'
 import { registerNamedRoute } from '../url'
@@ -21,7 +21,7 @@ export type TypedRouteParams<P extends string>
   = keyof ExtractRouteParams<P> extends never ? Record<string, never> : ExtractRouteParams<P>
 
 /** Request shape passed to inline typed-router handlers, with path params narrowed to `P`. */
-export type TypedHandlerRequest<P extends string> = EnhancedRequest & {
+export type TypedHandlerRequest<P extends string> = Omit<EnhancedRequest, 'params'> & {
   params: TypedRouteParams<P>
 }
 
@@ -57,7 +57,7 @@ type Entry<P extends string, H> = {
  * wrapper registrars; see {@link TypedRegistrar}.
  */
 export interface TypedRouteOptions {
-  middleware?: string | MiddlewareHandler | readonly (string | MiddlewareHandler)[]
+  middleware?: MiddlewareReference | MiddlewareHandler | readonly (MiddlewareReference | MiddlewareHandler)[]
   name?: string
   skipCsrf?: boolean
   requireCsrf?: boolean

@@ -5,6 +5,7 @@
  */
 
 import { Buffer } from 'node:buffer'
+import type { TypedResponse } from '../typed/contract'
 import type { ContentType, ResponseStatus } from '../types'
 
 // ============================================================================
@@ -55,8 +56,25 @@ export interface ResponseCookieOptions {
 // Response Factory Interface
 // ============================================================================
 
+export interface PaginatedResponseBody<T> {
+  data: T[]
+  meta: {
+    current_page: number
+    per_page: number
+    total: number
+    last_page: number
+    from: number
+    to: number
+    path: string
+    first_page_url: string
+    last_page_url: string
+    next_page_url: string | null
+    prev_page_url: string | null
+  }
+}
+
 export interface ResponseFactory {
-  json: <T>(data: T, options?: JsonResponseOptions | ResponseStatus) => Response
+  json: <T, TStatus extends ResponseStatus = 200>(data: T, options?: (Omit<JsonResponseOptions, 'status'> & { status?: TStatus }) | TStatus) => TypedResponse<T, TStatus>
   noContent: (headers?: Record<string, string>) => Response
   download: (filePath: string, filename?: string, headers?: Record<string, string>) => Promise<Response>
   file: (filePath: string, headers?: Record<string, string>) => Promise<Response>
@@ -68,19 +86,19 @@ export interface ResponseFactory {
   view: (html: string, status?: ResponseStatus, headers?: Record<string, string>) => Response
   text: (text: string, status?: ResponseStatus, headers?: Record<string, string>) => Response
   xml: (xml: string, status?: ResponseStatus, headers?: Record<string, string>) => Response
-  success: <T>(data?: T, message?: string, status?: ResponseStatus) => Response
-  error: (message: string, status?: ResponseStatus, errors?: Record<string, string[]>) => Response
-  paginate: <T>(data: T[], options: { page: number, perPage: number, total: number, path: string }) => Response
-  created: <T>(data?: T, location?: string) => Response
-  accepted: <T>(data?: T) => Response
-  notFound: (message?: string) => Response
-  unauthorized: (message?: string) => Response
-  forbidden: (message?: string) => Response
-  badRequest: (message?: string, errors?: Record<string, string[]>) => Response
-  validationError: (errors: Record<string, string[]>, message?: string) => Response
-  unprocessableEntity: (message?: string, errors?: Record<string, string[]>) => Response
-  serverError: (message?: string) => Response
-  tooManyRequests: (message?: string, retryAfter?: number) => Response
+  success: <T = undefined, TStatus extends ResponseStatus = 200>(data?: T, message?: string, status?: TStatus) => TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }) & { message?: string }, TStatus>
+  error: <TStatus extends ResponseStatus = 400>(message: string, status?: TStatus, errors?: Record<string, string[]>) => TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, TStatus>
+  paginate: <T>(data: T[], options: { page: number, perPage: number, total: number, path: string }) => TypedResponse<PaginatedResponseBody<T>, 200>
+  created: <T = undefined>(data?: T, location?: string) => TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }), 201>
+  accepted: <T = undefined>(data?: T) => TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }), 202>
+  notFound: (message?: string) => TypedResponse<{ success: false, message: string }, 404>
+  unauthorized: (message?: string) => TypedResponse<{ success: false, message: string }, 401>
+  forbidden: (message?: string) => TypedResponse<{ success: false, message: string }, 403>
+  badRequest: (message?: string, errors?: Record<string, string[]>) => TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, 400>
+  validationError: (errors: Record<string, string[]>, message?: string) => TypedResponse<{ success: false, message: string, errors: Record<string, string[]> }, 422>
+  unprocessableEntity: (message?: string, errors?: Record<string, string[]>) => TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, 422>
+  serverError: (message?: string) => TypedResponse<{ success: false, message: string }, 500>
+  tooManyRequests: (message?: string, retryAfter?: number) => TypedResponse<{ success: false, message: string }, 429>
 }
 
 // ============================================================================
@@ -196,12 +214,12 @@ export const response: ResponseFactory = {
   /**
    * Create a JSON response with proper typing.
    */
-  json: <T>(data: T, options: JsonResponseOptions | ResponseStatus = {}): Response => {
+  json: <T, TStatus extends ResponseStatus = 200>(data: T, options: (Omit<JsonResponseOptions, 'status'> & { status?: TStatus }) | TStatus = {}): TypedResponse<T, TStatus> => {
     const opts: JsonResponseOptions = typeof options === 'number' ? { status: options } : options
     const { status = 200, headers = {}, pretty = false } = opts
     const body = (pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data)) ?? 'null'
 
-    return serialized(body, 'application/json', status, headers)
+    return serialized(body, 'application/json', status, headers) as TypedResponse<T, TStatus>
   },
 
   /**
@@ -398,23 +416,23 @@ export const response: ResponseFactory = {
   /**
    * Create a success response (API)
    */
-  success: <T>(data?: T, message?: string, status: ResponseStatus = 200): Response => {
+  success: <T = undefined, TStatus extends ResponseStatus = 200>(data?: T, message?: string, status: TStatus = 200 as TStatus): TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }) & { message?: string }, TStatus> => {
     const body: Record<string, unknown> = { success: true }
     if (data !== undefined)
       body.data = data
     if (message !== undefined)
       body.message = message
-    return response.json(body, { status })
+    return response.json(body, { status }) as TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }) & { message?: string }, TStatus>
   },
 
   /**
    * Create an error response (API)
    */
-  error: (message: string, status: ResponseStatus = 400, errors?: Record<string, string[]>): Response => {
+  error: <TStatus extends ResponseStatus = 400>(message: string, status: TStatus = 400 as TStatus, errors?: Record<string, string[]>): TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, TStatus> => {
     const body: Record<string, unknown> = { success: false, message }
     if (errors !== undefined)
       body.errors = errors
-    return response.json(body, { status })
+    return response.json(body, { status }) as TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, TStatus>
   },
 
   /**
@@ -428,7 +446,7 @@ export const response: ResponseFactory = {
       total: number
       path: string
     },
-  ): Response => {
+  ): TypedResponse<PaginatedResponseBody<T>, 200> => {
     const safePerPage = Math.max(1, Math.trunc(options.perPage) || 1)
     const safeTotal = Math.max(0, Math.trunc(options.total) || 0)
     const safePage = Math.max(1, Math.trunc(options.page) || 1)
@@ -459,7 +477,7 @@ export const response: ResponseFactory = {
   /**
    * Create a created response (201)
    */
-  created: <T>(data?: T, location?: string): Response => {
+  created: <T = undefined>(data?: T, location?: string): TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }), 201> => {
     const headers: Record<string, string> = {}
     if (location) {
       headers.Location = sanitizeRedirectLocation(location)
@@ -467,77 +485,77 @@ export const response: ResponseFactory = {
     const body: Record<string, unknown> = { success: true }
     if (data !== undefined)
       body.data = data
-    return response.json(body, { status: 201, headers })
+    return response.json(body, { status: 201, headers }) as TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }), 201>
   },
 
   /**
    * Create an accepted response (202)
    */
-  accepted: <T>(data?: T): Response => {
+  accepted: <T = undefined>(data?: T): TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }), 202> => {
     const body: Record<string, unknown> = { success: true }
     if (data !== undefined)
       body.data = data
-    return response.json(body, { status: 202 })
+    return response.json(body, { status: 202 }) as TypedResponse<{ success: true } & (T extends undefined ? {} : { data: T }), 202>
   },
 
   /**
    * Create a not found response (404)
    */
-  notFound: (message: string = 'Resource not found'): Response => {
+  notFound: (message: string = 'Resource not found'): TypedResponse<{ success: false, message: string }, 404> => {
     return response.error(message, 404)
   },
 
   /**
    * Create an unauthorized response (401)
    */
-  unauthorized: (message: string = 'Unauthorized'): Response => {
+  unauthorized: (message: string = 'Unauthorized'): TypedResponse<{ success: false, message: string }, 401> => {
     return response.error(message, 401)
   },
 
   /**
    * Create a forbidden response (403)
    */
-  forbidden: (message: string = 'Forbidden'): Response => {
+  forbidden: (message: string = 'Forbidden'): TypedResponse<{ success: false, message: string }, 403> => {
     return response.error(message, 403)
   },
 
   /**
    * Create a bad request response (400)
    */
-  badRequest: (message: string = 'Bad request', errors?: Record<string, string[]>): Response => {
+  badRequest: (message: string = 'Bad request', errors?: Record<string, string[]>): TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, 400> => {
     return response.error(message, 400, errors)
   },
 
   /**
    * Create a validation error response (422)
    */
-  validationError: (errors: Record<string, string[]>, message: string = 'Validation failed'): Response => {
-    return response.error(message, 422, errors)
+  validationError: (errors: Record<string, string[]>, message: string = 'Validation failed'): TypedResponse<{ success: false, message: string, errors: Record<string, string[]> }, 422> => {
+    return response.error(message, 422, errors) as TypedResponse<{ success: false, message: string, errors: Record<string, string[]> }, 422>
   },
 
   /**
    * Create an unprocessable entity response (422) - alias for validationError
    */
-  unprocessableEntity: (message: string = 'Unprocessable entity', errors?: Record<string, string[]>): Response => {
+  unprocessableEntity: (message: string = 'Unprocessable entity', errors?: Record<string, string[]>): TypedResponse<{ success: false, message: string, errors?: Record<string, string[]> }, 422> => {
     return response.error(message, 422, errors)
   },
 
   /**
    * Create a server error response (500)
    */
-  serverError: (message: string = 'Internal server error'): Response => {
+  serverError: (message: string = 'Internal server error'): TypedResponse<{ success: false, message: string }, 500> => {
     return response.error(message, 500)
   },
 
   /**
    * Create a too many requests response (429)
    */
-  tooManyRequests: (message: string = 'Too many requests', retryAfter?: number): Response => {
+  tooManyRequests: (message: string = 'Too many requests', retryAfter?: number): TypedResponse<{ success: false, message: string }, 429> => {
     const headers: Record<string, string> = {}
     if (retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter >= 0) {
       headers['Retry-After'] = String(Math.ceil(retryAfter))
     }
-    return serialized(JSON.stringify({ success: false, message }), 'application/json', 429, headers)
+    return serialized(JSON.stringify({ success: false, message }), 'application/json', 429, headers) as TypedResponse<{ success: false, message: string }, 429>
   },
 }
 
@@ -607,12 +625,12 @@ export class ResponseBuilder {
   /**
    * Build JSON response
    */
-  json<T>(data: T): Response {
+  json<T>(data: T): TypedResponse<T, ResponseStatus> {
     const res = response.json(data, {
       status: this._status,
       headers: this.headersRecord(),
     })
-    return this.applyCookies(res)
+    return this.applyCookies(res) as TypedResponse<T, ResponseStatus>
   }
 
   /**

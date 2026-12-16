@@ -15,6 +15,7 @@
  *      unwrapped to `T`, while raw `Response` / `ReadableStream` remain `unknown`).
  */
 
+import type { EnhancedRequest } from '../types'
 import type { TypedResponse } from './contract'
 
 /**
@@ -158,7 +159,7 @@ export interface StandardEndpointConfig<
 > {
   input?: TInputSchema
   schema?: TInputSchema
-  handle: (req: any, input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
+  handle: (req: EnhancedRequest, input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
 }
 
 async function parseEndpointInput(req: any): Promise<unknown> {
@@ -225,15 +226,15 @@ export function defineEndpoint<TInput, TOutput>(
 export function defineEndpoint<TInputSchema extends StandardSchemaV1, TOutput>(
   _config: {
     input: TInputSchema
-    handle: (_req: any, _input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
+    handle: (_req: EnhancedRequest, _input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
   },
-): ((_req: any) => Promise<TOutput>) & { __input?: StandardSchemaInput<TInputSchema>, readonly input: TInputSchema }
+): ((_req: EnhancedRequest) => Promise<TOutput>) & { __input?: StandardSchemaInput<TInputSchema>, readonly input: TInputSchema }
 export function defineEndpoint<TInputSchema extends StandardSchemaV1, TOutput>(
   _config: {
     schema: TInputSchema
-    handle: (_req: any, _input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
+    handle: (_req: EnhancedRequest, _input: StandardSchemaOutput<TInputSchema>) => TOutput | Promise<TOutput>
   },
-): ((_req: any) => Promise<TOutput>) & { __input?: StandardSchemaInput<TInputSchema>, readonly schema: TInputSchema }
+): ((_req: EnhancedRequest) => Promise<TOutput>) & { __input?: StandardSchemaInput<TInputSchema>, readonly schema: TInputSchema }
 export function defineEndpoint(
   handleOrConfig:
     | ((..._args: any[]) => any)
