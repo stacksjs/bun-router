@@ -1,3 +1,76 @@
+[Compare changes](https://github.com/stacksjs/bun-router/compare/v0.1.25...v0.1.26)
+
+## 🚀 Features
+
+- **auth**: add OAuth2 PKCE/revocation/introspection, RFC 7518 JWT & JWKS, peppered ApiKeyManager & BasicAuth ([68cb4c1](https://github.com/stacksjs/bun-router/commit/68cb4c1)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **typed,url**: Standard Schema v1, TypedResponse, TypedRouter/Client upgrades & signed URLs ([f9d7666](https://github.com/stacksjs/bun-router/commit/f9d7666)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router**: sync dispatch fast path, router.fetch/mount, lifecycle hooks, graceful drain, static-response middleware guard & lazy throttle ([11f24a4](https://github.com/stacksjs/bun-router/commit/11f24a4)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **types**: narrow TypedHandlerRequest, response helpers, param extraction, and router signatures ([da8a4e9](https://github.com/stacksjs/bun-router/commit/da8a4e9)) _(by Chris Breuer <chris@stacksjs.com>)_
+- **request,test**: lazy-load Validator in RequestMacroFactory & align legacy tests with Pass 3 behavior ([6747583](https://github.com/stacksjs/bun-router/commit/6747583)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **testing,types**: harden testing utilities & fix TypedMiddleware/route/controller/registry type system ([6298391](https://github.com/stacksjs/bun-router/commit/6298391)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **development**: eliminate hot-reload ESM leak, fix profiler/debugger/inspector/TS utils & isolate DevelopmentTools ([74fff38](https://github.com/stacksjs/bun-router/commit/74fff38)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **cli,docs**: fix flag collisions, watchers, Router/Middleware typegen, OpenAPI & API docs ([b28f661](https://github.com/stacksjs/bun-router/commit/b28f661)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **query-preservation**: harden relative URL resolution, #hash, same-origin navigate, click guards & injection ([59062f8](https://github.com/stacksjs/bun-router/commit/59062f8)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **model-binding,session,container**: harden resolvers, scoped bindings, session stores & providers ([6bf52e2](https://github.com/stacksjs/bun-router/commit/6bf52e2)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **observability,monitoring**: harden PerformanceMonitor, Alerting, Dashboard, Tracer & ErrorReporting ([a4bee23](https://github.com/stacksjs/bun-router/commit/a4bee23)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **middleware**: harden pipeline, integration, SecuritySuite, RequestId, FileSecurity & exports ([3b141d2](https://github.com/stacksjs/bun-router/commit/3b141d2)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router**: harden fluent routing, views, streaming, file routing & subdomains ([029ddca](https://github.com/stacksjs/bun-router/commit/029ddca)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router**: fix resource() middleware, nested/async groups, MiddlewareGroupRegistry, mount, 405 domains, compiler & handler-resolver ([7346037](https://github.com/stacksjs/bun-router/commit/7346037)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router,server**: fix staticResponses bypass/sibling-method, conditionalMiddleware, nativeRoutes priority/drain & double-next guard ([4f4ed30](https://github.com/stacksjs/bun-router/commit/4f4ed30)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **request**: fix dot-notation mass assignment, CookieAccessor sync, NaN/CL bounded bodies & request macro bugs ([58d4b4f](https://github.com/stacksjs/bun-router/commit/58d4b4f)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **response,compression**: fix RFC 1950 deflate, HEAD/Vary/Content-Digest, back() open redirect, created() CRLF & case-insensitive headers ([79667cb](https://github.com/stacksjs/bun-router/commit/79667cb)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **auth**: reject non-canonical base64url JWT HMAC signature malleability ([68a322d](https://github.com/stacksjs/bun-router/commit/68a322d)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **config,optimization**: isolate config Proxy deep clone, lightweight JIT warmup & single-zero buffer pool ([226c2a4](https://github.com/stacksjs/bun-router/commit/226c2a4)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **observability,pkg**: metrics/tracing/health/correlation fixes & observability/cache/model-binding subpath exports ([a7807d0](https://github.com/stacksjs/bun-router/commit/a7807d0)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **errors**: RFC 9457 Problem Details, full HTTP exception suite, circuit-breaker & degradation fixes ([83050da](https://github.com/stacksjs/bun-router/commit/83050da)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **container**: lazy Proxy, async resolve, disposal hooks, typed tokens & contextual/decorator fixes ([efb42a2](https://github.com/stacksjs/bun-router/commit/efb42a2)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **validation,model-binding**: prevent nested mass-assignment, add wildcard/standard rules, isolate per-router registry & harden caching ([fdb6f97](https://github.com/stacksjs/bun-router/commit/fdb6f97)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **static,cache,streaming,ws**: fix dir index serving, RFC 9110/9111 caching & Range/If-Range, SSE/stream safety, and WS origin/clustering ([e6d8baa](https://github.com/stacksjs/bun-router/commit/e6d8baa)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **security,session,templates**: harden CORS/CSP/Helmet/Security/RateLimit/DDoS, uploads, sessions, and templates ([6d68bfe](https://github.com/stacksjs/bun-router/commit/6d68bfe)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **security,config**: live config proxy, chunked bounded body limits, JWT/Auth/CSRF/Signing/Pipeline hardening ([08fba78](https://github.com/stacksjs/bun-router/commit/08fba78)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **testing**: fix LoadTester concurrency, AuthTester/JWT, TestRequest, TestClient, TestResponse, Middleware/Model/Upload/WebSocket testers ([b9183b8](https://github.com/stacksjs/bun-router/commit/b9183b8)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **cli,dev,docs**: harden CLI codegen/OpenAPI, JSDoc docs parser, and development tools ([21cb874](https://github.com/stacksjs/bun-router/commit/21cb874)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **observability,ws**: harden Prometheus metrics, OTLP tracing, correlation cycles, health probes, and WebSocket clustering ([07e785c](https://github.com/stacksjs/bun-router/commit/07e785c)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **container,errors**: fix DI auto-register/scopes/decorators/providers and harden CircuitBreaker, GracefulDegradation, ErrorHandler, and Reporting ([eea2c3e](https://github.com/stacksjs/bun-router/commit/eea2c3e)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **cache,perf**: harden SQLiteCache, LRUCache, StreamingCache, MiddlewareMemoizer, RouteCacheWarmer, and BunOptimizer ([0fda73f](https://github.com/stacksjs/bun-router/commit/0fda73f)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **typed**: enforce required params, support :param types, and fix fillParams, URL joining, raw() headers/credentials, and readBody() ([777575b](https://github.com/stacksjs/bun-router/commit/777575b)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **validation,model-binding**: fix validator rules/error wrapping, model cache ownership bypass, req.user overwrite, and SQL identifier injection ([91ed4e6](https://github.com/stacksjs/bun-router/commit/91ed4e6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **streaming**: fix FileStreamHandler 404/Range/416, StreamHandler backpressure, and SSE injection/timer leaks ([c9884ad](https://github.com/stacksjs/bun-router/commit/c9884ad)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **request-response**: fix context ALS isolation, clientAddress Cloudflare/peerSource, prototype pollution, compression RFC edge cases, and response macros/factory ([e485fc6](https://github.com/stacksjs/bun-router/commit/e485fc6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router**: harden file-based routing, view rendering, handler caching, api-routes, streaming, url(), and query preservation ([bcebfea](https://github.com/stacksjs/bun-router/commit/bcebfea)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router**: fix group middleware, named routes, server lifecycle, nativeRoutes preflight, fluent/subdomain routing, and route caching ([58dc507](https://github.com/stacksjs/bun-router/commit/58dc507)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router**: fix wildcard boundaries, whereIn precedence, RouteTrie siblings/mixed/optionals, domain matching, and clearRouteCache ([1d54ee6](https://github.com/stacksjs/bun-router/commit/1d54ee6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **middleware**: harden ResponseCache, PerformanceDashboard, PerformanceMonitor, Alerting, and RequestTracer ([3733717](https://github.com/stacksjs/bun-router/commit/3733717)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **middleware**: fix RateLimit double-next, DDoS burst/lockout, RequestSigning, InputValidation, and Pipeline ([5d46add](https://github.com/stacksjs/bun-router/commit/5d46add)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **security**: harden uploads, CSP nonces, stateless CSRF, CORS, Helmet, and SecuritySuite ([09c804e](https://github.com/stacksjs/bun-router/commit/09c804e)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **static**: block dotfile bypass, symlink escapes, and fix setHeaders/relative root ([e986d13](https://github.com/stacksjs/bun-router/commit/e986d13)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **session**: prevent fixation, resurrection, file collisions, and sync I/O blocking ([88fe2f9](https://github.com/stacksjs/bun-router/commit/88fe2f9)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **config**: remove hardcoded secrets, fix getConfig race, and add validation ([a6f8068](https://github.com/stacksjs/bun-router/commit/a6f8068)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **auth**: implement cryptographic JWT signing, CSPRNG keys, and fail-closed auth ([43eb7af](https://github.com/stacksjs/bun-router/commit/43eb7af)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## ⚡ Performance Improvements
+
+- **cache,throttling**: optimize LRUCache, RouteCache, RateLimiter & ResponseCache ([d0a692a](https://github.com/stacksjs/bun-router/commit/d0a692a)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **cache,optimization**: fix LRU/SQLite/memoization/streaming caches, single-flight dedup & BunOptimizer ([8865a27](https://github.com/stacksjs/bun-router/commit/8865a27)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **router,compression,macros**: zero-alloc RouteTrie walking, O(1) static fast path, lazy .where() rebuild, sync compression & shared prototypes ([472a9a0](https://github.com/stacksjs/bun-router/commit/472a9a0)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🧪 Tests
+
+- **response,perf**: align response-factory and BunOptimizer tests with hardened behavior and add explicit warmupArgs ([69d060c](https://github.com/stacksjs/bun-router/commit/69d060c)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🧹 Chores
+
+- release v0.1.26 ([7e2e407](https://github.com/stacksjs/bun-router/commit/7e2e407)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **build,pkg,types**: split testing subpath, fix subpath exports, guard cli.parse(), and clean up package/tsconfig/CI ([e8d64ae](https://github.com/stacksjs/bun-router/commit/e8d64ae)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+- _Chris Breuer <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/bun-router/compare/v0.1.24...v0.1.25)
 
 ## 🐛 Bug Fixes
